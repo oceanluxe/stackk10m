@@ -2,7 +2,7 @@
 <html lang="en" class="dark">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
 
     <meta property="og:title" content="Luxe RM - Wholesaler CRM" />
     <meta property="og:description" content="Relationship management for real estate investors. Streamline your deal flow." />
@@ -15,6 +15,14 @@
     <meta name="twitter:image" content="/luxe-logo.png" />
 
     <meta name="theme-color" content="#141414" />
+
+    <!-- iOS full-screen: lets the app paint under the Dynamic Island /
+         notch and home indicator (with viewport-fit=cover above). The
+         theme-color script below already syncs this to light/dark. -->
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="Luxe RM" />
 
     <script>
       // Pre-paint theme resolution — must run before first render to avoid a flash.
