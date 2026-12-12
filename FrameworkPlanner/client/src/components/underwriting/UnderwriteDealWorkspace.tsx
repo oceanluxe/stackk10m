@@ -19,6 +19,10 @@ type SubjectSnapshot = {
   yearBuilt?: number | null;
   propertyType?: string | null;
   occupancy?: string | null;
+  arv?: number | string | null;
+  repairCost?: number | string | null;
+  assignmentFee?: number | string | null;
+  mao?: number | string | null;
 };
 
 type TemplateDto = { id: number; name: string; config: any };
@@ -207,6 +211,16 @@ export function UnderwriteDealWorkspace(props: {
 
   const [currentUrl, setCurrentUrl] = useState<string>(() => makeAddressSearchUrl(address));
   const [underwriting, setUnderwriting] = useState<UnderwritingV1>(() => makeEmptyUnderwritingV1(nowIso()));
+  // Slice 2 carry-over: seed ARV/repairs from the Opportunity (single source) when present.
+  useEffect(() => {
+    const arv = subject?.arv != null ? Number(subject.arv) : null;
+    const repairs = subject?.repairCost != null ? Number(subject.repairCost) : null;
+    if (!arv && !repairs) return;
+    setUnderwriting((u:any) => ({ ...u,
+      arv: arv && !u.arv?.value ? { ...u.arv, method: "manual", value: arv } : u.arv,
+      repairs: repairs && !(u.repairs?.liteEstimate) ? { ...u.repairs, mode: "lite", liteEstimate: repairs } : u.repairs }));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [subject?.arv, subject?.repairCost]);
   const [quickLinks, setQuickLinks] = useState<PlaygroundQuickLink[]>([]);
   const [notes, setNotes] = useState<PlaygroundResearchNote[]>([]);
   const [tags, setTags] = useState<string[]>([]);

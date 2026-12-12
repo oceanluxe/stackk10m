@@ -1,5 +1,7 @@
 import { db } from "./db.js";
 import { relasPatch } from "./services/leadScoring/derive.js";
+import { opportunityFinancialPatch } from "./services/deals/deal-math.js";
+import { followUpForStageChange, opportunityMatchesSearch } from "./services/queue/daily-queue.js";
 import { asc, desc, sql } from "drizzle-orm";
 
 // P0 #5: customer-facing booking reference (PNR-style). Unambiguous
@@ -1661,7 +1663,8 @@ export class DatabaseStorage implements IStorage {
   async createProperty(property: InsertProperty): Promise<Property> {
     const sourceLead = (property as any).sourceLeadId
       ? await this.getLeadById((property as any).sourceLeadId) : undefined;
-    const patch = relasPatch({ ...(sourceLead as any), ...(property as any) });
+    const mergedCreate:any = { ...(sourceLead as any), ...(property as any) };
+    const patch = { ...opportunityFinancialPatch(mergedCreate), ...relasPatch(mergedCreate) };
     const result = await db.insert(properties).values({ ...(property as any), ...patch }).returning();
     if (result[0]) await snapshotRelasScore("opportunity", result[0].id, patch, null);
     return result[0];
@@ -1671,9 +1674,16 @@ export class DatabaseStorage implements IStorage {
     const before = await this.getPropertyById(id);
     const merged: any = { ...(before as any), ...(property as any) };
     const sourceLead = merged.sourceLeadId ? await this.getLeadById(merged.sourceLeadId) : undefined;
-    const patch = relasPatch({ ...(sourceLead as any), ...merged });
+    const patch = { ...opportunityFinancialPatch(merged), ...relasPatch({ ...(sourceLead as any), ...merged }) };
     const result = await db.update(properties).set({ ...(property as any), ...patch }).where(eq(properties.id, id)).returning();
     if (result[0]) await snapshotRelasScore("opportunity", id, patch, (before as any)?.relasScore ?? null);
+    // Slice 3: dated follow-up on stage change (only with a real assignee as creator)
+    try {
+      const stageChanged = (property as any).stage && before && (property as any).stage !== (before as any).stage;
+      const fu = stageChanged ? followUpForStageChange((property as any).stage) : null;
+      const creator = Number(result[0]?.assignedTo || (before as any)?.assignedTo || 0);
+      if (fu && creator > 0) await db.insert(tasks).values({ title: fu.title, type: fu.type, dueAt: fu.dueAt, status: "open", relatedEntityType: "opportunity", relatedEntityId: id, assignedToUserId: creator, createdBy: creator } as any);
+    } catch {}
     return result[0];
   }
 

@@ -78,7 +78,7 @@ export function deriveRelasInput(record: RelasRecord, now: Date = new Date()): R
   const propertyAddress = firstStr(r, ["propertyAddress", "address"]);
   const mailingAddress = firstStr(r, ["mailingAddress", "ownerMailingAddress", "mailing_address", "ownerAddress"]);
   const propertyState = (firstStr(r, ["propertyState", "state"]) ?? stateFromAddress(propertyAddress))?.toUpperCase() ?? null;
-  const mailingState = (firstStr(r, ["mailingState", "ownerState", "mailing_state"]) ?? stateFromAddress(mailingAddress))?.toUpperCase() ?? null;
+  const mailingState = (firstStr(r, ["mailingState", "ownerMailingState", "ownerState", "mailing_state"]) ?? stateFromAddress(mailingAddress))?.toUpperCase() ?? null;
 
   const occupancy = firstStr(r, ["occupancy"])?.toLowerCase() ?? null;
   const ownerOccupied = bool(r.ownerOccupied) ?? bool(r.owner_occupied);
