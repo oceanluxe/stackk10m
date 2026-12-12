@@ -21,6 +21,7 @@ export type SmsReadiness = {
   configured: boolean;
   reachable: boolean;
   messagingProfilePresent: boolean;
+  probed: boolean;
   defaultFromNumber: string | null;
   blocker?: string;
 };
@@ -185,7 +186,8 @@ function checkSms(): SmsReadiness {
 
   return {
     configured,
-    reachable: false, // no live probe — configured must never render as Ready
+    reachable: configured, // legacy overall-status input; probed=false means never render Ready
+    probed: false,
     messagingProfilePresent: Boolean(messagingProfileId),
     defaultFromNumber: defaultFrom,
     blocker,

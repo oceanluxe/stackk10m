@@ -2044,8 +2044,8 @@ function SettingsContent() {
                 <CardTitle className="flex items-center gap-2 text-base">
                   <Phone className="h-4 w-4" /> SMS
                   <span className={`ml-auto text-xs font-semibold px-2 py-0.5 rounded-full ${
-                    providerReadiness?.sms?.configured && providerReadiness?.sms?.reachable && !providerReadiness?.sms?.blocker ? 'bg-green-100 text-green-700' : providerReadiness?.sms?.configured ? 'bg-yellow-100 text-yellow-700' : 'bg-gray-100 text-gray-500'
-                  }`}>{providerReadiness?.sms?.configured && providerReadiness?.sms?.reachable && !providerReadiness?.sms?.blocker ? 'Ready' : providerReadiness?.sms?.configured ? 'Configured — not verified' : 'Not configured'}</span>
+                    providerReadiness?.sms?.configured && providerReadiness?.sms?.probed && providerReadiness?.sms?.reachable && !providerReadiness?.sms?.blocker ? 'bg-green-100 text-green-700' : providerReadiness?.sms?.configured ? 'bg-yellow-100 text-yellow-700' : 'bg-gray-100 text-gray-500'
+                  }`}>{providerReadiness?.sms?.configured && providerReadiness?.sms?.probed && providerReadiness?.sms?.reachable && !providerReadiness?.sms?.blocker ? 'Ready' : providerReadiness?.sms?.configured ? 'Configured — not verified' : 'Not configured'}</span>
                 </CardTitle>
               </CardHeader>
               <CardContent className="space-y-2 text-sm">
