@@ -196,6 +196,12 @@
   html, body {
     @apply overflow-x-hidden;
   }
+  /* iPhone full-screen: the document canvas paints the island /
+     home-indicator strips, so it must match the app background
+     (dark #141414 / light #ffffff via the --background token). */
+  html {
+    background-color: hsl(var(--background));
+  }
   body {
     @apply font-sans antialiased bg-background text-foreground;
   }
@@ -624,5 +630,30 @@ html[data-glass="on"] :focus-visible {
   }
   html[data-glass="on"] .lg-bg__blob {
     display: none;
+  }
+}
+
+/* ── iPhone full-screen / safe-area ─────────────────────────────
+   Pairs with viewport-fit=cover in client/index.html (without it,
+   every env(safe-area-inset-*) below resolves to 0). */
+
+/* Standalone PWA (Home-Screen install): dvh resolves to the viewport
+   MINUS the safe areas (~59px short on iPhone 14 Pro), so pin the app
+   shell to the large viewport there. Safari tab keeps h-dvh. */
+@media (display-mode: standalone) {
+  .lg-app {
+    height: 100vh;
+    height: 100lvh;
+    min-height: 100vh;
+    min-height: 100lvh;
+  }
+}
+
+/* Sticky mobile header: keep it clear of the Dynamic Island / notch.
+   Padding (not margin) so the header background still runs edge to
+   edge. Inset is 0 on desktop / Android, so this is a no-op there. */
+@media (max-width: 1023px) {
+  .lg-header {
+    padding-top: env(safe-area-inset-top, 0px);
   }
 }
