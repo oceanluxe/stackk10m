@@ -1378,31 +1378,31 @@ export default function PropertyDetail() {
               <CardHeader className="pb-2">
                 <CardTitle className="flex items-center justify-between">
                   <span>RELAS Score</span>
-                  <Badge className="bg-accent hover:bg-accent/90 text-xl px-3 py-1">{lead?.relasScore ?? "—"}</Badge>
+                  <Badge className="bg-accent hover:bg-accent/90 text-xl px-3 py-1">{property?.relasScore ?? lead?.relasScore ?? "—"}</Badge>
                 </CardTitle>
               </CardHeader>
               <CardContent>
-                <p className="text-sm text-muted-foreground mb-4">
-                  This lead shows <strong className="text-accent-foreground">Motivation</strong> based on key factors.
-                </p>
-                <div className="space-y-3">
-                  <div className="flex items-center justify-between text-sm">
-                    <span className="flex items-center gap-2"><CheckCircle2 className="h-4 w-4 text-accent" /> Vacant Property</span>
-                    <span className="font-medium">+25</span>
-                  </div>
-                  <div className="flex items-center justify-between text-sm">
-                    <span className="flex items-center gap-2"><CheckCircle2 className="h-4 w-4 text-accent" /> Out of State Owner</span>
-                    <span className="font-medium">+20</span>
-                  </div>
-                  <div className="flex items-center justify-between text-sm">
-                    <span className="flex items-center gap-2"><CheckCircle2 className="h-4 w-4 text-accent" /> Tax Delinquent</span>
-                    <span className="font-medium">+30</span>
-                  </div>
-                  <div className="flex items-center justify-between text-sm">
-                    <span className="flex items-center gap-2"><CheckCircle2 className="h-4 w-4 text-accent" /> Quick Sale Requested</span>
-                    <span className="font-medium">+17</span>
-                  </div>
-                </div>
+                {(() => {
+                  const reasons = (Array.isArray(property?.relasReasons) ? property.relasReasons
+                    : Array.isArray(lead?.relasReasons) ? lead.relasReasons : []) as any[];
+                  const confidence = property?.relasConfidence ?? lead?.relasConfidence;
+                  if (!reasons.length) {
+                    return <p className="text-sm text-muted-foreground">No RELAS factors on file yet — score shows as no data until owner/distress data is recorded.</p>;
+                  }
+                  return (
+                    <div className="space-y-3">
+                      {reasons.map((r: any, i: number) => (
+                        <div key={r.key || i} className="flex items-center justify-between text-sm">
+                          <span className="flex items-center gap-2"><CheckCircle2 className="h-4 w-4 text-accent" /> {r.label}</span>
+                          <span className="font-medium">{r.points > 0 ? `+${r.points}` : ""}</span>
+                        </div>
+                      ))}
+                      {confidence != null && (
+                        <p className="text-xs text-muted-foreground">Confidence {Math.round(Number(confidence) * 100)}% of factors known</p>
+                      )}
+                    </div>
+                  );
+                })()}
               </CardContent>
             </Card>
 

@@ -1,4 +1,5 @@
 import { db } from "./db.js";
+import { relasPatch } from "./services/leadScoring/derive.js";
 import { asc, desc, sql } from "drizzle-orm";
 
 // P0 #5: customer-facing booking reference (PNR-style). Unambiguous
@@ -131,6 +132,27 @@ import {
   docsCategories, docsPages
 } from "./shared-schema.js";
 import { eq, and, gte, lte, isNull, inArray, or, ne, isNotNull, like } from "drizzle-orm";
+
+
+// RELAS write-back (Slice 1): score is computed in the same write as the
+// create/update, so every path (routes, import, cron conversion) is
+// covered. Snapshot history is kept only when the score actually changes;
+// scoring must never break CRUD, so snapshot failures are swallowed.
+async function snapshotRelasScore(entityType: "lead" | "opportunity", entityId: number, patch: Record<string, unknown>, beforeScore: unknown) {
+  try {
+    const score = patch.relasScore;
+    if (typeof score !== "number" || score === beforeScore) return;
+    const reasons = Array.isArray(patch.relasReasons) ? patch.relasReasons as any[] : [];
+    await db.insert(leadScoreSnapshots).values({
+      entityType,
+      entityId,
+      scoreTotal: score,
+      confidence: patch.relasConfidence != null ? String(patch.relasConfidence) : null,
+      reasonSummary: reasons.map((r) => `${r.label} +${r.points}`).join(", ") || null,
+      factorsJson: { reasons } as any,
+    } as any);
+  } catch {}
+}
 
 export interface IStorage {
   // Leads
@@ -1108,12 +1130,18 @@ export class DatabaseStorage implements IStorage {
   }
 
   async createLead(lead: InsertLead): Promise<Lead> {
-    const result = await db.insert(leads).values(lead as any).returning();
+    const patch = relasPatch(lead as any);
+    const result = await db.insert(leads).values({ ...(lead as any), ...patch }).returning();
+    if (result[0]) await snapshotRelasScore("lead", result[0].id, patch, null);
     return result[0];
   }
 
   async updateLead(id: number, lead: Partial<InsertLead>): Promise<Lead> {
-    const result = await db.update(leads).set(lead as any).where(eq(leads.id, id)).returning();
+    const before = await this.getLeadById(id);
+    const merged: any = { ...(before as any), ...(lead as any) };
+    const patch = relasPatch(merged);
+    const result = await db.update(leads).set({ ...(lead as any), ...patch }).where(eq(leads.id, id)).returning();
+    if (result[0]) await snapshotRelasScore("lead", id, patch, (before as any)?.relasScore ?? null);
     return result[0];
   }
 
@@ -1631,12 +1659,21 @@ export class DatabaseStorage implements IStorage {
   }
 
   async createProperty(property: InsertProperty): Promise<Property> {
-    const result = await db.insert(properties).values(property as any).returning();
+    const sourceLead = (property as any).sourceLeadId
+      ? await this.getLeadById((property as any).sourceLeadId) : undefined;
+    const patch = relasPatch({ ...(sourceLead as any), ...(property as any) });
+    const result = await db.insert(properties).values({ ...(property as any), ...patch }).returning();
+    if (result[0]) await snapshotRelasScore("opportunity", result[0].id, patch, null);
     return result[0];
   }
 
   async updateProperty(id: number, property: Partial<InsertProperty>): Promise<Property> {
-    const result = await db.update(properties).set(property as any).where(eq(properties.id, id)).returning();
+    const before = await this.getPropertyById(id);
+    const merged: any = { ...(before as any), ...(property as any) };
+    const sourceLead = merged.sourceLeadId ? await this.getLeadById(merged.sourceLeadId) : undefined;
+    const patch = relasPatch({ ...(sourceLead as any), ...merged });
+    const result = await db.update(properties).set({ ...(property as any), ...patch }).where(eq(properties.id, id)).returning();
+    if (result[0]) await snapshotRelasScore("opportunity", id, patch, (before as any)?.relasScore ?? null);
     return result[0];
   }
 

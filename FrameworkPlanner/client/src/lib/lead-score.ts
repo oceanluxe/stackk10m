@@ -30,6 +30,10 @@ export const LEAD_SCORE_FACTOR_META: ScoreFactorMeta[] = [
   { key: "vacancy", label: "Vacancy", category: "distress", categoryLabel: "Distress", why: "Property appears vacant or abandoned." },
   { key: "has_phone", label: "Has phone", category: "contactability", categoryLabel: "Contactability", why: "A reachable phone number is on file." },
   { key: "has_email", label: "Has email", category: "contactability", categoryLabel: "Contactability", why: "A reachable email address is on file." },
+  { key: "out_of_state_owner", label: "Out-of-state owner", category: "ownership", categoryLabel: "Ownership", why: "Owner mailing state differs from the property state." },
+  { key: "high_equity", label: "High equity", category: "ownership", categoryLabel: "Ownership", why: "High equity gives room to negotiate on price." },
+  { key: "code_violations", label: "Code violations", category: "distress", categoryLabel: "Distress", why: "Property has code violations or condemnation signals." },
+  { key: "distressed_sale", label: "Distressed sale", category: "distress", categoryLabel: "Distress", why: "Distressed-sale signals such as short sale or bank-owned." },
   { key: "next_touch_at", label: "Next touch time", category: "timing", categoryLabel: "Timing", why: "An approaching or overdue follow-up raises urgency." },
 ];
 
@@ -122,6 +126,10 @@ export function evidenceMatchesFactor(evidence: ScoreEvidence[], factorKey: stri
   const terms: Record<string, string[]> = {
     motivation_score: ["motivation", "score"],
     absentee_owner: ["absentee", "owner", "mailing"],
+    out_of_state_owner: ["out of state", "out-of-state", "mailing"],
+    high_equity: ["equity", "free and clear"],
+    code_violations: ["code", "violation", "condemned"],
+    distressed_sale: ["distressed", "short sale", "bank owned", "reo"],
     years_owned: ["years", "title", "deed", "ownership", "grant"],
     probate: ["probate", "estate", "heir"],
     pre_foreclosure: ["foreclosure", "pre-foreclosure", "lis pendens", "notice of default"],

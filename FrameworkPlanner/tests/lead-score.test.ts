@@ -101,7 +101,7 @@ describe("explainable score breakdown", () => {
   it("never counts absent data as positive evidence", () => {
     const rows = buildScoreBreakdown({ factorsJson: [] });
     expect(rows.every((r) => r.points === 0)).toBe(true);
-    expect(rows.filter((r) => r.state === "unavailable").length).toBe(10);
+    expect(rows.filter((r) => r.state === "unavailable").length).toBe(14);
     expect(summarizeScoreRows(rows)).toBe("");
   });
 
