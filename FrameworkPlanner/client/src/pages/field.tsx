@@ -55,6 +55,7 @@ export default function FieldModePage() {
     ownerPhone: "",
     ownerEmail: "",
     source: "",
+    tags: [] as string[],
   });
 
   useEffect(() => {
@@ -105,8 +106,18 @@ export default function FieldModePage() {
       toast({ title: "Missing required lead fields", variant: "destructive" });
       return;
     }
+    // Duplicate check (online only; offline queue still dedupes server-side)
+    if (navigator.onLine) {
+      try {
+        const res = await apiRequest("GET", `/api/opportunities?q=${encodeURIComponent(leadDraft.address)}`);
+        const rows = await res.json().catch(() => []);
+        const norm = (x:string)=>x.toLowerCase().replace(/[^a-z0-9]/g,"");
+        const dup = Array.isArray(rows) && rows.find((r:any)=>norm(String(r.address||""))===norm(leadDraft.address));
+        if (dup) { toast({ title: `Possible duplicate: O-${dup.id} ${dup.address} — not queued`, variant: "destructive" }); return; }
+      } catch {}
+    }
     await enqueueAction({ id: randomKey(), type: "create_lead", payload: { ...leadDraft, status: "new" } });
-    setLeadDraft({ address: "", city: "", state: "FL", zipCode: "", ownerName: "", ownerPhone: "", ownerEmail: "", source: defaultSource || "" });
+    setLeadDraft({ address: "", city: "", state: "FL", zipCode: "", ownerName: "", ownerPhone: "", ownerEmail: "", source: defaultSource || "", tags: [] });
     await refreshQueueCount();
     toast({ title: "Queued lead" });
     if (navigator.onLine) syncQueue().catch(() => {});
@@ -270,6 +281,17 @@ export default function FieldModePage() {
                   ))}
                 </SelectContent>
               </Select>
+            </div>
+            <div className="grid gap-2">
+              <Label>Distress tags</Label>
+              <div className="flex flex-wrap gap-2">
+                {["boarded","overgrown","vacant","roof_damage","trash_debris","for_sale_sign","code_violation","fire_damage"].map((t) => (
+                  <Button key={t} type="button" size="sm" variant={leadDraft.tags?.includes(t) ? "default" : "outline"}
+                    onClick={() => setLeadDraft((p:any)=>({ ...p, tags: p.tags?.includes(t) ? p.tags.filter((x:string)=>x!==t) : [...(p.tags||[]), t] }))}>
+                    {t.replace(/_/g," ")}
+                  </Button>
+                ))}
+              </div>
             </div>
             <Button onClick={enqueueLead}>Queue Lead</Button>
           </CardContent>

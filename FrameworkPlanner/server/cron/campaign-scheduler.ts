@@ -188,6 +188,10 @@ export function startCampaignScheduler(intervalMs = 60_000) {
               error = String(e?.message || e);
             }
           }
+        } else if (channel === "mail") {
+          // Slice 5 Mailer: manual send only. Queue for a human; never sends.
+          deliveryStatus = "queued";
+          error = "Manual send only — awaiting human mailing";
         } else {
           deliveryStatus = "failed";
           error = `Unknown channel: ${channel}`;

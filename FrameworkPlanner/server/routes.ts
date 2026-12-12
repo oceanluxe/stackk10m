@@ -120,6 +120,10 @@ const packageJson: any = (() => {
 import { mergeTemplate } from "./services/esign/merge.js";
 import { generateSignedPdfBase64 } from "./services/esign/pdf.js";
 import { buildMergeData, applyTemplateToContract, validateContractForSend } from "./services/contracts/contract-service.js";
+import { searchOpportunities, dedupeFollowUpsDryRun, truthfulCounts } from "./services/queue/daily-queue.js";
+import { pipelineValue } from "./services/deals/deal-math.js";
+import { applyVerifiedProposals, missingEnrichmentFields } from "./services/enrichment/enrichment.js";
+import { queueMailer, mailerSteps } from "./services/mailer/mailer.js";
 import { sendContractSigningEmail, sendContractReminderEmail } from "./services/contracts/email.js";
 import { startContractReminderWorker } from "./cron/contract-reminders.js";
 import { getPropertyPhotoSignedUrl, getPropertyPhotoContent, uploadPropertyPhoto, isPropertyPhotoStorageConfigured } from "./media/propertyPhotos.js";
@@ -5621,7 +5625,10 @@ export async function registerRoutes(
       const { limit, offset } = parseLimitOffset(req.query);
       const assignedToRaw = typeof req.query?.assignedTo === "string" ? req.query.assignedTo : "";
       const assignedTo = assignedToRaw ? parseInt(assignedToRaw, 10) : undefined;
-      const allProperties = await storage.getProperties(limit, offset, assignedTo);
+      const q = typeof req.query?.q === "string" ? req.query.q.trim() : "";
+      // Search must find by address / O-id across the full set, not just page 1.
+      const fetched = q ? await storage.getProperties(undefined, 0, assignedTo) : await storage.getProperties(limit, offset, assignedTo);
+      const allProperties = q ? searchOpportunities(fetched || [], q).slice(offset, offset + (limit || 50)) : fetched;
       res.json(
         (allProperties || []).map((p: any) => ({
           ...p,
@@ -5635,6 +5642,54 @@ export async function registerRoutes(
       }
       res.status(500).json({ message: error.message });
     }
+  });
+
+  // Slice 3: single-source truthful counts (TEST excluded) + pipeline value from MAO
+  reg("get", "/api/metrics/truthful-counts"); app.get("/api/metrics/truthful-counts", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res); if (!user) return;
+      const [opps, taskRows, contractRows, campaignRows] = await Promise.all([
+        storage.getProperties(undefined, 0),
+        db.execute(sql`SELECT id,title,status,due_at AS "dueAt",completed_at AS "completedAt",related_entity_type AS "relatedEntityType",related_entity_id AS "relatedEntityId",created_at AS "createdAt" FROM tasks`),
+        db.execute(sql`SELECT id, COALESCE(title,'') AS title FROM contracts`).catch(()=>({rows:[]})),
+        db.execute(sql`SELECT id,name FROM campaigns`).catch(()=>({rows:[]})),
+      ]);
+      const counts = truthfulCounts({ opportunities: opps as any, tasks: (taskRows as any).rows||[], contracts:(contractRows as any).rows||[], campaigns:(campaignRows as any).rows||[] });
+      res.json({ ...counts, pipelineValue: pipelineValue(opps as any), followUpDedupeDryRun: dedupeFollowUpsDryRun((taskRows as any).rows||[]) });
+    } catch (error:any) { res.status(500).json({ message: error.message }); }
+  });
+  // Slice 4: apply human-verified AI enrichment proposals; rescore happens in storage write
+  reg("post", "/api/opportunities/:id/enrichment/apply"); app.post("/api/opportunities/:id/enrichment/apply", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res); if (!user) return;
+      const id = parseInt(req.params.id, 10);
+      const opp:any = await storage.getPropertyById(id);
+      if (!opp) return res.status(404).json({ message: "Opportunity not found" });
+      const proposals = Array.isArray(req.body?.proposals) ? req.body.proposals : [];
+      const patch = applyVerifiedProposals(opp, proposals);
+      if (!Object.keys(patch).length) return res.status(422).json({ message: "No verified proposals to apply", missing: missingEnrichmentFields(opp) });
+      const updated = await storage.updateProperty(id, patch as any);
+      res.json({ property: updated, applied: Object.keys(patch), missing: missingEnrichmentFields(updated as any) });
+    } catch (error:any) { res.status(422).json({ message: error.message }); }
+  });
+  // Slice 5: queue a mailer (manual send only — nothing sends here)
+  reg("post", "/api/mailer/queue"); app.post("/api/mailer/queue", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res); if (!user) return;
+      const oppId = Number(req.body?.opportunityId||0);
+      const opp:any = oppId ? await storage.getPropertyById(oppId) : null;
+      const leadId = Number(req.body?.leadId || opp?.sourceLeadId || 0);
+      const queued = queueMailer({ opportunityId: oppId||undefined, leadId: leadId||undefined,
+        ownerName: req.body?.ownerName || opp?.ownerName || null,
+        mailingAddress: req.body?.mailingAddress || opp?.ownerMailingAddress || null,
+        propertyAddress: req.body?.propertyAddress || opp?.address || "",
+        offerPrice: req.body?.offerPrice ?? (opp?.offerPrice ? Number(opp.offerPrice) : opp?.mao ? Number(opp.mao) : null) });
+      if (!leadId) return res.status(422).json({ message: "Mailer queue needs a lead (or opportunity with source lead) to persist on campaigns skeleton", queued });
+      const campaign:any = await storage.createCampaign({ userId: user.id, name: `Mailer — ${queued.propertyAddress}`, status: "active" } as any);
+      await storage.replaceCampaignSteps(campaign.id, mailerSteps().map(st=>({ campaignId:campaign.id, stepOrder:st.stepOrder, channel:"mail", offsetDays:st.offsetDays, templateText:String(req.body?.templateText||"Offer letter — manual mail") })) as any);
+      await storage.enrollCampaignLeads(campaign.id, [leadId]);
+      res.json({ campaignId: campaign.id, queued, manualSendOnly: true });
+    } catch (error:any) { res.status(422).json({ message: error.message }); }
   });
   reg("get", "/api/opportunities/:id"); app.get("/api/opportunities/:id", async (req, res) => {
     try {
