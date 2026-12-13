@@ -1,6 +1,7 @@
 import { Building2, Lightbulb, Menu, Phone, Users } from "lucide-react";
 import { useLocation, Link } from "wouter";
 import { cn } from "@/lib/utils";
+import { useTenant } from "@/lib/tenant";
 
 type MobileBottomNavProps = {
   onMore: () => void;
@@ -8,13 +9,14 @@ type MobileBottomNavProps = {
 
 export function MobileBottomNav({ onMore }: MobileBottomNavProps) {
   const [location] = useLocation();
+  const tenant = useTenant();
 
   const items = [
     { label: "Leads", href: "/leads", icon: Users },
     { label: "Opps", href: "/opportunities", icon: Building2 },
     { label: "Dial", href: "/dialer-workspace", icon: Phone },
     { label: "Play", href: "/playground", icon: Lightbulb },
-  ] as const;
+  ].filter((i) => tenant.navVisible(i.href));
 
   return (
     <nav

@@ -10,6 +10,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Badge } from "@/components/ui/badge";
 import { QueryError } from "@/components/ui/query-state";
 import { useAuth } from "@/contexts/AuthContext";
+import { useTenant } from "@/lib/tenant";
 import { apiRequest } from "@/lib/queryClient";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -177,6 +178,8 @@ export default function Campaigns() {
 }
 
 function CreateCampaignForm({ onCreated }: { onCreated: (id: number) => void }) {
+  const tenant = useTenant();
+  const channels = CHANNELS.filter((c) => c.value !== "rvm" || tenant.featureEnabled("rvm"));
   const [name, setName] = useState("");
   const [type, setType] = useState("sms");
   const [description, setDescription] = useState("");
@@ -191,7 +194,7 @@ function CreateCampaignForm({ onCreated }: { onCreated: (id: number) => void }) 
       <CardContent className="space-y-4">
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
           <div className="space-y-2"><Label>Campaign Name</Label><Input value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. Q4 Seller Outreach" data-testid="campaign-name" /></div>
-          <div className="space-y-2"><Label>Type</Label><Select value={type} onValueChange={setType}><SelectTrigger><SelectValue /></SelectTrigger><SelectContent>{CHANNELS.map((c) => <SelectItem key={c.value} value={c.value}>{c.label}</SelectItem>)}</SelectContent></Select></div>
+          <div className="space-y-2"><Label>Type</Label><Select value={type} onValueChange={setType}><SelectTrigger><SelectValue /></SelectTrigger><SelectContent>{channels.map((c) => <SelectItem key={c.value} value={c.value}>{c.label}{c.value === "rvm" ? " · internal only" : ""}</SelectItem>)}</SelectContent></Select></div>
         </div>
         <div className="space-y-2"><Label>Description</Label><Textarea value={description} onChange={(e) => setDescription(e.target.value)} placeholder="Optional" /></div>
         <Button onClick={() => mutation.mutate()} disabled={!name.trim() || mutation.isPending} data-testid="button-create-campaign">{mutation.isPending && <Loader2 className="h-4 w-4 animate-spin mr-1" />}Create Campaign</Button>

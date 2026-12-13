@@ -21,6 +21,7 @@ import { AuditLogContent } from "@/pages/audit-log";
 import { CallAuditContent } from "@/components/telecom/CallAuditContent";
 import { apiRequest } from "@/lib/queryClient";
 import { TelnyxOnboardingWizard } from "@/components/telnyx/TelnyxOnboardingWizard";
+import { TenantActivation } from "@/components/settings/TenantActivation";
 
 function SettingsContent() {
   const queryClient = useQueryClient();
@@ -656,6 +657,10 @@ function SettingsContent() {
             <Users className="w-4 h-4 mr-2" />
             Team
           </TabsTrigger>
+          <TabsTrigger value="tenant" className="rounded-none border-b-2 border-transparent data-[state=active]:border-primary data-[state=active]:bg-transparent px-4 py-2">
+            <Bot className="w-4 h-4 mr-2" />
+            Tenant &amp; Activation
+          </TabsTrigger>
           <TabsTrigger value="goals" className="rounded-none border-b-2 border-transparent data-[state=active]:border-primary data-[state=active]:bg-transparent px-4 py-2">
             <Target className="w-4 h-4 mr-2" />
             Goals
@@ -1188,6 +1193,10 @@ function SettingsContent() {
         </TabsContent>
 
         {/* TEAM TAB */}
+        <TabsContent value="tenant" className="mt-6 space-y-6">
+          <TenantActivation />
+        </TabsContent>
+
         <TabsContent value="team" className="mt-6 space-y-6">
           {teamLoading ? (
             <Card>

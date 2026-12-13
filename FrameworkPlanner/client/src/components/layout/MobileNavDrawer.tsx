@@ -4,6 +4,7 @@ import { useAuth } from "@/contexts/AuthContext";
 import { Link, useLocation } from "wouter";
 import { LogOut } from "lucide-react";
 import { primaryNavigation, menuGroups } from "./Sidebar";
+import { useTenant } from "@/lib/tenant";
 
 type MobileNavDrawerProps = {
   open: boolean;
@@ -13,6 +14,10 @@ type MobileNavDrawerProps = {
 export function MobileNavDrawer({ open, onOpenChange }: MobileNavDrawerProps) {
   const [location] = useLocation();
   const { user, logout } = useAuth();
+  const tenant = useTenant();
+  const visibleGroups = menuGroups
+    .map((g) => ({ ...g, items: g.items.filter((i) => tenant.navVisible(i.href)) }))
+    .filter((g) => g.items.length > 0);
 
   const renderNavItem = (item: { name: string; href: string; icon: any }) => {
     const active = location === item.href || (item.href !== "/" && location.startsWith(item.href));
@@ -38,9 +43,9 @@ export function MobileNavDrawer({ open, onOpenChange }: MobileNavDrawerProps) {
       <SheetContent side="left" className="w-[min(20rem,85vw)] p-0">
         <div className="flex h-dvh min-h-dvh flex-col bg-sidebar text-sidebar-foreground" data-testid="mobile-nav-drawer">
           <div className="flex h-16 items-center gap-3 border-b border-sidebar-border bg-sidebar-accent/10 px-4">
-            <img src="/luxe-logo.png" alt="Luxe RM Logo" className="h-10 w-auto object-contain" />
+            <img src={tenant.branding.logoUrl || "/luxe-logo.png"} alt={`${tenant.branding.productName} Logo`} className="h-10 w-auto object-contain" />
             <div className="min-w-0">
-              <div className="text-sm font-semibold truncate">Menu</div>
+              <div className="text-sm font-semibold truncate" style={{ color: tenant.branding.primaryColor }}>{tenant.branding.productName}</div>
               {user?.email ? <div className="text-xs text-sidebar-foreground/70 truncate">{user.email}</div> : null}
             </div>
           </div>
@@ -51,7 +56,7 @@ export function MobileNavDrawer({ open, onOpenChange }: MobileNavDrawerProps) {
               
               <div className="pt-4 mt-2">
                 <p className="px-3 text-xs font-medium text-sidebar-foreground/50 uppercase tracking-wider mb-2">More</p>
-                {menuGroups.map((group) => (
+                {visibleGroups.map((group) => (
                   <div key={group.name} className="mb-2">
                     <p className="px-3 text-xs font-medium text-sidebar-foreground/40 uppercase tracking-wider mt-3 mb-1">{group.name}</p>
                     {group.items.map(renderNavItem)}

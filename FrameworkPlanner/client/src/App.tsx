@@ -17,6 +17,8 @@ import ResetPassword from "@/pages/reset-password";
 import MagicLink from "@/pages/magic-link";
 import PublicListing from "@/pages/public-listing";
 import { getAppVariant } from "@/lib/appVariant";
+import { useTenant } from "@/lib/tenant";
+import { FEATURE_LABELS } from "@shared/tenant";
 
 const Dashboard = React.lazy(() => import("@/pages/dashboard"));
 const Leads = React.lazy(() => import("@/pages/leads"));
@@ -86,6 +88,27 @@ function ProtectedRoute({ component: Component }: { component: React.ComponentTy
       <Component />
     </Suspense>
   );
+}
+
+// Gap 5: tier-gated page — external tenants get a clean "not in your plan"
+// card instead of a broken dialer/RVM page (server guard enforces the APIs).
+function FeatureRoute({ component: Component, feature }: { component: React.ComponentType; feature: string }) {
+  const tenant = useTenant();
+  if (!tenant.isLoading && !tenant.featureEnabled(feature)) {
+    return (
+      <div className="flex items-center justify-center min-h-screen p-6">
+        <div className="max-w-md rounded-lg border p-6 text-center space-y-2">
+          <h1 className="text-xl font-semibold">{FEATURE_LABELS[feature] || feature} is not included in your plan</h1>
+          <p className="text-sm text-muted-foreground">
+            Your {tenant.tier} plan (${tenant.monthlyPriceUsd}/mo) includes the core CRM, mailer, contracts,
+            and AI assistant. {FEATURE_LABELS[feature] || feature} is internal-only.
+          </p>
+          <a href="/" className="text-sm underline">Back to dashboard</a>
+        </div>
+      </div>
+    );
+  }
+  return <ProtectedRoute component={Component} />;
 }
 
 function Router() {
@@ -160,7 +183,7 @@ function Router() {
       <Route path="/dashboard" component={() => <ProtectedRoute component={Dashboard} />} />
       <Route path="/leads" component={() => <ProtectedRoute component={Leads} />} />
       <Route path="/campaigns" component={() => <ProtectedRoute component={Campaigns} />} />
-      <Route path="/rvm" component={() => <ProtectedRoute component={RvmPage} />} />
+      <Route path="/rvm" component={() => <FeatureRoute component={RvmPage} feature="rvm" />} />
       <Route path="/property/:id" component={() => <ProtectedRoute component={PropertyDetail} />} />
       <Route path="/opportunities/:id" component={() => <ProtectedRoute component={PropertyDetail} />} />
       <Route path="/properties" component={() => <ProtectedRoute component={Properties} />} />
@@ -183,11 +206,11 @@ function Router() {
       <Route path="/contacts" component={() => <ProtectedRoute component={Contacts} />} />
       <Route path="/search" component={() => <ProtectedRoute component={SearchPage} />} />
       <Route path="/field" component={() => <ProtectedRoute component={FieldModePage} />} />
-      <Route path="/phone" component={() => <ProtectedRoute component={PhoneWorkspace} />} />
-      <Route path="/voicemail" component={() => <ProtectedRoute component={VoicemailPage} />} />
-      <Route path="/dialer" component={() => <ProtectedRoute component={Dialer} />} />
-      <Route path="/dialer-workspace" component={() => <ProtectedRoute component={DialerWorkspace} />} />
-      <Route path="/dialer/workspace" component={() => <ProtectedRoute component={DialerWorkspace} />} />
+      <Route path="/phone" component={() => <FeatureRoute component={PhoneWorkspace} feature="dialer" />} />
+      <Route path="/voicemail" component={() => <FeatureRoute component={VoicemailPage} feature="rvm" />} />
+      <Route path="/dialer" component={() => <FeatureRoute component={Dialer} feature="dialer" />} />
+      <Route path="/dialer-workspace" component={() => <FeatureRoute component={DialerWorkspace} feature="dialer" />} />
+      <Route path="/dialer/workspace" component={() => <FeatureRoute component={DialerWorkspace} feature="dialer" />} />
       <Route path="/workspace/communications" component={() => <ProtectedRoute component={CommunicationsWorkspace} />} />
       <Route path="/scripts" component={() => <ProtectedRoute component={ScriptsPage} />} />
       {/* N5: Call Audit was only reachable as a Settings tab; the nav deep-link

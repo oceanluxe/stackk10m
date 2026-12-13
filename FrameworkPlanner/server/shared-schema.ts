@@ -2389,3 +2389,19 @@ export const enrichmentProposals = pgTable("enrichment_proposals", {
 export const insertEnrichmentProposalSchema = createInsertSchema(enrichmentProposals).omit({ id: true, createdAt: true, updatedAt: true } as any);
 export type EnrichmentProposalRow = typeof enrichmentProposals.$inferSelect;
 export type InsertEnrichmentProposal = typeof enrichmentProposals.$inferInsert;
+
+// TENANT CONFIGS TABLE (Gap 5, migration 0076)
+// Per-team tier/branding/activation. Internal = full, external = $50 subset.
+export const tenantConfigs = pgTable("tenant_configs", {
+  id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
+  teamId: integer("team_id").notNull().unique(),
+  tier: varchar("tier", { length: 20 }).notNull().default("internal"),
+  branding: jsonb("branding").notNull().default({}),
+  activation: jsonb("activation").notNull().default({}),
+  updatedBy: integer("updated_by"),
+  createdAt: timestamp("created_at").notNull().defaultNow(),
+  updatedAt: timestamp("updated_at").notNull().defaultNow(),
+});
+export const insertTenantConfigSchema = createInsertSchema(tenantConfigs).omit({ id: true, createdAt: true, updatedAt: true } as any);
+export type TenantConfigRow = typeof tenantConfigs.$inferSelect;
+export type InsertTenantConfig = z.infer<typeof insertTenantConfigSchema>;

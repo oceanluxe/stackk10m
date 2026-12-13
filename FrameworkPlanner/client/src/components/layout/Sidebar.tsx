@@ -41,6 +41,7 @@ import {
 import { cn } from "@/lib/utils";
 import { useAuth } from "@/contexts/AuthContext";
 import { useSidebar } from "@/contexts/SidebarContext";
+import { useTenant } from "@/lib/tenant";
 import { useQuery } from "@tanstack/react-query";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
@@ -130,6 +131,11 @@ export function Sidebar() {
   const [location, setLocation] = useLocation();
   const { user, logout } = useAuth();
   const { state, cycleState, isExpanded, isIconOnly } = useSidebar();
+  const tenant = useTenant();
+  // Gap 5: external tier hides internal-only nav (dialer/RVM/skip-trace...).
+  const visibleMenuGroups = menuGroups
+    .map((g) => ({ ...g, items: g.items.filter((i) => tenant.navVisible(i.href)) }))
+    .filter((g) => g.items.length > 0);
 
   const { data: userData } = useQuery<any>({
     queryKey: [`/api/users/${user?.id}`],
@@ -176,14 +182,24 @@ export function Sidebar() {
           isExpanded && "px-6",
           !isExpanded && "justify-center px-2"
         )}>
-          <img 
-            src="/luxe-logo.png" 
-            alt="Luxe RM Logo" 
+          <img
+            src={tenant.branding.logoUrl || "/luxe-logo.png"}
+            alt={`${tenant.branding.productName} Logo`}
             className={cn(
               "object-contain transition-all duration-300",
               isExpanded ? "h-12 w-auto" : "h-10 w-10"
             )}
           />
+          {isExpanded && (
+            <div className="ml-3 min-w-0">
+              <div className="truncate text-sm font-semibold" style={{ color: tenant.branding.primaryColor }}>
+                {tenant.branding.productName}
+              </div>
+              <div className="text-[11px] text-sidebar-foreground/50">
+                {tenant.tier === "external" ? `External plan · $${tenant.monthlyPriceUsd}/mo` : "Internal"}
+              </div>
+            </div>
+          )}
         </div>
 
         <button
@@ -263,7 +279,7 @@ export function Sidebar() {
             {isExpanded ? (
               <div className="pt-4 space-y-1">
                 <p className="px-3 text-xs font-medium text-sidebar-foreground/50 uppercase tracking-wider mb-2">More</p>
-{menuGroups.map((group) => {
+{visibleMenuGroups.map((group) => {
                   const isOpen = openGroups.includes(group.name);
                   return (
                     <div key={group.name} className="mb-1">
@@ -332,7 +348,7 @@ export function Sidebar() {
               </div>
             ) : (
               <div className="pt-4 space-y-1">
-                {menuGroups.map((group) => (
+                {visibleMenuGroups.map((group) => (
                   <DropdownMenu key={group.name}>
                     <DropdownMenuTrigger asChild>
                       <button

@@ -128,6 +128,8 @@ import { getResearchRunner, runResearch } from "./services/enrichment/research-r
 import { queueMailer, mailerSteps } from "./services/mailer/mailer.js";
 import { generateOfferLetterPdf } from "./services/mailer/offer-letter.js";
 import { createMailerEnrollment, getMailerEnrollment, getMailerPdfBase64, listMailerEnrollments, markMailerEnrollment } from "./services/mailer/mailer-store.js";
+import { resolveTenant, saveTenantConfig } from "./services/tenant/tenant-store.js";
+import { FEATURE_LABELS, INTERNAL_ONLY_FEATURES, activationProgress, setActivationStep, tenantFeatureForApiPath, validateBranding } from "../shared/tenant.js";
 import { sendContractSigningEmail, sendContractReminderEmail } from "./services/contracts/email.js";
 import { startContractReminderWorker } from "./cron/contract-reminders.js";
 import { getPropertyPhotoSignedUrl, getPropertyPhotoContent, uploadPropertyPhoto, isPropertyPhotoStorageConfigured } from "./media/propertyPhotos.js";
@@ -808,6 +810,25 @@ export async function registerRoutes(
     }
   });
   app.use("/api/v1/telecom/webhooks/telnyx", createTelnyxWebhookRouter());
+  // Gap 5: tenant tier guard. External ($50) tenants do not get dialer / RVM /
+  // skip-trace APIs; internal tenants get everything. Unauthenticated requests
+  // fall through to each route's own auth. Webhooks are not tier-gated.
+  app.use("/api", async (req, res, next) => {
+    try {
+      const feature = tenantFeatureForApiPath(String(req.originalUrl || req.url || ""));
+      if (!feature) return next();
+      const userId = typeof req.session?.userId === "number" ? req.session.userId : null;
+      if (!userId) return next();
+      const teamId = await getOrInitActiveTeamId(req, userId);
+      const { config } = await resolveTenant(teamId);
+      if (config.features[feature] === true) return next();
+      return res.status(403).json({
+        code: "FEATURE_NOT_IN_TIER", feature, tier: config.tier,
+        message: `${FEATURE_LABELS[feature] || feature} is not included in the ${config.tier} plan.`,
+        action: "This feature is internal-only. Contact support about plan options.",
+      });
+    } catch { return next(); }
+  });
   reg("get", "/api/crm/fields"); app.get("/api/crm/fields", async (req, res) => {
     const user = await requireAuth(req, res);
     if (!user) return;
@@ -5787,6 +5808,52 @@ export async function registerRoutes(
       const outcome = await runResearch(runner, { entityType, entityId, record: entity }, createProposal);
       res.json(outcome);
     } catch (error:any) { proposalError(res, error); }
+  });
+  // Gap 5: tenant / white-label config + activation checklist.
+  reg("get", "/api/tenant/config"); app.get("/api/tenant/config", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res); if (!user) return;
+      const teamId = await getOrInitActiveTeamId(req, user.id);
+      const resolved = await resolveTenant(teamId);
+      res.json({ teamId, source: resolved.source, ...resolved.config,
+        featureLabels: FEATURE_LABELS, internalOnlyFeatures: INTERNAL_ONLY_FEATURES,
+        activation: resolved.activation, activationProgress: activationProgress(resolved.activation) });
+    } catch (error: any) { res.status(500).json({ message: error.message }); }
+  });
+  reg("patch", "/api/tenant/config"); app.patch("/api/tenant/config", async (req, res) => {
+    try {
+      const ctx = await requireActiveTeam(req, res, { minRole: "admin" }); if (!ctx) return;
+      const tier = req.body?.tier;
+      if (tier !== undefined && tier !== "internal" && tier !== "external")
+        return res.status(422).json({ message: "tier must be 'internal' or 'external'" });
+      let branding: any = undefined;
+      if (req.body?.branding !== undefined) {
+        const checked = validateBranding(req.body.branding || {});
+        if (!checked.ok) return res.status(422).json({ message: checked.error });
+        branding = checked.branding;
+      }
+      const resolved = await saveTenantConfig({ teamId: ctx.teamId, updatedBy: ctx.user.id, tier, branding });
+      res.json({ teamId: ctx.teamId, source: resolved.source, ...resolved.config,
+        activation: resolved.activation, activationProgress: activationProgress(resolved.activation) });
+    } catch (error: any) { res.status(500).json({ message: error.message }); }
+  });
+  // Activation step state only — the AI assistant step records setup; it does
+  // NOT create any external account.
+  reg("post", "/api/tenant/activation/:step"); app.post("/api/tenant/activation/:step", async (req, res) => {
+    try {
+      const ctx = await requireActiveTeam(req, res, { minRole: "admin" }); if (!ctx) return;
+      const current = await resolveTenant(ctx.teamId);
+      let activation;
+      try {
+        activation = setActivationStep(current.activation, String(req.params.step), Boolean(req.body?.done), {
+          note: req.body?.note ?? undefined,
+          aiAssistantEmail: req.body?.aiAssistantEmail ?? undefined,
+        });
+      } catch (e: any) { return res.status(422).json({ message: e.message }); }
+      const resolved = await saveTenantConfig({ teamId: ctx.teamId, updatedBy: ctx.user.id, activation });
+      res.json({ activation: resolved.activation, activationProgress: activationProgress(resolved.activation),
+        aiAssistantAccountCreated: false });
+    } catch (error: any) { res.status(500).json({ message: error.message }); }
   });
   // Gap 4: queue a mailer (manual send only — nothing sends here). Enrollment
   // is keyed to the opportunity; a source lead is optional (fixes the old
