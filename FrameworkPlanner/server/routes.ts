@@ -117,7 +117,7 @@ const packageJson: any = (() => {
     return {};
   }
 })();
-import { mergeTemplate } from "./services/esign/merge.js";
+import { mergeTemplate, contractPreviewText, unresolvedMergeFields, UnresolvedMergeFieldsError } from "./services/esign/merge.js";
 import { generateSignedPdfBase64 } from "./services/esign/pdf.js";
 import { buildMergeData, applyTemplateToContract, validateContractForSend } from "./services/contracts/contract-service.js";
 import { searchOpportunities, dedupeFollowUpsDryRun, truthfulCounts } from "./services/queue/daily-queue.js";
@@ -759,6 +759,21 @@ function checkInquiryRateLimit(ip: string): boolean {
   valid.push(now);
   inquiryRateLimiter.set(ip, valid);
   return true;
+}
+// Gap 6: strict merge failures surface cleanly (422 + field list), never a
+// raw 500 or a document with {{placeholders}} left in it.
+function mergeFieldsErrorResponse(res: any, error: any): boolean {
+  if (error instanceof UnresolvedMergeFieldsError) {
+    res.status(422).json({
+      code: "UNRESOLVED_MERGE_FIELDS", fields: error.fields,
+      message: `Missing contract fields: ${error.fields.join(", ")}. Fill them in before exporting or sending.`,
+    });
+    return true;
+  }
+  return false;
+}
+function parseMergeData(doc: any): any {
+  try { return doc?.mergeData ? JSON.parse(String(doc.mergeData)) : {}; } catch { return {}; }
 }
 export async function registerRoutes(
   app: Express,
@@ -10266,7 +10281,10 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
       const doc = await storage.getContractDocumentById(parseInt(req.params.id));
       if (!doc) return res.status(404).json({ message: "Document not found" });
       const content = String((doc as any).content ?? "");
-      res.json({ id: doc.id, title: doc.title, documentType: (doc as any).documentType, content });
+      const mergeData = parseMergeData(doc);
+      res.json({ id: doc.id, title: doc.title, documentType: (doc as any).documentType, content,
+        previewText: contractPreviewText(content, mergeData),
+        unresolvedFields: unresolvedMergeFields(content, mergeData) });
     } catch (error: any) {
       res.status(500).json({ message: error.message });
     }
@@ -10286,31 +10304,30 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
     if (line) out.push(line.trim());
     return out;
   }
-  // Phase 6: generate a printable PDF from a contract document using pdf-lib.
+  // Phase 6 + Gap 6: printable PDF via strict merge + contractPreviewText.
+  // Unresolved {{fields}} fail cleanly with 422 instead of printing raw
+  // placeholders/HTML; long contracts paginate onto new pages.
   reg("get", "/api/contract-documents/:id/pdf"); app.get("/api/contract-documents/:id/pdf", async (req, res) => {
     try {
       const actor = await requireAuth(req, res);
       if (!actor) return;
       const doc = await storage.getContractDocumentById(parseInt(req.params.id));
       if (!doc) return res.status(404).json({ message: "Document not found" });
+      const merged = mergeTemplate(String((doc as any).content ?? ""), parseMergeData(doc));
+      const text = contractPreviewText(merged, {});
       const pdfLib = await import("pdf-lib");
       const pdf = await pdfLib.PDFDocument.create();
-      const lines = String((doc as any).content ?? "").split(/\r?\n/);
-      const page = pdf.addPage([612, 792]);
       const helvetica = await pdf.embedFont(pdfLib.StandardFonts.Helvetica);
+      let page = pdf.addPage([612, 792]);
       let y = 750;
-      for (const raw of lines) {
-        const line = String(raw).trim();
-        if (!line) { y -= 14; continue; }
-        const cleaned = line.replace(/[\u0000-\b\u000b\f\u000e-\u001f]/g, "");
-        try {
-          const wrapped = wrapTextLines(cleaned, 95);
-          for (const seg of wrapped) {
-            if (y < 40) { y = 750; }
-            page.drawText(seg, { x: 50, y: y, size: 10, font: helvetica });
-            y -= 14;
-          }
-        } catch {}
+      for (const raw of text.split(/\r?\n/)) {
+        const line = String(raw).trim().replace(/[^\x20-\x7E\xA0-\xFF]/g, "");
+        if (!line) { y -= 14; if (y < 40) { page = pdf.addPage([612, 792]); y = 750; } continue; }
+        for (const seg of wrapTextLines(line, 95)) {
+          if (y < 40) { page = pdf.addPage([612, 792]); y = 750; }
+          try { page.drawText(seg, { x: 50, y, size: 10, font: helvetica }); } catch {}
+          y -= 14;
+        }
       }
       const bytes = await pdf.save();
       res.setHeader("Content-Type", "application/pdf");
@@ -10318,6 +10335,7 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
       res.setHeader("X-Content-Type-Options", "nosniff");
       res.send(Buffer.from(bytes));
     } catch (error: any) {
+      if (mergeFieldsErrorResponse(res, error)) return;
       res.status(500).json({ message: error.message });
     }
   });
@@ -10645,7 +10663,7 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
       } catch {
         mergeData = {};
       }
-      const merged = mergeTemplate(String((doc as any).content || ""), mergeData);
+      const merged = contractPreviewText(mergeTemplate(String((doc as any).content || ""), mergeData), {});
       res.json({
         envelope: {
           id: env.id,
@@ -10661,6 +10679,7 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
         document: { id: doc.id, title: doc.title, content: merged },
       });
     } catch (error: any) {
+      if (mergeFieldsErrorResponse(res, error)) return;
       res.status(500).json({ message: error.message });
     }
   });
@@ -10738,7 +10757,7 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
       } catch {
         mergeData = {};
       }
-      const merged = mergeTemplate(String((doc as any).content || ""), mergeData);
+      const merged = contractPreviewText(mergeTemplate(String((doc as any).content || ""), mergeData), {});
       const audit = (() => {
         try {
           const parsed = JSON.parse(String((env as any).auditJson || "[]"));
@@ -10788,6 +10807,7 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
       } catch {}
       res.json({ ok: true, signedPdfBase64 });
     } catch (error: any) {
+      if (mergeFieldsErrorResponse(res, error)) return;
       res.status(400).json({ message: error.message });
     }
   });
@@ -10827,7 +10847,7 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
           let mergeData: any = {};
           try { mergeData = (doc as any).mergeData ? JSON.parse(String((doc as any).mergeData)) : {}; } catch { mergeData = {}; }
           const fallback = (contract as any).mergeDataSnapshot || {};
-          const merged = mergeTemplate(String((doc as any).content || ""), { ...fallback, ...mergeData });
+          const merged = contractPreviewText(mergeTemplate(String((doc as any).content || ""), { ...fallback, ...mergeData }), {});
           docContent = merged;
         }
       }
@@ -10847,6 +10867,7 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
         document: { title: docTitle, content: docContent },
       });
     } catch (error: any) {
+      if (mergeFieldsErrorResponse(res, error)) return;
       res.status(500).json({ message: error.message });
     }
   });
@@ -10920,7 +10941,7 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
           let mergeData: any = {};
           try { mergeData = (doc as any).mergeData ? JSON.parse(String((doc as any).mergeData)) : {}; } catch { mergeData = {}; }
           const fallback = (contract as any).mergeDataSnapshot || {};
-          docContent = mergeTemplate(String((doc as any).content || ""), { ...fallback, ...mergeData });
+          docContent = contractPreviewText(mergeTemplate(String((doc as any).content || ""), { ...fallback, ...mergeData }), {});
         }
       }
       const auditLines = [
@@ -10960,6 +10981,7 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
       });
       res.json({ ok: true, signedPdfBase64 });
     } catch (error: any) {
+      if (mergeFieldsErrorResponse(res, error)) return;
       res.status(400).json({ message: error.message });
     }
   });
