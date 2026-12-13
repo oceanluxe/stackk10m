@@ -56,7 +56,20 @@ export const MAGIC_SIGNATURES: { mime: string; patterns: [number, number[]][] }[
   },
 ];
 
+const FTYP_BRAND_MIME: Record<string, string> = {
+  heic: "image/heic", heix: "image/heic", hevc: "image/heic", hevx: "image/heic",
+  mif1: "image/heif", mif2: "image/heif", msf1: "image/heif", heim: "image/heif", heis: "image/heif",
+  avif: "image/avif", avis: "image/avif",
+};
+export function detectFtypBrandMime(buf: Buffer): string | null {
+  if (buf.length < 12) return null;
+  if (buf[4] !== 0x66 || buf[5] !== 0x74 || buf[6] !== 0x79 || buf[7] !== 0x70) return null;
+  return FTYP_BRAND_MIME[buf.toString("latin1", 8, 12)] || null;
+}
+
 export function detectMimeFromMagic(buf: Buffer): string | null {
+  const brand = detectFtypBrandMime(buf);
+  if (brand) return brand;
   for (const entry of MAGIC_SIGNATURES) {
     for (const [offset, bytes] of entry.patterns) {
       if (offset + bytes.length > buf.length) continue;
@@ -85,9 +98,13 @@ export function detectVideoMime(buf: Buffer): "video/3gpp" | "video/mp4" | null 
 }
 
 export const IMAGE_MIME_TYPES = new Set(["image/jpeg", "image/png", "image/webp", "image/gif"]);
+/** Opportunity photos also accept phone-native HEIC/HEIF/AVIF (Gap 7).
+ *  Kept out of IMAGE_MIME_TYPES so MMS planning stays carrier-safe. */
+export const PROPERTY_PHOTO_MIME_TYPES = new Set([...IMAGE_MIME_TYPES, "image/heic", "image/heif", "image/avif"]);
 export const VIDEO_MIME_TYPES = new Set(["video/mp4", "video/3gpp"]);
 
 const IMAGE_EXTENSIONS = new Set([".jpg", ".jpeg", ".png", ".webp", ".gif"]);
+const PROPERTY_PHOTO_EXTENSIONS = new Set([...IMAGE_EXTENSIONS, ".heic", ".heif", ".avif"]);
 const VIDEO_EXTENSIONS = new Set([".mp4", ".3gp", ".3gpp", ".mov"]);
 
 /** Parse a byte-size env var: plain integer or suffixed (kb/mb/gb). */
@@ -130,20 +147,41 @@ export function validateMediaFile(input: {
   declaredMime: string;
   buffer: Buffer;
 }): MediaValidationResult {
+  return validateMediaFileWith(input, IMAGE_MIME_TYPES, IMAGE_EXTENSIONS, false);
+}
+
+/** Gap 7: opportunity photo validation — HEIC/HEIF/AVIF allowed, empty and
+ *  magic-mismatched files rejected (declared MIME alone is never trusted). */
+export function validatePropertyPhotoFile(input: {
+  fileName: string;
+  declaredMime: string;
+  buffer: Buffer;
+}): MediaValidationResult {
+  if (!input.buffer || input.buffer.length === 0) {
+    return { ok: false, code: "EMPTY_FILE", error: "Photo file is empty." };
+  }
+  return validateMediaFileWith(input, PROPERTY_PHOTO_MIME_TYPES, PROPERTY_PHOTO_EXTENSIONS, true);
+}
+
+function validateMediaFileWith(input: {
+  fileName: string;
+  declaredMime: string;
+  buffer: Buffer;
+}, imageMimes: Set<string>, imageExtensions: Set<string>, requireMagic: boolean): MediaValidationResult {
   const { fileName, declaredMime, buffer } = input;
   const sizeBytes = buffer.length;
   const cleanName = path.basename(fileName || "media");
   const ext = path.extname(cleanName).toLowerCase();
 
   const declared = String(declaredMime || "").split(";")[0].trim().toLowerCase();
-  const isImageDeclared = IMAGE_MIME_TYPES.has(declared);
+  const isImageDeclared = imageMimes.has(declared);
   const isVideoDeclared = VIDEO_MIME_TYPES.has(declared);
 
   if (!isImageDeclared && !isVideoDeclared) {
     return {
       ok: false,
       code: "UNSUPPORTED_MEDIA_TYPE",
-      error: `Unsupported media type "${declared}". Allowed: images (JPEG, PNG, WebP, GIF) and video (MP4, 3GPP).`,
+      error: `Unsupported media type "${declared}". Allowed: images (${[...imageMimes].map((m) => m.replace("image/", "").toUpperCase()).join(", ")}) and video (MP4, 3GPP).`,
     };
   }
 
@@ -153,7 +191,7 @@ export function validateMediaFile(input: {
     if (sizeBytes > maxImageUploadBytes()) {
       return { ok: false, code: "IMAGE_TOO_LARGE", error: `Image exceeds the ${Math.round(maxImageUploadBytes() / 1024 / 1024)} MB limit.` };
     }
-    if (!IMAGE_EXTENSIONS.has(ext)) {
+    if (!imageExtensions.has(ext)) {
       return { ok: false, code: "BAD_EXTENSION", error: `Extension "${ext || "(none)"}" is not allowed for images.` };
     }
   } else {
@@ -166,6 +204,9 @@ export function validateMediaFile(input: {
   }
 
   const detected = detectMimeFromMagic(buffer);
+  if (!detected && requireMagic && kind === "image") {
+    return { ok: false, code: "UNRECOGNIZED_IMAGE", error: "File content is not a recognized image (magic bytes do not match any allowed format)." };
+  }
   if (detected) {
     if (detected === "application/zip" || detected === "application/x-rar-compressed") {
       return { ok: false, code: "BLOCKED_ARCHIVE", error: "Archives are not allowed as media." };
@@ -176,7 +217,8 @@ export function validateMediaFile(input: {
       if (effective !== declared) {
         return { ok: false, code: "MIME_MISMATCH", error: `File content does not match declared type (declared ${declared}, detected ${effective}).` };
       }
-    } else if (detected !== declared) {
+    } else if (detected !== declared
+      && !(new Set(["image/heic", "image/heif"]).has(detected) && new Set(["image/heic", "image/heif"]).has(declared))) {
       return { ok: false, code: "MIME_MISMATCH", error: `File content does not match declared type (declared ${declared}, detected ${detected}).` };
     }
   }

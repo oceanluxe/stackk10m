@@ -130,8 +130,9 @@ function photoUploadErrorTitle(e: any) {
   const status = Number(e?.status);
   const msg = String(e?.message || "");
   if (status === 503 || msg.includes("storage is not configured")) {
-    return "Photo storage isn't configured on the server yet — add PROPERTY_PHOTOS_BUCKET and PROPERTY_PHOTOS_REGION to the environment (Settings → System).";
+    return "Photo storage error on the server — uploads fall back to database storage, so check Settings → System provider readiness (photoStorage) if this persists.";
   }
+  if (status === 422) return msg || "That photo format is not supported (JPEG, PNG, WebP, GIF, HEIC, AVIF).";
   if (status === 413) return "Upload too large — photos were auto-compressed; please try again with fewer photos.";
   return msg || "Upload failed";
 }

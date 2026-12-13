@@ -132,11 +132,11 @@ import { resolveTenant, saveTenantConfig } from "./services/tenant/tenant-store.
 import { FEATURE_LABELS, INTERNAL_ONLY_FEATURES, activationProgress, setActivationStep, tenantFeatureForApiPath, validateBranding } from "../shared/tenant.js";
 import { sendContractSigningEmail, sendContractReminderEmail } from "./services/contracts/email.js";
 import { startContractReminderWorker } from "./cron/contract-reminders.js";
-import { getPropertyPhotoSignedUrl, getPropertyPhotoContent, uploadPropertyPhoto, isPropertyPhotoStorageConfigured } from "./media/propertyPhotos.js";
+import { getPropertyPhotoSignedUrl, getPropertyPhotoContent, uploadPropertyPhoto, propertyPhotoStorageHealth } from "./media/propertyPhotos.js";
 import Stripe from "stripe";
 import { getDocumentContent, getDocumentSignedUrl, isDocumentVaultConfigured, makeDocumentStorageKey, sha256Hex, uploadDocumentObject } from "./media/documentVault.js";
 import { registerMediaRoutes } from "./media/media-routes.js";
-import { detectMimeFromMagic, maxMediaUploadBytes, maxImageUploadBytes, maxVideoUploadBytes, probeImageDimensions, validateMediaFile } from "./media/mime-guard.js";
+import { detectMimeFromMagic, maxMediaUploadBytes, maxImageUploadBytes, maxVideoUploadBytes, probeImageDimensions, validateMediaFile, validatePropertyPhotoFile, PROPERTY_PHOTO_MIME_TYPES } from "./media/mime-guard.js";
 import { getMediaAssetById, assertMediaTeam, attachMedia, setMediaDeliveryMode, listMediaByAttachments } from "./media/mediaVault.js";
 import { planMessageDelivery, linkFallbackText } from "./media/mms-plan.js";
 import { makeMediaShareUrl } from "./media/share-token.js";
@@ -797,6 +797,9 @@ export async function registerRoutes(
         "image/png",
         "image/gif",
         "image/webp",
+        "image/heic",
+        "image/heif",
+        "image/avif",
       ]);
       if (allowed.has(file.mimetype)) {
         cb(null, true);
@@ -6091,14 +6094,20 @@ export async function registerRoutes(
       if (!user) return;
       const key = decodeURIComponent(String(req.params.key || ""));
       if (!key) return res.status(400).json({ message: "Missing photo key" });
-      // Prefer S3 (signed redirect). Fall back to the DB blob store (stream).
+      // Gap 7: DB/S3 content first (fallback-written photos keep serving);
+      // signed redirect only if streaming found nothing.
+      const content = await getPropertyPhotoContent(key);
+      if (content) {
+        const safeType = content.contentType && PROPERTY_PHOTO_MIME_TYPES.has(content.contentType)
+          ? content.contentType : "application/octet-stream";
+        res.setHeader("Content-Type", safeType);
+        res.setHeader("X-Content-Type-Options", "nosniff");
+        res.setHeader("Cache-Control", "private, max-age=31536000, immutable");
+        return res.end(content.body);
+      }
       const url = await getPropertyPhotoSignedUrl(key);
       if (url) return res.redirect(url);
-      const content = await getPropertyPhotoContent(key);
-      if (!content) return res.status(404).json({ message: "Not found" });
-      if (content.contentType) res.setHeader("Content-Type", content.contentType);
-      res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
-      return res.end(content.body);
+      return res.status(404).json({ message: "Not found" });
     } catch (error: any) {
       res.status(500).json({ message: error.message });
     }
@@ -6112,19 +6121,34 @@ export async function registerRoutes(
       if (!property) return res.status(404).json({ message: "Opportunity not found" });
       const files = Array.isArray((req as any).files) ? ((req as any).files as any[]) : [];
       if (!files.length) return res.status(400).json({ message: "No files uploaded" });
+      // Gap 7: magic-byte validation for every file BEFORE storing any, so a
+      // bad file in a batch cannot leave orphaned uploads or partial state.
+      const validated: { file: any; mime: string }[] = [];
+      for (const f of files) {
+        const v = validatePropertyPhotoFile({
+          fileName: String(f.originalname || "photo"),
+          declaredMime: String(f.mimetype || ""),
+          buffer: Buffer.from(f.buffer || []),
+        });
+        if (!v.ok) return res.status(422).json({ message: `${f.originalname || "photo"}: ${v.error}`, code: v.code });
+        validated.push({ file: f, mime: v.mime });
+      }
       const existingRaw = Array.isArray((property as any).images) ? (property as any).images.filter(Boolean) : [];
       const uploaded: string[] = [];
-      for (const f of files) {
+      const backends: string[] = [];
+      for (const { file: f, mime } of validated) {
         const out = await uploadPropertyPhoto({
           opportunityId,
-          contentType: String(f.mimetype || "application/octet-stream"),
+          contentType: mime,
           body: f.buffer,
           originalName: String(f.originalname || "photo"),
         });
         uploaded.push(`property-photo:${out.storageKey}`);
+        backends.push(out.backend);
       }
       const updated = await storage.updateProperty(opportunityId, { images: [...uploaded, ...existingRaw] } as any);
-      res.json({ property: { ...(updated as any), images: resolvePropertyImages((updated as any).images) } });
+      res.json({ property: { ...(updated as any), images: resolvePropertyImages((updated as any).images) },
+        uploaded: uploaded.length, storageBackends: backends });
     } catch (error: any) {
       res.status(400).json({ message: error.message });
     }
@@ -9441,7 +9465,7 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
       const user = await requireAuth(req, res);
       if (!user) return;
       const readiness = await getProviderReadiness();
-      return res.json(readiness);
+      return res.json({ ...readiness, photoStorage: propertyPhotoStorageHealth() });
     } catch (error: any) {
       console.error("Provider readiness check failed:", error);
       res.status(500).json({ error: error?.message || "Internal error" });
