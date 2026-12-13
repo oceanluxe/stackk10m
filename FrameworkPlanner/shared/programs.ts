@@ -120,3 +120,23 @@ export const WIZARD_STEPS = [
   {key:"ai_assistant",label:"AI assistant setup"},
   {key:"activation",label:"Activation checklist"},
 ] as const;
+
+// ── Program-building access control (Benji, Dec 13, 2026) ──
+// Only admins or super admins can build programs: create, clone/snapshot,
+// or edit program config. Reuses the existing role model — global
+// isSuperAdmin flag, global "admin" role, or team membership admin/owner
+// (owner outranks admin in teamRoleRank). Managers, members, viewers,
+// agents and every other role can use/switch/import into programs, but
+// cannot build them. Server is the source of truth; UI mirrors this.
+export const PROGRAM_BUILD_FORBIDDEN = "Only admins or super admins can build programs";
+export function canBuildPrograms(
+  user: { isSuperAdmin?: boolean | null; role?: string | null } | null | undefined,
+  teamRole?: string | null,
+): boolean {
+  if (!user) return false;
+  if (user.isSuperAdmin) return true;
+  const role = String(user.role || "").trim().toLowerCase();
+  if (role === "admin" || role === "super_admin" || role === "super-admin" || role === "superadmin") return true;
+  const team = String(teamRole || "").trim().toLowerCase();
+  return team === "admin" || team === "owner";
+}

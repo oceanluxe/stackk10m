@@ -1,7 +1,8 @@
 import { useState } from "react";
 import { Link } from "wouter";
 import { useQuery } from "@tanstack/react-query";
-import { SEED_PROGRAMS, WIZARD_STEPS } from "@shared/programs";
+import { PROGRAM_BUILD_FORBIDDEN, SEED_PROGRAMS, WIZARD_STEPS, canBuildPrograms } from "@shared/programs";
+import { useAuth } from "@/contexts/AuthContext";
 import { apiRequest } from "@/lib/queryClient";
 
 /** Public program picker — before sign-in. No fake testimonials/counts. */
@@ -32,9 +33,32 @@ export default function ProgramsPage() {
 
 /** Setup wizard: program → branding → import own leads → AI → activation. */
 export function SetupWizardPage() {
+  const { user } = useAuth();
+  // Server is source of truth for program-building access; local role check
+  // is only a pre-fetch fallback. Only admins/super admins build programs.
+  const { data: programsData } = useQuery<any>({ queryKey:["/api/programs"], retry:false,
+    queryFn: async () => (await apiRequest("GET","/api/programs")).json() });
+  const canBuild = typeof programsData?.canBuildPrograms === "boolean"
+    ? programsData.canBuildPrograms : canBuildPrograms(user as any);
   const [step,setStep]=useState(0); const [slug,setSlug]=useState("wholesaling");
   const [brand,setBrand]=useState(""); const [csv,setCsv]=useState("address,city,state,zip,owner,phone,email\n");
   const [result,setResult]=useState<any>(null); const [error,setError]=useState("");
+  const [buildName,setBuildName]=useState(""); const [buildSells,setBuildSells]=useState("");
+  const [buildOffer,setBuildOffer]=useState(""); const [buildStages,setBuildStages]=useState("");
+  const [buildMsg,setBuildMsg]=useState("");
+  async function buildProgram(mode:"create"|"clone"|"edit"){
+    setBuildMsg(""); setError("");
+    try {
+      const stages = buildStages.split(",").map(x=>x.trim()).filter(Boolean);
+      const body:any = { name:buildName || undefined, sells:buildSells || undefined,
+        offer:buildOffer || undefined, pipelineStages:stages.length?stages:undefined };
+      const res = mode==="create" ? await apiRequest("POST","/api/programs",body)
+        : mode==="clone" ? await apiRequest("POST",`/api/programs/${slug}/clone`,{name:buildName})
+        : await apiRequest("PATCH",`/api/programs/${slug}`,body);
+      const data = await res.json();
+      setBuildMsg(`${mode==="create"?"Created":mode==="clone"?"Cloned":"Saved"} program: ${data.program?.name || data.program?.slug || slug}`);
+    } catch(e:any){ setError(e?.message||"Program build failed"); }
+  }
   async function runImport(dryRun:boolean){
     setError("");
     try { const res=await apiRequest("POST",`/api/programs/${slug}/wizard/import`,{csv,dryRun});
@@ -60,6 +84,22 @@ export function SetupWizardPage() {
         record the account in Settings → Tenant &amp; Activation. No account is created automatically.</p>}
       {step===4 && <p>Finish the activation checklist in Settings, then work your program pipeline.
         Records you import are tagged to <strong>{slug}</strong>.</p>}
+      <section aria-label="Program builder" style={{marginTop:32,borderTop:"1px solid #ddd",paddingTop:16}}>
+        <h2>Program builder</h2>
+        {canBuild ? <div>
+          <p>Create, clone, or edit program config (stages, offer, commission, scoring). Admins and super admins only.</p>
+          <label>Program name <input value={buildName} onChange={e=>setBuildName(e.target.value)} placeholder="New program name" /></label>{" "}
+          <label>Sells <input value={buildSells} onChange={e=>setBuildSells(e.target.value)} /></label>{" "}
+          <label>Offer <input value={buildOffer} onChange={e=>setBuildOffer(e.target.value)} /></label>{" "}
+          <label>Pipeline stages (comma-separated) <input value={buildStages} onChange={e=>setBuildStages(e.target.value)} placeholder="lead, contacted, closed_paid" /></label>
+          <div style={{marginTop:8}}>
+            <button onClick={()=>buildProgram("create")}>Create program</button>{" "}
+            <button onClick={()=>buildProgram("clone")}>Clone selected program</button>{" "}
+            <button onClick={()=>buildProgram("edit")}>Save edits to selected program</button>
+          </div>
+          {buildMsg && <p>{buildMsg}</p>}
+        </div> : <p>{PROGRAM_BUILD_FORBIDDEN}. You can still switch programs and import your own leads into an existing program above.</p>}
+      </section>
       <div style={{marginTop:16}}>
         <button disabled={step===0} onClick={()=>setStep(step-1)}>Back</button>{" "}
         <button disabled={step===WIZARD_STEPS.length-1} onClick={()=>setStep(step+1)}>Next</button>

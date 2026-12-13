@@ -130,7 +130,7 @@ import { generateOfferLetterPdf } from "./services/mailer/offer-letter.js";
 import { createMailerEnrollment, getMailerEnrollment, getMailerPdfBase64, listMailerEnrollments, markMailerEnrollment } from "./services/mailer/mailer-store.js";
 import { resolveTenant, saveTenantConfig } from "./services/tenant/tenant-store.js";
 import { listPrograms, getProgram, saveProgram, cloneProgram, wizardImport } from "./services/programs/programs.js";
-import { SEED_PROGRAMS, WIZARD_STEPS, programFeaturesForTier, validateProgramConfig } from "../shared/programs.js";
+import { SEED_PROGRAMS, WIZARD_STEPS, PROGRAM_BUILD_FORBIDDEN, canBuildPrograms, programFeaturesForTier, validateProgramConfig } from "../shared/programs.js";
 import { FEATURE_LABELS, INTERNAL_ONLY_FEATURES, activationProgress, setActivationStep, tenantFeatureForApiPath, validateBranding } from "../shared/tenant.js";
 import { sendContractSigningEmail, sendContractReminderEmail } from "./services/contracts/email.js";
 import { startContractReminderWorker } from "./cron/contract-reminders.js";
@@ -483,6 +483,26 @@ async function requireActiveTeam(req: any, res: any, input?: { minRole?: "viewer
   const min = input?.minRole ? teamRoleRank(input.minRole) : 1;
   if (teamRoleRank(membership.role) < min) {
     res.status(403).json({ message: "Forbidden" });
+    return null;
+  }
+  return { user, membership, teamId };
+}
+
+// Program building (create/clone/edit config) is admins/super-admins only
+// (Benji, Dec 13, 2026). Server is source of truth; clean 403 otherwise.
+// Regular members keep program switching and wizard import into existing
+// programs. A global admin/super-admin may build even without a team.
+async function requireProgramBuilder(req: any, res: any) {
+  const user = await requireAuth(req, res);
+  if (!user) return null;
+  const teamId = await getOrInitActiveTeamId(req, user.id);
+  let membership: any = null;
+  if (teamId && !user.isSuperAdmin) {
+    membership = await storage.getTeamMemberByTeamAndUser(teamId, user.id);
+    if (membership && String(membership.status || "").toLowerCase() !== "active") membership = null;
+  }
+  if (!canBuildPrograms(user, membership?.role)) {
+    res.status(403).json({ message: PROGRAM_BUILD_FORBIDDEN });
     return null;
   }
   return { user, membership, teamId };
@@ -5888,21 +5908,37 @@ export async function registerRoutes(
       const teamId = await getOrInitActiveTeamId(req, user.id);
       const { config } = await resolveTenant(teamId);
       const programs = await listPrograms(teamId);
-      res.json({ tier: config.tier, programs: programs.map(p => ({ ...p, features: programFeaturesForTier(p, config.tier) })) });
+      let membership: any = null;
+      if (teamId && !user.isSuperAdmin) {
+        membership = await storage.getTeamMemberByTeamAndUser(teamId, user.id);
+        if (membership && String(membership.status || "").toLowerCase() !== "active") membership = null;
+      }
+      res.json({ tier: config.tier, canBuildPrograms: canBuildPrograms(user, membership?.role),
+        programs: programs.map(p => ({ ...p, features: programFeaturesForTier(p, config.tier) })) });
     } catch (e:any) { res.status(500).json({ message:e.message }); }
   });
   reg("post", "/api/programs"); app.post("/api/programs", async (req, res) => {
-    try { const ctx = await requireActiveTeam(req, res, { minRole:"admin" }); if (!ctx) return;
+    try { const ctx = await requireProgramBuilder(req, res); if (!ctx) return;
       const v = validateProgramConfig(req.body || {}); if (!v.ok) return res.status(422).json({ message:v.error });
       res.json({ program: await saveProgram({ program:v.program, teamId:ctx.teamId, userId:ctx.user.id }) });
     } catch (e:any) { res.status(500).json({ message:e.message }); }
   });
   reg("post", "/api/programs/:slug/clone"); app.post("/api/programs/:slug/clone", async (req, res) => {
-    try { const ctx = await requireActiveTeam(req, res, { minRole:"admin" }); if (!ctx) return;
+    try { const ctx = await requireProgramBuilder(req, res); if (!ctx) return;
       const program = await cloneProgram({ sourceSlug:String(req.params.slug), name:String(req.body?.name||""),
         slug:req.body?.slug, teamId:ctx.teamId, userId:ctx.user.id });
       res.json({ program, contactsCopied:false });
     } catch (e:any) { res.status(422).json({ message:e.message }); }
+  });
+  reg("patch", "/api/programs/:slug"); app.patch("/api/programs/:slug", async (req, res) => {
+    try { const ctx = await requireProgramBuilder(req, res); if (!ctx) return;
+      const slug = String(req.params.slug);
+      const existing = await getProgram(slug, ctx.teamId);
+      if (!existing) return res.status(404).json({ message:"Program not found" });
+      const v = validateProgramConfig({ ...existing, ...(req.body || {}), slug });
+      if (!v.ok) return res.status(422).json({ message:v.error });
+      res.json({ program: await saveProgram({ program:v.program, teamId:ctx.teamId, userId:ctx.user.id }) });
+    } catch (e:any) { res.status(500).json({ message:e.message }); }
   });
   reg("post", "/api/programs/:slug/wizard/import"); app.post("/api/programs/:slug/wizard/import", async (req, res) => {
     try { const ctx = await requireActiveTeam(req, res, { minRole:"member" }); if (!ctx) return;
