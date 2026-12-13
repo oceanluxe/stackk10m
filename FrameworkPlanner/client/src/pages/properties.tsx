@@ -16,6 +16,7 @@ import { useAuth } from "@/contexts/AuthContext";
 import { toast } from "sonner";
 import { PipelineBoard } from "@/components/pipeline/PipelineBoard";
 import { useTruthfulCounts } from "@/hooks/useTruthfulCounts";
+import { useActiveProgram } from "@/lib/activeProgram";
 import { OpportunityPipelineCard } from "@/components/pipeline/OpportunityPipelineCard";
 import { EntityActivity } from "@/components/activity/EntityActivity";
 import { CrmImportExportDialog } from "@/components/crm/CrmImportExportDialog";
@@ -747,10 +748,11 @@ export default function Opportunities() {
     }
   }, []);
 
+  const activeProgram = useActiveProgram();
   const { data: properties = [], isLoading } = useQuery<Property[]>({
-    queryKey: ["/api/opportunities"],
+    queryKey: ["/api/opportunities", activeProgram],
     queryFn: async () => {
-      const res = await fetch("/api/opportunities");
+      const res = await fetch(`/api/opportunities?program=${encodeURIComponent(activeProgram)}`);
       if (!res.ok) throw new Error("Failed to fetch opportunities");
       return res.json();
     }

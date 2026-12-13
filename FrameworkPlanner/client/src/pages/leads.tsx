@@ -1,4 +1,5 @@
 import { Layout } from "@/components/layout/Layout";
+import { useActiveProgram } from "@/lib/activeProgram";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import {
@@ -224,7 +225,8 @@ export default function Leads() {
     const id = setTimeout(() => setAppliedFilters(filters), 250);
     return () => clearTimeout(id);
   }, [filters]);
-  const leadsQueryKey = useMemo(() => ["leads", appliedFilters], [appliedFilters]);
+  const activeProgram = useActiveProgram();
+  const leadsQueryKey = useMemo(() => ["leads", appliedFilters, activeProgram], [appliedFilters, activeProgram]);
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
@@ -323,6 +325,7 @@ export default function Leads() {
     initialPageParam: 0,
     queryFn: async ({ pageParam }) => {
       const p = new URLSearchParams();
+      p.set("program", activeProgram);
       p.set("limit", String(pageSize));
       p.set("offset", String(pageParam || 0));
       if (appliedFilters.query?.trim()) p.set("q", appliedFilters.query.trim());

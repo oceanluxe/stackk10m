@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { Link } from "wouter";
 import { useQuery } from "@tanstack/react-query";
-import { PROGRAM_BUILD_FORBIDDEN, SEED_PROGRAMS, WIZARD_STEPS, canBuildPrograms } from "@shared/programs";
+import { PROGRAM_BUILD_FORBIDDEN, PROGRAM_DEFINITION_POINTS, SEED_PROGRAMS, WIZARD_STEPS, canBuildPrograms, programDefinitionCompleteness, seedProgram } from "@shared/programs";
 import { useAuth } from "@/contexts/AuthContext";
 import { apiRequest } from "@/lib/queryClient";
 
@@ -46,12 +46,33 @@ export function SetupWizardPage() {
   const [buildName,setBuildName]=useState(""); const [buildSells,setBuildSells]=useState("");
   const [buildOffer,setBuildOffer]=useState(""); const [buildStages,setBuildStages]=useState("");
   const [buildMsg,setBuildMsg]=useState("");
+  const [buildAudience,setBuildAudience]=useState(""); const [buildChannels,setBuildChannels]=useState("");
+  const [buildClosed,setBuildClosed]=useState(""); const [buildPayPath,setBuildPayPath]=useState("");
+  const [buildRate,setBuildRate]=useState(""); const [buildPrice,setBuildPrice]=useState("50");
+  const [buildRelas,setBuildRelas]=useState(""); const [buildScripts,setBuildScripts]=useState("");
+  const [buildDef,setBuildDef]=useState<Record<string,string>>({});
+  const selectedSeed = seedProgram(slug);
+  const completeness = programDefinitionCompleteness(selectedSeed?.definition);
   async function buildProgram(mode:"create"|"clone"|"edit"){
     setBuildMsg(""); setError("");
     try {
       const stages = buildStages.split(",").map(x=>x.trim()).filter(Boolean);
-      const body:any = { name:buildName || undefined, sells:buildSells || undefined,
-        offer:buildOffer || undefined, pipelineStages:stages.length?stages:undefined };
+      const definition:any = {};
+      for (const pt of PROGRAM_DEFINITION_POINTS) {
+        const summary = (buildDef[pt.key]||"").trim();
+        if (summary) definition[pt.key] = { status: summary.startsWith("TBD") ? "tbd" : "defined", summary, details: [] };
+      }
+      let relasWeights:any = undefined;
+      if (buildRelas.trim()) { try { relasWeights = JSON.parse(buildRelas); } catch { setError("RELAS weights must be JSON, e.g. {\"absentee\":30}"); return; } }
+      const scripts = buildScripts.split("\n").map(l=>l.trim()).filter(Boolean).map(l=>{
+        const [key,label,...rest]=l.split("|"); return { key:(key||"script").trim(), label:(label||key||"Script").trim(), body:rest.join("|").trim() }; });
+      const body:any = { name:buildName || undefined, sells:buildSells || undefined, audience:buildAudience || undefined,
+        offer:buildOffer || undefined, pipelineStages:stages.length?stages:undefined,
+        channels: buildChannels.split(",").map(x=>x.trim()).filter(Boolean).length ? buildChannels.split(",").map(x=>x.trim()).filter(Boolean) : undefined,
+        commissionRule: (buildClosed||buildPayPath||buildRate) ? { closedDefinition:buildClosed||undefined, payPath:buildPayPath||undefined, rateLabel:buildRate||undefined } : undefined,
+        monthlyPriceUsd: buildPrice ? Number(buildPrice) : undefined,
+        relasWeights, scripts: scripts.length?scripts:undefined,
+        definition: Object.keys(definition).length?definition:undefined };
       const res = mode==="create" ? await apiRequest("POST","/api/programs",body)
         : mode==="clone" ? await apiRequest("POST",`/api/programs/${slug}/clone`,{name:buildName})
         : await apiRequest("PATCH",`/api/programs/${slug}`,body);
@@ -92,6 +113,24 @@ export function SetupWizardPage() {
           <label>Sells <input value={buildSells} onChange={e=>setBuildSells(e.target.value)} /></label>{" "}
           <label>Offer <input value={buildOffer} onChange={e=>setBuildOffer(e.target.value)} /></label>{" "}
           <label>Pipeline stages (comma-separated) <input value={buildStages} onChange={e=>setBuildStages(e.target.value)} placeholder="lead, contacted, closed_paid" /></label>
+          <div style={{display:"grid",gap:8,marginTop:8}}>
+            <label>Audience <input value={buildAudience} onChange={e=>setBuildAudience(e.target.value)} /></label>
+            <label>Closed = paid definition <input value={buildClosed} onChange={e=>setBuildClosed(e.target.value)} placeholder="Assignment fee paid at closing" /></label>
+            <label>Pay path <input value={buildPayPath} onChange={e=>setBuildPayPath(e.target.value)} /></label>
+            <label>Commission / rate <input value={buildRate} onChange={e=>setBuildRate(e.target.value)} placeholder="70/30, $3/mo residual, 10%" /></label>
+            <label>Monthly price USD (package) <input value={buildPrice} onChange={e=>setBuildPrice(e.target.value)} inputMode="numeric" /></label>
+            <label>Channels (comma-separated) <input value={buildChannels} onChange={e=>setBuildChannels(e.target.value)} placeholder="mailer, campaigns, field_mode, contracts" /></label>
+            <label>RELAS weights JSON <input value={buildRelas} onChange={e=>setBuildRelas(e.target.value)} placeholder='{"absentee":30,"vacancy":10}' /></label>
+            <label>Scripts (one per line: key | label | body; mark DRAFT until approved)
+              <textarea rows={4} style={{width:"100%"}} value={buildScripts} onChange={e=>setBuildScripts(e.target.value)} /></label>
+            <fieldset><legend>15-point definition — {selectedSeed?.name}: {completeness.answered}/{completeness.total} answered ({completeness.defined} defined, {completeness.draft} draft, {completeness.tbd} TBD)</legend>
+              {PROGRAM_DEFINITION_POINTS.map(pt=>(
+                <label key={pt.key} style={{display:"block",marginTop:6}}>{pt.label}
+                  <input style={{width:"100%"}} value={buildDef[pt.key] ?? selectedSeed?.definition?.[pt.key]?.summary ?? ""}
+                    onChange={e=>setBuildDef({...buildDef,[pt.key]:e.target.value})} /></label>))}
+              <p>Metrics, AI assistant context, contracts, fulfilment, access and package are points 10–15 above. TBD = not defined yet, never invented.</p>
+            </fieldset>
+          </div>
           <div style={{marginTop:8}}>
             <button onClick={()=>buildProgram("create")}>Create program</button>{" "}
             <button onClick={()=>buildProgram("clone")}>Clone selected program</button>{" "}

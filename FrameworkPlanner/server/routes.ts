@@ -3479,6 +3479,7 @@ export async function registerRoutes(
         if (!Number.isNaN(d.getTime())) nextFollowUpTo = d;
       }
       const { items, total } = await storage.listLeads({
+        programSlug: typeof req.query?.program === "string" ? req.query.program : undefined,
         q,
         status,
         statusIn,
@@ -5692,8 +5693,10 @@ export async function registerRoutes(
       const assignedTo = assignedToRaw ? parseInt(assignedToRaw, 10) : undefined;
       const q = typeof req.query?.q === "string" ? req.query.q.trim() : "";
       // Search must find by address / O-id across the full set, not just page 1.
-      const fetched = q ? await storage.getProperties(undefined, 0, assignedTo) : await storage.getProperties(limit, offset, assignedTo);
-      const allProperties = q ? searchOpportunities(fetched || [], q).slice(offset, offset + (limit || 50)) : fetched;
+      const program = typeof req.query?.program === "string" ? req.query.program.trim() : "";
+      const fetched = (q || program) ? await storage.getProperties(undefined, 0, assignedTo) : await storage.getProperties(limit, offset, assignedTo);
+      const scoped = program ? (fetched || []).filter((p:any)=>(p.programSlug || "wholesaling") === program) : (fetched || []);
+      const allProperties = q ? searchOpportunities(scoped, q).slice(offset, offset + (limit || 50)) : (program ? scoped.slice(offset, offset + (limit || 50)) : fetched);
       res.json(
         (allProperties || []).map((p: any) => ({
           ...p,
@@ -13481,6 +13484,7 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
         type: z.string().trim().min(1).optional(),
         priority: z.string().trim().min(1).optional(),
         relatedEntityType: z.string().trim().min(1).optional(),
+        program: z.string().trim().min(1).max(60).optional(),
         relatedEntityId: z.coerce.number().int().positive().optional(),
         dueFrom: z.coerce.date().optional(),
         dueTo: z.coerce.date().optional(),
@@ -13505,6 +13509,7 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
           type: q.type,
           priority: q.priority,
           relatedEntityType: q.relatedEntityType,
+          programSlug: (q as any).program,
           relatedEntityId: q.relatedEntityId,
           dueFrom: q.dueFrom,
           dueTo: q.dueTo,

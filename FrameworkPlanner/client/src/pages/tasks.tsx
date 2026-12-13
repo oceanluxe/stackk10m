@@ -21,6 +21,7 @@ import { toast } from "sonner";
 import { useLocation, useSearch } from "wouter";
 import { getEntityFilterFromLocation, leadUrl, opportunityUrl } from "@/lib/deepLinks";
 import { useTruthfulCounts } from "@/hooks/useTruthfulCounts";
+import { useActiveProgram } from "@/lib/activeProgram";
 
 type Task = {
   id: number;
@@ -187,8 +188,10 @@ export default function TasksPage() {
 
 
 
+  const activeProgram = useActiveProgram();
   const params = useMemo(() => {
     const p = new URLSearchParams();
+    p.set("program", activeProgram);
     p.set("limit", "200");
     p.set("includeCompleted", "true");
     if (assignee === "me" && typeof user?.id === "number") p.set("assignedToUserId", String(user.id));
@@ -203,7 +206,7 @@ export default function TasksPage() {
       p.set("relatedEntityId", String(entityFilter.relatedEntityId));
     }
     return p;
-  }, [assignee, dueFrom, dueTo, entityFilter.relatedEntityId, entityFilter.relatedEntityType, priority, status, type, user?.id]);
+  }, [activeProgram, assignee, dueFrom, dueTo, entityFilter.relatedEntityId, entityFilter.relatedEntityType, priority, status, type, user?.id]);
 
   const listKey = useMemo(() => `/api/tasks?${params.toString()}`, [params]);
 

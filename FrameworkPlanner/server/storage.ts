@@ -197,6 +197,7 @@ export interface IStorage {
     createdFrom?: Date;
     createdTo?: Date;
     allowedAssignedToUserIds?: number[];
+    programSlug?: string;
     limit?: number;
     offset?: number;
   }): Promise<{ items: Lead[]; total: number }>;
@@ -535,6 +536,7 @@ export interface IStorage {
       relatedEntityId?: number;
       dueFrom?: Date;
       dueTo?: Date;
+      programSlug?: string;
       includeCompleted?: boolean;
       limit?: number;
       offset?: number;
@@ -956,6 +958,7 @@ export class DatabaseStorage implements IStorage {
     createdFrom?: Date;
     createdTo?: Date;
     allowedAssignedToUserIds?: number[];
+    programSlug?: string;
     limit?: number;
     offset?: number;
   }): Promise<{ items: Lead[]; total: number }> {
@@ -985,6 +988,8 @@ export class DatabaseStorage implements IStorage {
       if (status && status !== "all") whereParts.push(eq(leads.status, status));
     }
 
+    const programSlug = String((input as any).programSlug || "").trim();
+    if (programSlug) whereParts.push(eq((leads as any).programSlug, programSlug));
     const zip = String(input.zip || "").trim();
     if (zip) whereParts.push(eq(leads.zipCode, zip));
 
@@ -3863,6 +3868,7 @@ export class DatabaseStorage implements IStorage {
       relatedEntityId?: number;
       dueFrom?: Date;
       dueTo?: Date;
+      programSlug?: string;
       includeCompleted?: boolean;
       limit?: number;
       offset?: number;
@@ -3884,6 +3890,7 @@ export class DatabaseStorage implements IStorage {
     if (input.type) whereParts.push(eq(tasks.type, input.type));
     if (input.priority) whereParts.push(eq(tasks.priority, input.priority));
     if (input.relatedEntityType) whereParts.push(eq(tasks.relatedEntityType, input.relatedEntityType));
+    if ((input as any).programSlug) whereParts.push(eq((tasks as any).programSlug, String((input as any).programSlug)));
     if (typeof input.relatedEntityId === "number") whereParts.push(eq(tasks.relatedEntityId, input.relatedEntityId));
 
     if (!input.status && !input.includeCompleted) {
