@@ -67,6 +67,8 @@ const AutomationsPage = React.lazy(() => import("@/pages/automations"));
 const AuditPage = React.lazy(() => import("@/pages/audit"));
 const AuditLogPage = React.lazy(() => import("@/pages/audit-log"));
 const EnrichmentReviewPage = React.lazy(() => import("@/pages/enrichment-review"));
+const ProgramsPage = React.lazy(() => import("@/pages/programs"));
+const SetupWizardPage = React.lazy(() => import("@/pages/programs").then(m => ({ default: m.SetupWizardPage })));
 
 function ProtectedRoute({ component: Component }: { component: React.ComponentType }) {
   const { isAuthenticated, loading } = useAuth();
@@ -126,6 +128,8 @@ function Router() {
   return (
     <Switch>
       {/* Auth Routes */}
+      <Route path="/programs" component={() => <ProgramsPage />} />
+      <Route path="/setup-wizard" component={() => <ProtectedRoute component={SetupWizardPage} />} />
       <Route path="/login" component={() => (isAuthenticated ? <Redirect to="/" /> : <Login />)} />
       <Route path="/signup" component={() => (isAuthenticated ? <Redirect to="/" /> : <Signup />)} />
       <Route path="/forgot-password" component={() => <ForgotPassword />} />

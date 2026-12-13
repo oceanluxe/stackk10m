@@ -129,6 +129,8 @@ import { queueMailer, mailerSteps } from "./services/mailer/mailer.js";
 import { generateOfferLetterPdf } from "./services/mailer/offer-letter.js";
 import { createMailerEnrollment, getMailerEnrollment, getMailerPdfBase64, listMailerEnrollments, markMailerEnrollment } from "./services/mailer/mailer-store.js";
 import { resolveTenant, saveTenantConfig } from "./services/tenant/tenant-store.js";
+import { listPrograms, getProgram, saveProgram, cloneProgram, wizardImport } from "./services/programs/programs.js";
+import { SEED_PROGRAMS, WIZARD_STEPS, programFeaturesForTier, validateProgramConfig } from "../shared/programs.js";
 import { FEATURE_LABELS, INTERNAL_ONLY_FEATURES, activationProgress, setActivationStep, tenantFeatureForApiPath, validateBranding } from "../shared/tenant.js";
 import { sendContractSigningEmail, sendContractReminderEmail } from "./services/contracts/email.js";
 import { startContractReminderWorker } from "./cron/contract-reminders.js";
@@ -5872,6 +5874,46 @@ export async function registerRoutes(
       res.json({ activation: resolved.activation, activationProgress: activationProgress(resolved.activation),
         aiAssistantAccountCreated: false });
     } catch (error: any) { res.status(500).json({ message: error.message }); }
+  });
+
+  // BMAD multi-program sales tool: public picker catalog (pre-sign-in),
+  // program CRUD/clone (snapshot config-only), setup-wizard import.
+  reg("get", "/api/public/programs"); app.get("/api/public/programs", async (_req, res) => {
+    res.json({ programs: SEED_PROGRAMS.map(p => ({ slug:p.slug, name:p.name, sells:p.sells, audience:p.audience,
+      offer:p.offer, monthlyPriceUsd:50, whiteLabel:true, aiAssistantIncluded:true, aiAssistantSetupAtActivation:true,
+      commissionRule:p.commissionRule, pipelineStages:p.pipelineStages })) });
+  });
+  reg("get", "/api/programs"); app.get("/api/programs", async (req, res) => {
+    try { const user = await requireAuth(req, res); if (!user) return;
+      const teamId = await getOrInitActiveTeamId(req, user.id);
+      const { config } = await resolveTenant(teamId);
+      const programs = await listPrograms(teamId);
+      res.json({ tier: config.tier, programs: programs.map(p => ({ ...p, features: programFeaturesForTier(p, config.tier) })) });
+    } catch (e:any) { res.status(500).json({ message:e.message }); }
+  });
+  reg("post", "/api/programs"); app.post("/api/programs", async (req, res) => {
+    try { const ctx = await requireActiveTeam(req, res, { minRole:"admin" }); if (!ctx) return;
+      const v = validateProgramConfig(req.body || {}); if (!v.ok) return res.status(422).json({ message:v.error });
+      res.json({ program: await saveProgram({ program:v.program, teamId:ctx.teamId, userId:ctx.user.id }) });
+    } catch (e:any) { res.status(500).json({ message:e.message }); }
+  });
+  reg("post", "/api/programs/:slug/clone"); app.post("/api/programs/:slug/clone", async (req, res) => {
+    try { const ctx = await requireActiveTeam(req, res, { minRole:"admin" }); if (!ctx) return;
+      const program = await cloneProgram({ sourceSlug:String(req.params.slug), name:String(req.body?.name||""),
+        slug:req.body?.slug, teamId:ctx.teamId, userId:ctx.user.id });
+      res.json({ program, contactsCopied:false });
+    } catch (e:any) { res.status(422).json({ message:e.message }); }
+  });
+  reg("post", "/api/programs/:slug/wizard/import"); app.post("/api/programs/:slug/wizard/import", async (req, res) => {
+    try { const ctx = await requireActiveTeam(req, res, { minRole:"member" }); if (!ctx) return;
+      const slug = String(req.params.slug);
+      if (!(await getProgram(slug, ctx.teamId))) return res.status(404).json({ message:"Program not found" });
+      res.json(await wizardImport({ programSlug:slug, csv:String(req.body?.csv||""), dryRun:Boolean(req.body?.dryRun) }));
+    } catch (e:any) { res.status(500).json({ message:e.message }); }
+  });
+  reg("get", "/api/programs/wizard/steps"); app.get("/api/programs/wizard/steps", async (req, res) => {
+    const user = await requireAuth(req, res); if (!user) return;
+    res.json({ steps: WIZARD_STEPS });
   });
   // Gap 4: queue a mailer (manual send only — nothing sends here). Enrollment
   // is keyed to the opportunity; a source lead is optional (fixes the old

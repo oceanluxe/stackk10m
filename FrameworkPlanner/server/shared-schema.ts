@@ -27,6 +27,7 @@ export const leads = pgTable("leads", {
   relasConfidence: decimal("relas_confidence", { precision: 4, scale: 2 }),
   relasReasons: jsonb("relas_reasons"),
   relasScoredAt: timestamp("relas_scored_at"),
+  programSlug: varchar("program_slug", { length: 60 }).notNull().default("wholesaling"),
   motivation: varchar("motivation", { length: 50 }),
   status: varchar("status", { length: 50 }).default("new"),
   notes: text("notes"),
@@ -233,6 +234,7 @@ export const properties = pgTable("properties", {
   relasConfidence: decimal("relas_confidence", { precision: 4, scale: 2 }),
   relasReasons: jsonb("relas_reasons"),
   relasScoredAt: timestamp("relas_scored_at"),
+  programSlug: varchar("program_slug", { length: 60 }).notNull().default("wholesaling"),
   createdAt: timestamp("created_at").defaultNow(),
   updatedAt: timestamp("updated_at").defaultNow(),
 });
@@ -1306,6 +1308,7 @@ export type InsertUserNotification = z.infer<typeof insertUserNotificationSchema
 export const tasks = pgTable("tasks", {
   id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
   title: varchar("title", { length: 255 }).notNull(),
+  programSlug: varchar("program_slug", { length: 60 }).notNull().default("wholesaling"),
   description: text("description"),
   type: varchar("type", { length: 80 }).default("general"),
   legacyTaskId: integer("legacy_task_id"),
@@ -2405,3 +2408,19 @@ export const tenantConfigs = pgTable("tenant_configs", {
 export const insertTenantConfigSchema = createInsertSchema(tenantConfigs).omit({ id: true, createdAt: true, updatedAt: true } as any);
 export type TenantConfigRow = typeof tenantConfigs.$inferSelect;
 export type InsertTenantConfig = z.infer<typeof insertTenantConfigSchema>;
+
+// MULTI-PROGRAM SALES TOOL (BMAD Dec 12, 2026)
+export const programs = pgTable("programs", {
+  id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
+  slug: varchar("slug", { length: 60 }).notNull().unique(),
+  teamId: integer("team_id"), name: varchar("name", { length: 120 }).notNull(),
+  config: jsonb("config").notNull().default({}), isTemplate: boolean("is_template").notNull().default(false),
+  clonedFromSlug: varchar("cloned_from_slug", { length: 60 }), createdBy: integer("created_by"),
+  createdAt: timestamp("created_at").defaultNow(), updatedAt: timestamp("updated_at").defaultNow(),
+});
+export const programMembers = pgTable("program_members", {
+  id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
+  programSlug: varchar("program_slug", { length: 60 }).notNull(), userId: integer("user_id").notNull(),
+  teamId: integer("team_id"), role: varchar("role", { length: 20 }).notNull().default("member"),
+  createdAt: timestamp("created_at").defaultNow(),
+});

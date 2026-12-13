@@ -42,6 +42,7 @@ import { cn } from "@/lib/utils";
 import { useAuth } from "@/contexts/AuthContext";
 import { useSidebar } from "@/contexts/SidebarContext";
 import { useTenant } from "@/lib/tenant";
+import { ProgramSwitcher } from "./ProgramSwitcher";
 import { useQuery } from "@tanstack/react-query";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
@@ -210,6 +211,7 @@ export function Sidebar() {
           {isExpanded ? <ChevronLeft className="h-4 w-4" /> : <ChevronRight className="h-4 w-4" />}
         </button>
         
+        {isExpanded && <ProgramSwitcher />}
         <div className="flex-1 scroll-y-container py-6 transition-all duration-300">
           <nav className={cn("space-y-1.5", isExpanded ? "px-3" : "px-2")}>
             {primaryNavigation.map((item, idx) => {
