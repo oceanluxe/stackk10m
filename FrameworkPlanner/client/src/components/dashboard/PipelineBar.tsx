@@ -2,6 +2,7 @@ import { Card, CardContent } from "@/components/ui/card";
 import { useQuery } from "@tanstack/react-query";
 import { Users, Handshake, FileText, CheckCircle2 } from "lucide-react";
 import { useLocation } from "wouter";
+import { useTruthfulCounts, serverOr } from "@/hooks/useTruthfulCounts";
 
 export function PipelineBar() {
   const [, setLocation] = useLocation();
@@ -21,11 +22,25 @@ export function PipelineBar() {
     queryKey: ['/api/contract-documents'],
   });
 
+  // Gap 1: headline stage counts from the full dataset, not loaded rows.
+  const { counts: truthful } = useTruthfulCounts();
+
   // Calculate counts for each stage
-  const leadCount = Number(stats?.activeLeads || 0);
-  const negotiationCount = opportunities.filter((o: any) => o.status === 'active' || o.status === 'negotiation').length;
-  const contractCount = contractDocuments.filter((c: any) => c.status === 'draft' || c.status === 'sent' || c.status === 'executed').length;
-  const closedCount = contractDocuments.filter((c: any) => c.status === 'closed').length;
+  const leadCount = serverOr(truthful?.leadsActive, Number(stats?.activeLeads || 0));
+  const negotiationCount = serverOr(
+    truthful ? (truthful.opportunitiesByStatus?.active || 0) + (truthful.opportunitiesByStatus?.negotiation || 0) : undefined,
+    opportunities.filter((o: any) => o.status === 'active' || o.status === 'negotiation').length,
+  );
+  const contractCount = serverOr(
+    truthful?.contractDocumentsInFlight,
+    contractDocuments.filter((c: any) => c.status === 'draft' || c.status === 'sent' || c.status === 'executed').length,
+  );
+  // Closed = opportunities in stage 'closed', same definition as the
+  // dashboard KPI (previously contract documents with status 'closed').
+  const closedCount = serverOr(
+    truthful?.opportunitiesByStage?.closed,
+    opportunities.filter((o: any) => String(o.stage || '') === 'closed').length,
+  );
 
   const stages = [
     {

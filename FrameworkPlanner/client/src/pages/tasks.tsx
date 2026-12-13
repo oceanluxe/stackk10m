@@ -20,6 +20,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
 import { useLocation, useSearch } from "wouter";
 import { getEntityFilterFromLocation, leadUrl, opportunityUrl } from "@/lib/deepLinks";
+import { useTruthfulCounts } from "@/hooks/useTruthfulCounts";
 
 type Task = {
   id: number;
@@ -216,6 +217,19 @@ export default function TasksPage() {
     enabled: !!user,
   });
 
+  // Gap 1: tab/badge counts from the full dataset for the same assignee
+  // slice the list shows (list itself is capped at 200 rows). Extra local
+  // filters (search/type/priority/due/entity) fall back to loaded rows,
+  // since the server buckets don't model them.
+  const truthfulAssigneeId = assignee === "me" && typeof user?.id === "number"
+    ? user.id
+    : assignee !== "all" && assignee !== "me" && Number.isFinite(parseInt(assignee, 10))
+      ? parseInt(assignee, 10)
+      : null;
+  const { counts: truthful } = useTruthfulCounts({ assignedToUserId: truthfulAssigneeId, enabled: !!user });
+  const hasLocalCountFilters = !!(search.trim() || type !== "all" || priority !== "all" || dueFrom || dueTo
+    || entityFilter.relatedEntityType || entityFilter.relatedEntityId);
+
   const activeTeamId = typeof activeTeamResp?.teamId === "number" ? activeTeamResp.teamId : null;
 
   const { data: teamMembers = [] } = useQuery<any[]>({
@@ -395,6 +409,7 @@ export default function TasksPage() {
     },
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: [listKey] });
+      qc.invalidateQueries({ predicate: (q) => String(q.queryKey[0] || "").startsWith("/api/metrics/truthful-counts") });
     },
     onError: (e: any, _input: any, ctx: any) => {
       if (ctx?.previous) qc.setQueryData([listKey], ctx.previous);
@@ -403,6 +418,18 @@ export default function TasksPage() {
   });
 
   const counts = useMemo(() => {
+    if (truthful && !hasLocalCountFilters) {
+      return {
+        overdue: truthful.tasksOverdue,
+        today: truthful.tasksToday,
+        next7: truthful.tasksNext7Days,
+        followups: truthful.tasksFollowUps,
+        admin: truthful.tasksAdmin,
+        noDue: truthful.tasksNoDueDate,
+        completed: truthful.tasksCompleted,
+        all: truthful.tasksTotal,
+      };
+    }
     const items = list?.items || [];
     const active = items.filter((t) => {
       const s = String(t.status || "open").trim().toLowerCase();
@@ -419,7 +446,7 @@ export default function TasksPage() {
       completed: items.filter((t) => String(t.status || "").trim().toLowerCase() === "completed").length,
       all: items.length,
     };
-  }, [list?.items, next7End, todayEnd, todayStart]);
+  }, [list?.items, next7End, todayEnd, todayStart, truthful, hasLocalCountFilters]);
 
   const visibleTaskIds = useMemo(() => tasksForTab.map((t) => t.id), [tasksForTab]);
   const allSelected = visibleTaskIds.length > 0 && visibleTaskIds.every((id) => !!selected[id]);

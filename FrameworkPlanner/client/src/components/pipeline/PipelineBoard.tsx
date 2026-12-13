@@ -10,6 +10,10 @@ type PipelineBoardProps<T> = {
   emptyText?: string;
   /** M37: when provided, cards can be dragged between stage columns. */
   onMoveItem?: (item: T, newStatus: string) => void;
+  /** Gap 1: full-dataset stage counts from /api/metrics/truthful-counts.
+   * Header shows the server total; loaded-card count stays visible when
+   * the page only loaded a slice. Omit = count loaded rows (fallback). */
+  columnCounts?: Record<string, number> | null;
 };
 
 export function PipelineBoard<T>({
@@ -20,6 +24,7 @@ export function PipelineBoard<T>({
   renderItem,
   emptyText = "No items",
   onMoveItem,
+  columnCounts,
 }: PipelineBoardProps<T>) {
   const [dragOverColumn, setDragOverColumn] = useState<string | null>(null);
 
@@ -89,7 +94,13 @@ export function PipelineBoard<T>({
             >
               <div className="flex items-center justify-between px-1">
                 <div className="text-sm font-medium">{col.label}</div>
-                <div className="text-xs text-muted-foreground">{colItems.length}</div>
+                <div className="text-xs text-muted-foreground" title={columnCounts && typeof columnCounts[col.value] === "number" ? "Full-dataset count (TEST excluded)" : undefined}>
+                  {columnCounts && typeof columnCounts[col.value] === "number"
+                    ? columnCounts[col.value] === colItems.length
+                      ? columnCounts[col.value]
+                      : `${columnCounts[col.value]} total · ${colItems.length} loaded`
+                    : colItems.length}
+                </div>
               </div>
               <div className="mt-2 space-y-3">
                 {colItems.length ? (

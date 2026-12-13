@@ -13,6 +13,7 @@ import { useLocation } from "wouter";
 import { toast } from "sonner";
 import { useMemo, useState } from "react";
 import { apiRequest } from "@/lib/queryClient";
+import { useTruthfulCounts, serverOr } from "@/hooks/useTruthfulCounts";
 
 const CONTRACT_STATUSES = [
   { value: "draft", label: "Draft" },
@@ -196,10 +197,18 @@ export default function Contracts() {
     return contracts.filter((c: Contract) => urlParams.statusIn.includes(c.status));
   }, [contracts, urlParams.statusIn]);
 
-  const totalContracts = filtered.length;
-  const signedContracts = filtered.filter((c: Contract) => c.status === "signed" || c.status === "executed").length;
-  const pendingContracts = filtered.filter((c: Contract) => ["sent", "viewed", "partially_signed"].includes(c.status)).length;
-  const completedContracts = filtered.filter((c: Contract) => c.status === "executed").length;
+  // Gap 1: headline counts from the full dataset (TEST/archived excluded)
+  // in the unfiltered view; a status filter or archived view counts the
+  // loaded slice it actually shows.
+  const { counts: truthful } = useTruthfulCounts();
+  const useServerCounts = !!truthful && urlParams.statusIn.length === 0 && !showArchived;
+  const totalContracts = useServerCounts ? truthful.contractsTotal : filtered.length;
+  const signedContracts = useServerCounts ? truthful.contractsSigned
+    : filtered.filter((c: Contract) => c.status === "signed" || c.status === "executed").length;
+  const pendingContracts = useServerCounts ? truthful.contractsPending
+    : filtered.filter((c: Contract) => ["sent", "viewed", "partially_signed"].includes(c.status)).length;
+  const completedContracts = useServerCounts ? truthful.contractsCompleted
+    : filtered.filter((c: Contract) => c.status === "executed").length;
 
   return (
     <Layout>

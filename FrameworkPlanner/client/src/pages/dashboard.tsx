@@ -12,6 +12,7 @@ import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { useLocation } from "wouter";
 import { computeDealMetrics } from "@/lib/deal-metrics";
+import { useTruthfulCounts, serverOr } from "@/hooks/useTruthfulCounts";
 
 interface ActivityLog {
   id: number;
@@ -83,6 +84,10 @@ export default function Dashboard() {
   const { data: stats } = useQuery<any>({
     queryKey: ['/api/dashboard/stats'],
   });
+
+  // Gap 1: headline counts from the full dataset (TEST/archived excluded);
+  // locally loaded rows are only the loading/error fallback.
+  const { counts: truthful } = useTruthfulCounts();
 
   const tasksKey = useMemo(() => {
     const now = new Date();
@@ -218,18 +223,18 @@ export default function Dashboard() {
       staleCutoffYmd,
       staleLeadsCount: typeof stats?.staleLeadsCount === "number" ? stats.staleLeadsCount : staleLeads.length,
       staleLeadsTop,
-      overdueTasksCount: overdueTasks.length,
+      overdueTasksCount: serverOr(truthful?.tasksOverdue, overdueTasks.length),
       overdueTasksTop,
-      followUpsDueCount: followUpsDue.length,
+      followUpsDueCount: serverOr(truthful?.tasksFollowUpsDueToday, followUpsDue.length),
       followUpsDueTop,
-      inFlightContractsCount: inFlightContracts.length,
+      inFlightContractsCount: serverOr(truthful?.contractDocumentsInFlight, inFlightContracts.length),
       inFlightContractsTop,
       expiringSoonCount: expiringSoon.length,
       expiringSoonTop,
       expiredContractsCount: expiredContracts.length,
       expiredContractsTop,
     };
-  }, [leads, tasks, contractDocuments, contracts, stats]);
+  }, [leads, tasks, contractDocuments, contracts, stats, truthful]);
 
   const kpiData = useMemo(() => {
     // N1: revenue comes from the shared metrics helper (same rule as Analytics)
@@ -241,19 +246,19 @@ export default function Dashboard() {
     // opportunities rows the pipeline board counts (stage === 'closed') —
     // the KPI and /opportunities can no longer disagree. Revenue stays
     // ledger-derived above.
-    const closedDeals = properties.filter((p: any) => String(p.stage || "") === "closed").length;
+    const closedDeals = serverOr(truthful?.opportunitiesByStage?.closed, properties.filter((p: any) => String(p.stage || "") === "closed").length);
 
-    const activeLeads = typeof stats?.activeLeads === "number"
+    const activeLeads = serverOr(truthful?.leadsActive, typeof stats?.activeLeads === "number"
       ? stats.activeLeads
       : leads.filter((lead: any) =>
           lead.status === 'new' || lead.status === 'contacted' || lead.status === 'qualified'
-        ).length;
+        ).length);
 
-    const dealsInPipeline = contractDocuments.filter(doc => 
+    const dealsInPipeline = serverOr(truthful?.contractDocumentsInFlight, contractDocuments.filter(doc =>
       doc.status === 'draft' || doc.status === 'sent' || doc.status === 'executed'
-    ).length;
+    ).length);
 
-    const totalLeads = typeof stats?.activeLeads === "number" ? stats.activeLeads : leads.length;
+    const totalLeads = serverOr(truthful?.leadsTotal, typeof stats?.activeLeads === "number" ? stats.activeLeads : leads.length);
     const conversionRate = totalLeads > 0 
       ? ((closedDeals / totalLeads) * 100).toFixed(1)
       : "0.0";
@@ -283,7 +288,7 @@ export default function Dashboard() {
       {
         title: "Deals in Pipeline",
         value: dealsInPipeline.toString(),
-        change: `${contractDocuments.length} total contracts`,
+        change: `${serverOr(truthful?.contractDocumentsTotal, contractDocuments.length)} total contracts`,
         trend: "neutral",
         icon: Briefcase,
         description: "",
@@ -299,7 +304,7 @@ export default function Dashboard() {
         href: "/analytics",
       }
     ];
-  }, [leads, properties, contracts, contractDocuments, stats, dealLedger]);
+  }, [leads, properties, contracts, contractDocuments, stats, dealLedger, truthful]);
 
   const groupedActivityLogs = useMemo((): ActivityLog[] => {
     const windowMs = 15 * 60 * 1000;
@@ -866,24 +871,24 @@ export default function Dashboard() {
           <CardContent>
             <div className="grid grid-cols-2 gap-4">
               <div className="text-center p-4 bg-muted/30 rounded-lg">
-                <p className="text-3xl font-bold">{properties.length}</p>
+                <p className="text-3xl font-bold">{serverOr(truthful?.opportunitiesTotal, properties.length)}</p>
                 <p className="text-sm text-muted-foreground">Total Properties</p>
               </div>
               <div className="text-center p-4 bg-green-500/10 rounded-lg">
                 <p className="text-3xl font-bold text-green-600">
-                  {properties.filter((p: any) => p.status === 'active').length}
+                  {serverOr(truthful?.opportunitiesByStatus?.active, properties.filter((p: any) => p.status === 'active').length)}
                 </p>
                 <p className="text-sm text-muted-foreground">Active</p>
               </div>
               <div className="text-center p-4 bg-blue-500/10 rounded-lg">
                 <p className="text-3xl font-bold text-blue-600">
-                  {properties.filter((p: any) => p.status === 'under_contract').length}
+                  {serverOr(truthful?.opportunitiesByStage?.under_contract, properties.filter((p: any) => p.status === 'under_contract').length)}
                 </p>
                 <p className="text-sm text-muted-foreground">Under Contract</p>
               </div>
               <div className="text-center p-4 bg-purple-500/10 rounded-lg">
                 <p className="text-3xl font-bold text-purple-600">
-                  {properties.filter((p: any) => p.status === 'sold').length}
+                  {serverOr(truthful?.opportunitiesByStage?.sold, properties.filter((p: any) => p.status === 'sold').length)}
                 </p>
                 <p className="text-sm text-muted-foreground">Sold</p>
               </div>

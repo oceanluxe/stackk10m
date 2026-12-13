@@ -56,6 +56,7 @@ import { useInfiniteQuery, useQuery, useMutation, useQueryClient } from "@tansta
 import { useEffect, useMemo, useState, type MouseEvent } from "react";
 import { useToast } from "@/hooks/use-toast";
 import { PipelineBoard } from "@/components/pipeline/PipelineBoard";
+import { useTruthfulCounts } from "@/hooks/useTruthfulCounts";
 import { LeadPipelineCard } from "@/components/pipeline/LeadPipelineCard";
 import { EntityActivity } from "@/components/activity/EntityActivity";
 import { EntityTasksWidget } from "@/components/tasks/EntityTasksWidget";
@@ -1046,6 +1047,21 @@ export default function Leads() {
   const filteredLeads = useMemo(() => {
     return leads || [];
   }, [leads]);
+
+  // Gap 1: pipeline column headers count the full dataset, not the loaded
+  // page — but only in the unfiltered view the server buckets describe.
+  const { counts: truthful } = useTruthfulCounts();
+  const leadsUnfiltered = useMemo(() => {
+    const f: any = appliedFilters || {};
+    const ignored = new Set(["sortKey", "sortDir", "viewToken", "tagsMode"]);
+    return Object.entries(f).every(([k, v]) => {
+      if (ignored.has(k)) return true;
+      const val = String(v ?? "").trim();
+      if (k === "status") return val === "" || val === "all";
+      if (k === "archived") return val === "" || val === "exclude";
+      return val === "";
+    });
+  }, [appliedFilters]);
 
   const selectedLead = useMemo(() => {
     if (!selectedLeadId) return null;
@@ -2278,6 +2294,7 @@ export default function Leads() {
         <TabsContent value="pipeline" className="mt-4">
           <PipelineBoard
             columns={pipelineColumnsWithMissing}
+            columnCounts={leadsUnfiltered ? truthful?.leadsByStatus ?? null : null}
             items={filteredLeads}
             getId={(lead: any) => lead.id}
             getStatus={(lead: any) => lead.status}

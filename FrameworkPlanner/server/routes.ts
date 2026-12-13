@@ -5648,14 +5648,22 @@ export async function registerRoutes(
   reg("get", "/api/metrics/truthful-counts"); app.get("/api/metrics/truthful-counts", async (req, res) => {
     try {
       const user = await requireAuth(req, res); if (!user) return;
-      const [opps, taskRows, contractRows, campaignRows] = await Promise.all([
+      // Optional task scope so the Tasks page badges count the same assignee
+      // slice its list shows; omitted = every task (dashboard/contracts).
+      const assignedRaw = typeof req.query?.assignedToUserId === "string" ? parseInt(req.query.assignedToUserId, 10) : NaN;
+      const assignedToUserId = Number.isFinite(assignedRaw) && assignedRaw > 0 ? assignedRaw : null;
+      const [opps, leadRows, taskRows, contractRows, contractDocRows, campaignRows] = await Promise.all([
         storage.getProperties(undefined, 0),
-        db.execute(sql`SELECT id,title,status,due_at AS "dueAt",completed_at AS "completedAt",related_entity_type AS "relatedEntityType",related_entity_id AS "relatedEntityId",created_at AS "createdAt" FROM tasks`),
-        db.execute(sql`SELECT id, COALESCE(title,'') AS title FROM contracts`).catch(()=>({rows:[]})),
-        db.execute(sql`SELECT id,name FROM campaigns`).catch(()=>({rows:[]})),
+        db.execute(sql`SELECT id,status,address,owner_name AS "ownerName",source,archived_at AS "archivedAt" FROM leads`).catch(()=>({rows:[]})),
+        assignedToUserId
+          ? db.execute(sql`SELECT id,title,type,status,due_at AS "dueAt",completed_at AS "completedAt",related_entity_type AS "relatedEntityType",related_entity_id AS "relatedEntityId",created_at AS "createdAt" FROM tasks WHERE assigned_to_user_id = ${assignedToUserId}`)
+          : db.execute(sql`SELECT id,title,type,status,due_at AS "dueAt",completed_at AS "completedAt",related_entity_type AS "relatedEntityType",related_entity_id AS "relatedEntityId",created_at AS "createdAt" FROM tasks`),
+        db.execute(sql`SELECT id, COALESCE(title,'') AS title, status, archived_at AS "archivedAt" FROM contracts`).catch(()=>({rows:[]})),
+        db.execute(sql`SELECT id,title,status FROM contract_documents`).catch(()=>({rows:[]})),
+        db.execute(sql`SELECT id,name,status FROM campaigns`).catch(()=>({rows:[]})),
       ]);
-      const counts = truthfulCounts({ opportunities: opps as any, tasks: (taskRows as any).rows||[], contracts:(contractRows as any).rows||[], campaigns:(campaignRows as any).rows||[] });
-      res.json({ ...counts, pipelineValue: pipelineValue(opps as any), followUpDedupeDryRun: dedupeFollowUpsDryRun((taskRows as any).rows||[]) });
+      const counts = truthfulCounts({ leads:(leadRows as any).rows||[], opportunities: opps as any, tasks: (taskRows as any).rows||[], contracts:(contractRows as any).rows||[], contractDocuments:(contractDocRows as any).rows||[], campaigns:(campaignRows as any).rows||[] });
+      res.json({ ...counts, pipelineValue: pipelineValue(opps as any), taskScopeAssignedToUserId: assignedToUserId, followUpDedupeDryRun: dedupeFollowUpsDryRun((taskRows as any).rows||[]) });
     } catch (error:any) { res.status(500).json({ message: error.message }); }
   });
   // Slice 4: apply human-verified AI enrichment proposals; rescore happens in storage write
