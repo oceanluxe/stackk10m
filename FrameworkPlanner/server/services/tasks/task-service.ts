@@ -1,4 +1,5 @@
 import { storage } from "../../storage.js";
+import { rescheduleOnCompletion, isFollowUpTitle } from "../queue/daily-queue.js";
 
 function parseRrule(rule: string | null | undefined): { freq: "DAILY" | "WEEKLY" | "MONTHLY"; interval: number } | null {
   const raw = String(rule || "").trim();
@@ -80,9 +81,41 @@ export async function completeTaskWithRecurrence(input: { taskId: number; comple
 
   const completed = await storage.completeTask(task.id, { completedAt: input.completedAt, status: "completed" });
 
-  if (!completed.isRecurring) return { completed, next: null };
-  const rule = parseRrule(completed.recurrenceRule);
-  if (!rule) return { completed, next: null };
+  if (!completed.isRecurring || !parseRrule(completed.recurrenceRule)) {
+    // Gap 2 / Slice 3: completing a follow-up schedules the next dated
+    // follow-up (+7d) so the queue never silently empties. Skipped when
+    // another open follow-up already exists for the entity (no dupes).
+    const reschedule = rescheduleOnCompletion(completed as any, input.completedAt);
+    if (!reschedule) return { completed, next: null };
+    if (reschedule.relatedEntityType && reschedule.relatedEntityId) {
+      const existing = await storage.listTasks(
+        { userId: completed.createdBy ?? 0, isManager: true },
+        { relatedEntityType: reschedule.relatedEntityType, relatedEntityId: reschedule.relatedEntityId, includeCompleted: false, limit: 50, offset: 0 },
+      );
+      const openFollowUp = (existing.items || []).some((t: any) =>
+        t.id !== completed.id
+        && !["completed", "canceled", "cancelled"].includes(String(t.status || "open").toLowerCase())
+        && (isFollowUpTitle(t.title) || String(t.type || "").toLowerCase() === "follow_up"));
+      if (openFollowUp) return { completed, next: null };
+    }
+    const next = await createTask({
+      title: reschedule.title,
+      description: completed.description ?? null,
+      type: reschedule.type,
+      relatedEntityType: reschedule.relatedEntityType,
+      relatedEntityId: reschedule.relatedEntityId,
+      dueAt: reschedule.dueAt,
+      priority: completed.priority ?? "medium",
+      status: "open",
+      assignedToUserId: completed.assignedToUserId ?? null,
+      isRecurring: false,
+      recurrenceRule: null,
+      isPrivate: completed.isPrivate ?? false,
+      createdBy: completed.createdBy ?? 0,
+    });
+    return { completed, next };
+  }
+  const rule = parseRrule(completed.recurrenceRule)!;
 
   const dueAt = nextDueAt({ dueAt: completed.dueAt ?? null, rule });
   if (!dueAt) return { completed, next: null };
