@@ -2349,3 +2349,30 @@ export type InsertDocsCategory = z.infer<typeof insertDocsCategorySchema>;
 export const insertDocsPageSchema = createInsertSchema(docsPages).omit({ id: true, createdAt: true } as any);
 export type DocsPage = typeof docsPages.$inferSelect;
 export type InsertDocsPage = z.infer<typeof insertDocsPageSchema>;
+
+// ENRICHMENT PROPOSALS TABLE (Gap 3, migration 0074)
+// Evidence-backed AI/human proposals for missing RELAS inputs; human
+// verifies before anything is applied. status: pending|verified|rejected.
+export const enrichmentProposals = pgTable("enrichment_proposals", {
+  id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
+  entityType: varchar("entity_type", { length: 20 }).notNull(),
+  entityId: integer("entity_id").notNull(),
+  field: varchar("field", { length: 50 }).notNull(),
+  proposedValue: text("proposed_value").notNull(),
+  currentValue: text("current_value"),
+  source: varchar("source", { length: 255 }).notNull(),
+  sourceUrl: text("source_url"),
+  confidence: decimal("confidence", { precision: 4, scale: 3 }).notNull(),
+  status: varchar("status", { length: 20 }).notNull().default("pending"),
+  proposedBy: varchar("proposed_by", { length: 30 }).notNull().default("ai_assistant"),
+  aiSourced: boolean("ai_sourced").notNull().default(true),
+  retrievedAt: timestamp("retrieved_at").notNull().defaultNow(),
+  reviewedBy: integer("reviewed_by"),
+  reviewedAt: timestamp("reviewed_at"),
+  reviewNote: text("review_note"),
+  createdAt: timestamp("created_at").notNull().defaultNow(),
+  updatedAt: timestamp("updated_at").notNull().defaultNow(),
+});
+export const insertEnrichmentProposalSchema = createInsertSchema(enrichmentProposals).omit({ id: true, createdAt: true, updatedAt: true } as any);
+export type EnrichmentProposalRow = typeof enrichmentProposals.$inferSelect;
+export type InsertEnrichmentProposal = typeof enrichmentProposals.$inferInsert;

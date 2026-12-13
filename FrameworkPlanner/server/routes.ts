@@ -123,6 +123,8 @@ import { buildMergeData, applyTemplateToContract, validateContractForSend } from
 import { searchOpportunities, dedupeFollowUpsDryRun, truthfulCounts } from "./services/queue/daily-queue.js";
 import { pipelineValue } from "./services/deals/deal-math.js";
 import { applyVerifiedProposals, missingEnrichmentFields } from "./services/enrichment/enrichment.js";
+import { createProposal, getProposal, listProposals, markProposalReviewed, normalizeProposalInput, toApplyProposal, isMissingProposalsTable, ProposalValidationError } from "./services/enrichment/proposals.js";
+import { getResearchRunner, runResearch } from "./services/enrichment/research-runner.js";
 import { queueMailer, mailerSteps } from "./services/mailer/mailer.js";
 import { sendContractSigningEmail, sendContractReminderEmail } from "./services/contracts/email.js";
 import { startContractReminderWorker } from "./cron/contract-reminders.js";
@@ -5679,6 +5681,110 @@ export async function registerRoutes(
       const updated = await storage.updateProperty(id, patch as any);
       res.json({ property: updated, applied: Object.keys(patch), missing: missingEnrichmentFields(updated as any) });
     } catch (error:any) { res.status(422).json({ message: error.message }); }
+  });
+  // Gap 3: enrichment proposal persistence + review queue. Proposals are
+  // evidence-backed and pending until a human verifies; verify applies via
+  // applyVerifiedProposals -> storage update -> RELAS rescore.
+  const proposalError = (res:any, error:any) => {
+    if (error instanceof ProposalValidationError) return res.status(422).json({ message: error.message, errors: error.errors });
+    if (isMissingProposalsTable(error)) return res.status(503).json({ message: "Enrichment proposals table missing — apply migration 0074_enrichment_proposals.sql" });
+    return res.status(500).json({ message: error.message });
+  };
+  const loadProposalEntity = async (entityType:string, entityId:number) =>
+    entityType === "opportunity" ? storage.getPropertyById(entityId) : storage.getLeadById(entityId);
+
+  reg("get", "/api/enrichment/proposals"); app.get("/api/enrichment/proposals", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res); if (!user) return;
+      const statusRaw = String(req.query?.status || "pending").toLowerCase();
+      const status = ["pending","verified","rejected","all"].includes(statusRaw) ? statusRaw as any : "pending";
+      const entityTypeRaw = String(req.query?.entityType || "").toLowerCase();
+      const entityIdRaw = parseInt(String(req.query?.entityId || ""), 10);
+      const proposals = await listProposals({
+        status,
+        entityType: entityTypeRaw === "opportunity" || entityTypeRaw === "lead" ? entityTypeRaw : undefined,
+        entityId: Number.isFinite(entityIdRaw) && entityIdRaw > 0 ? entityIdRaw : undefined,
+        limit: parseInt(String(req.query?.limit || "100"), 10) || 100,
+      });
+      res.json({ proposals, count: proposals.length });
+    } catch (error:any) { proposalError(res, error); }
+  });
+  reg("post", "/api/enrichment/proposals"); app.post("/api/enrichment/proposals", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res); if (!user) return;
+      const items = Array.isArray(req.body?.proposals) ? req.body.proposals : [req.body];
+      if (!items.length || items.length > 50) return res.status(422).json({ message: "Provide 1-50 proposals" });
+      // Validate everything (incl. entity existence) before writing any.
+      const inputs = [];
+      for (const item of items) {
+        const input = normalizeProposalInput(item);
+        const entity:any = await loadProposalEntity(input.entityType, input.entityId);
+        if (!entity) return res.status(404).json({ message: `${input.entityType} ${input.entityId} not found` });
+        if (input.currentValue == null) {
+          const current = entity[input.field];
+          input.currentValue = current == null || current === "" ? null : String(current);
+        }
+        inputs.push(input);
+      }
+      const results = [];
+      for (const input of inputs) results.push(await createProposal(input));
+      res.status(201).json({
+        proposals: results.map(r => r.proposal),
+        created: results.filter(r => r.created).length,
+        deduped: results.filter(r => !r.created).length,
+      });
+    } catch (error:any) { proposalError(res, error); }
+  });
+  reg("post", "/api/enrichment/proposals/:id/verify"); app.post("/api/enrichment/proposals/:id/verify", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res); if (!user) return;
+      const id = parseInt(req.params.id, 10);
+      const proposal = await getProposal(id);
+      if (!proposal) return res.status(404).json({ message: "Proposal not found" });
+      if (proposal.status !== "pending") return res.status(409).json({ message: `Proposal already ${proposal.status}` });
+      const entity:any = await loadProposalEntity(proposal.entityType, proposal.entityId);
+      if (!entity) return res.status(404).json({ message: `${proposal.entityType} ${proposal.entityId} not found` });
+      // Existing apply path: verified-only, AI-sourced provenance, rescore in storage write.
+      const patch = applyVerifiedProposals(entity, [{ ...toApplyProposal(proposal), status: "verified" }]);
+      const updated:any = proposal.entityType === "opportunity"
+        ? await storage.updateProperty(proposal.entityId, patch as any)
+        : await storage.updateLead(proposal.entityId, patch as any);
+      const reviewed = await markProposalReviewed(id, "verified", user.id, req.body?.note ? String(req.body.note) : null);
+      res.json({
+        proposal: reviewed || { ...proposal, status: "verified" },
+        applied: Object.keys(patch),
+        entity: updated,
+        relasScore: updated?.relasScore ?? null,
+        missing: missingEnrichmentFields(updated || {}),
+      });
+    } catch (error:any) { proposalError(res, error); }
+  });
+  reg("post", "/api/enrichment/proposals/:id/reject"); app.post("/api/enrichment/proposals/:id/reject", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res); if (!user) return;
+      const id = parseInt(req.params.id, 10);
+      const proposal = await getProposal(id);
+      if (!proposal) return res.status(404).json({ message: "Proposal not found" });
+      if (proposal.status !== "pending") return res.status(409).json({ message: `Proposal already ${proposal.status}` });
+      const reviewed = await markProposalReviewed(id, "rejected", user.id, req.body?.note ? String(req.body.note) : null);
+      res.json({ proposal: reviewed });
+    } catch (error:any) { proposalError(res, error); }
+  });
+  // Research runner: manual/no-op by default — reports missing fields and
+  // free public sources to check, proposes nothing without evidence.
+  reg("post", "/api/enrichment/research"); app.post("/api/enrichment/research", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res); if (!user) return;
+      const entityType = String(req.body?.entityType || "").toLowerCase();
+      const entityId = Number(req.body?.entityId);
+      if (entityType !== "opportunity" && entityType !== "lead") return res.status(422).json({ message: "entityType must be 'opportunity' or 'lead'" });
+      if (!Number.isInteger(entityId) || entityId <= 0) return res.status(422).json({ message: "entityId must be a positive integer" });
+      const entity:any = await loadProposalEntity(entityType, entityId);
+      if (!entity) return res.status(404).json({ message: `${entityType} ${entityId} not found` });
+      const runner = getResearchRunner(req.body?.runner);
+      const outcome = await runResearch(runner, { entityType, entityId, record: entity }, createProposal);
+      res.json(outcome);
+    } catch (error:any) { proposalError(res, error); }
   });
   // Slice 5: queue a mailer (manual send only — nothing sends here)
   reg("post", "/api/mailer/queue"); app.post("/api/mailer/queue", async (req, res) => {

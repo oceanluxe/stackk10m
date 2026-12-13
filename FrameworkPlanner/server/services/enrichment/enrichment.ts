@@ -13,7 +13,7 @@ export function validateProposal(p: Partial<EnrichmentProposal>): string[] {
   if(!ENRICHABLE_FIELDS.includes(p.field as any)) e.push(`field not enrichable: ${p.field}`);
   if(!String(p.value||"").trim()) e.push("value required — unknown stays no-data");
   if(!String(p.source||"").trim()) e.push("source required (evidence-backed only)");
-  if(p.confidence===undefined||p.confidence<0||p.confidence>1) e.push("confidence must be 0..1");
+  if(p.confidence===undefined||!Number.isFinite(p.confidence)||p.confidence<0||p.confidence>1) e.push("confidence must be 0..1");
   if(p.field==="lastSaleDate" && Number.isNaN(Date.parse(String(p.value)))) e.push("lastSaleDate must be a date");
   return e;
 }

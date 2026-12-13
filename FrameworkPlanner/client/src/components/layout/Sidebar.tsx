@@ -36,6 +36,7 @@ import {
   Briefcase,
   BarChart3,
   Wrench,
+  Sparkles,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useAuth } from "@/contexts/AuthContext";
@@ -84,6 +85,7 @@ const menuGroups = [
       { name: "Field Mode", href: "/field", icon: MapPin },
       { name: "Buyers", href: "/buyers", icon: UserCheck },
       { name: "Contracts", href: "/contracts", icon: FileText },
+      { name: "Enrichment Review", href: "/enrichment-review", icon: Sparkles },
     ],
   },
   {

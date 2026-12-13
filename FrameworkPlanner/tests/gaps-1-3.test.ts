@@ -149,3 +149,90 @@ describe("Gap 2 backfill/rescore dry-run", () => {
     expect(rescheduleOnCompletion({ id: 6, title: "Call seller" }, now)).toBeNull();
   });
 });
+
+import { readFileSync } from "node:fs";
+import { normalizeProposalInput, rowToProposal, toApplyProposal, ProposalValidationError } from "../server/services/enrichment/proposals.js";
+import { ManualResearchRunner, getResearchRunner, runResearch } from "../server/services/enrichment/research-runner.js";
+import { applyVerifiedProposals } from "../server/services/enrichment/enrichment.js";
+
+describe("Gap 3 enrichment proposals + research runner", () => {
+  const valid = {
+    entityType: "opportunity", entityId: 57, field: "ownerMailingAddress",
+    proposedValue: "221 College Park Dr, Daytona Beach, FL 32114",
+    source: "OCPA parcel record", sourceUrl: "https://example.org/parcel",
+    confidence: 0.95, proposedBy: "ai_assistant",
+  };
+
+  it("normalize: source + confidence mandatory, bad input rejected", () => {
+    expect(normalizeProposalInput(valid).field).toBe("ownerMailingAddress");
+    expect(() => normalizeProposalInput({ ...valid, source: "" })).toThrow(ProposalValidationError);
+    expect(() => normalizeProposalInput({ ...valid, confidence: 1.5 })).toThrow(/confidence/);
+    expect(() => normalizeProposalInput({ ...valid, confidence: undefined })).toThrow(/confidence/);
+    expect(() => normalizeProposalInput({ ...valid, field: "relasScore" })).toThrow(/not enrichable/);
+    expect(() => normalizeProposalInput({ ...valid, entityType: "buyer" })).toThrow(/entityType/);
+    expect(() => normalizeProposalInput({ ...valid, sourceUrl: "ftp://x" })).toThrow(/sourceUrl/);
+    // leads have no occupancy column: refused at create, not dead in review
+    expect(() => normalizeProposalInput({ ...valid, entityType: "lead", field: "occupancy", proposedValue: "vacant" }))
+      .toThrow(/opportunities only/);
+  });
+
+  it("row mapping carries AI-sourced label; verify adapter applies + provenance", () => {
+    const record = rowToProposal({
+      id: 3, entityType: "opportunity", entityId: 57, field: "ownerMailingAddress",
+      proposedValue: valid.proposedValue, currentValue: null, source: valid.source,
+      sourceUrl: valid.sourceUrl, confidence: "0.950", status: "pending",
+      proposedBy: "ai_assistant", aiSourced: true, retrievedAt: "2026-12-12T00:00:00Z",
+    });
+    expect(record.label).toBe("AI-sourced · OCPA parcel record");
+    expect(record.confidence).toBe(0.95);
+    // pending must not apply; verified applies through the existing path
+    expect(applyVerifiedProposals({}, [toApplyProposal(record)])).toEqual({});
+    const patch = applyVerifiedProposals({}, [{ ...toApplyProposal(record), status: "verified" }]);
+    expect(patch.ownerMailingAddress).toContain("Daytona");
+    expect(patch.enrichmentProvenance.ownerMailingAddress.aiSourced).toBe(true);
+  });
+
+  it("manual runner: missing fields + free sources, proposes nothing", async () => {
+    const runner = getResearchRunner("manual");
+    expect(runner).toBeInstanceOf(ManualResearchRunner);
+    const out = await runResearch(runner, {
+      entityType: "opportunity", entityId: 57,
+      record: { ownerName: "Koi Kim N", address: "1022 S Lee Ave" },
+    });
+    expect(out.status).toBe("needs_human_research");
+    expect(out.missingFields).toContain("ownerMailingAddress");
+    expect(out.missingFields).not.toContain("ownerName");
+    expect(out.suggestedSources.find((s) => s.field === "ownerType")?.sourceName).toMatch(/Sunbiz/);
+    expect(out.proposals).toEqual([]);
+    expect(out.persisted).toEqual([]);
+    expect(() => getResearchRunner("paid-skiptrace")).toThrow(/Unknown research runner/);
+  });
+
+  it("runResearch gate: sourceless proposals rejected, valid persisted via injected writer", async () => {
+    const fakeRunner = {
+      name: "fake", kind: "automated" as const,
+      research: async () => ({
+        runner: "fake", status: "proposals_ready" as const, missingFields: [], suggestedSources: [],
+        proposals: [
+          { ...valid, source: "" } as any,
+          { ...valid } as any,
+        ],
+      }),
+    };
+    const persistedInputs: any[] = [];
+    const out = await runResearch(fakeRunner, { entityType: "opportunity", entityId: 57, record: {} },
+      async (input) => { persistedInputs.push(input); return { proposal: { id: 1 } as any, created: true }; });
+    expect(out.rejected).toHaveLength(1);
+    expect(out.rejected[0].errors.join(" ")).toMatch(/source/);
+    expect(persistedInputs).toHaveLength(1);
+    expect(out.persisted).toHaveLength(1);
+  });
+
+  it("migration 0074 is idempotent with status/confidence checks", () => {
+    const sqlText = readFileSync(new URL("../migrations/0074_enrichment_proposals.sql", import.meta.url), "utf8");
+    expect(sqlText).toMatch(/CREATE TABLE IF NOT EXISTS enrichment_proposals/);
+    expect(sqlText).toMatch(/status IN \('pending', 'verified', 'rejected'\)/);
+    expect(sqlText).toMatch(/confidence >= 0 AND confidence <= 1/);
+    expect(sqlText).toMatch(/CREATE UNIQUE INDEX IF NOT EXISTS/);
+  });
+});
