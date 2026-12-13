@@ -14,6 +14,33 @@ export function nextMailerStatus(current:MailerStatus, event:string):MailerStatu
   return current;
 }
 export function shouldStopSequence(status:MailerStatus){return ["replied","opted_out","returned","stopped"].includes(status);}
+
+// Gap 4: human marking events. "sent" is a human action (they printed and
+// mailed it) — the system never sends. Terminal states cannot be re-marked
+// except that a reply after a return is still recordable.
+export const MAILER_MARK_EVENTS = ["sent","returned","replied","opted_out","stopped"] as const;
+export type MailerMarkEvent = typeof MAILER_MARK_EVENTS[number];
+const MARK_TRANSITIONS: Record<MailerStatus, MailerMarkEvent[]> = {
+  queued: ["sent","stopped","opted_out"],
+  scheduled: ["sent","stopped","opted_out"],
+  sent: ["returned","replied","opted_out","stopped"],
+  delivered: ["returned","replied","opted_out","stopped"],
+  returned: ["replied","stopped"],
+  replied: [],
+  opted_out: [],
+  stopped: ["replied"],
+};
+export function canMarkMailer(current:MailerStatus, event:string):boolean{
+  return (MAILER_MARK_EVENTS as readonly string[]).includes(event)
+    && (MARK_TRANSITIONS[current]||[]).includes(event as MailerMarkEvent);
+}
+export function applyMailerMark(current:MailerStatus, event:string):MailerStatus{
+  if(!(MAILER_MARK_EVENTS as readonly string[]).includes(event))
+    throw new Error(`Unknown mailer event "${event}" — use one of: ${MAILER_MARK_EVENTS.join(", ")}`);
+  if(!canMarkMailer(current,event))
+    throw new Error(`Cannot mark a mailer "${event}" from status "${current}"`);
+  return event as MailerStatus;
+}
 export function queueMailer(input:{opportunityId?:number;leadId?:number;ownerName?:string|null;mailingAddress?:string|null;propertyAddress:string;offerPrice?:number|null;scheduledFor?:Date}){
   if(!String(input.mailingAddress||"").trim()) throw new Error("mailing address required — verify owner mailing (absentee != property) before queueing");
   if(/approximate/i.test(input.propertyAddress)) throw new Error("APPROXIMATE address — do not mail, verify exact house number on foot");

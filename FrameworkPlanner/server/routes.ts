@@ -126,6 +126,8 @@ import { applyVerifiedProposals, missingEnrichmentFields } from "./services/enri
 import { createProposal, getProposal, listProposals, markProposalReviewed, normalizeProposalInput, toApplyProposal, isMissingProposalsTable, ProposalValidationError } from "./services/enrichment/proposals.js";
 import { getResearchRunner, runResearch } from "./services/enrichment/research-runner.js";
 import { queueMailer, mailerSteps } from "./services/mailer/mailer.js";
+import { generateOfferLetterPdf } from "./services/mailer/offer-letter.js";
+import { createMailerEnrollment, getMailerEnrollment, getMailerPdfBase64, listMailerEnrollments, markMailerEnrollment } from "./services/mailer/mailer-store.js";
 import { sendContractSigningEmail, sendContractReminderEmail } from "./services/contracts/email.js";
 import { startContractReminderWorker } from "./cron/contract-reminders.js";
 import { getPropertyPhotoSignedUrl, getPropertyPhotoContent, uploadPropertyPhoto, isPropertyPhotoStorageConfigured } from "./media/propertyPhotos.js";
@@ -5786,24 +5788,124 @@ export async function registerRoutes(
       res.json(outcome);
     } catch (error:any) { proposalError(res, error); }
   });
-  // Slice 5: queue a mailer (manual send only — nothing sends here)
+  // Gap 4: queue a mailer (manual send only — nothing sends here). Enrollment
+  // is keyed to the opportunity; a source lead is optional (fixes the old
+  // 422 lead-only path). Generates the offer-letter PDF and attaches it via
+  // the document vault; if vault storage is unavailable the PDF is kept as
+  // base64 on the enrollment and returned, never lost.
   reg("post", "/api/mailer/queue"); app.post("/api/mailer/queue", async (req, res) => {
     try {
       const user = await requireAuth(req, res); if (!user) return;
-      const oppId = Number(req.body?.opportunityId||0);
-      const opp:any = oppId ? await storage.getPropertyById(oppId) : null;
+      const oppId = Number(req.body?.opportunityId || 0);
+      const opp: any = oppId ? await storage.getPropertyById(oppId) : null;
+      if (oppId && !opp) return res.status(404).json({ message: "Opportunity not found" });
       const leadId = Number(req.body?.leadId || opp?.sourceLeadId || 0);
-      const queued = queueMailer({ opportunityId: oppId||undefined, leadId: leadId||undefined,
-        ownerName: req.body?.ownerName || opp?.ownerName || null,
-        mailingAddress: req.body?.mailingAddress || opp?.ownerMailingAddress || null,
-        propertyAddress: req.body?.propertyAddress || opp?.address || "",
+      const lead: any = leadId ? await storage.getLeadById(leadId) : null;
+      if (req.body?.leadId && !lead) return res.status(404).json({ message: "Lead not found" });
+      if (!opp && !lead) return res.status(422).json({ message: "Mailer queue needs an opportunityId (preferred) or a leadId" });
+      const src: any = opp || lead;
+      const mailingParts = [src?.ownerMailingAddress, src?.ownerMailingCity, src?.ownerMailingState, src?.ownerMailingZip]
+        .map((v: any) => String(v || "").trim()).filter(Boolean);
+      const queued = queueMailer({ opportunityId: oppId || undefined, leadId: leadId || undefined,
+        ownerName: req.body?.ownerName || src?.ownerName || lead?.ownerName || null,
+        mailingAddress: req.body?.mailingAddress || (mailingParts.length ? mailingParts.join(", ") : null),
+        propertyAddress: req.body?.propertyAddress || src?.address || "",
         offerPrice: req.body?.offerPrice ?? (opp?.offerPrice ? Number(opp.offerPrice) : opp?.mao ? Number(opp.mao) : null) });
-      if (!leadId) return res.status(422).json({ message: "Mailer queue needs a lead (or opportunity with source lead) to persist on campaigns skeleton", queued });
-      const campaign:any = await storage.createCampaign({ userId: user.id, name: `Mailer — ${queued.propertyAddress}`, status: "active" } as any);
-      await storage.replaceCampaignSteps(campaign.id, mailerSteps().map(st=>({ campaignId:campaign.id, stepOrder:st.stepOrder, channel:"mail", offsetDays:st.offsetDays, templateText:String(req.body?.templateText||"Offer letter — manual mail") })) as any);
-      await storage.enrollCampaignLeads(campaign.id, [leadId]);
-      res.json({ campaignId: campaign.id, queued, manualSendOnly: true });
-    } catch (error:any) { res.status(422).json({ message: error.message }); }
+      const pdf = await generateOfferLetterPdf({
+        ownerName: queued.ownerName, mailingAddress: String(queued.mailingAddress),
+        propertyAddress: queued.propertyAddress,
+        propertyCity: req.body?.propertyCity || src?.city || null,
+        propertyState: req.body?.propertyState || src?.state || null,
+        propertyZip: req.body?.propertyZip || src?.zipCode || null,
+        offerPrice: queued.offerPrice,
+        senderName: req.body?.senderName || (user as any)?.name || null,
+        senderCompany: req.body?.senderCompany || null,
+        senderPhone: req.body?.senderPhone || null,
+        senderEmail: req.body?.senderEmail || (user as any)?.email || null,
+      });
+      // Attach via the existing document/media path when a team is available.
+      let pdfDocumentId: number | null = null;
+      let pdfStorageKey: string | null = null;
+      let pdfBase64: string | null = null;
+      let storageNote: string | null = null;
+      try {
+        const teamId = await getOrInitActiveTeamId(req, user.id);
+        if (!teamId) throw new Error("no active team for document vault");
+        pdfStorageKey = makeDocumentStorageKey({ teamId, originalName: pdf.filename });
+        await uploadDocumentObject({ storageKey: pdfStorageKey, contentType: "application/pdf", body: pdf.bytes });
+        const doc: any = await storage.createDocument({
+          teamId, title: `Offer letter — ${queued.propertyAddress}`, kind: "offer_letter",
+          mimeType: "application/pdf", sizeBytes: pdf.bytes.length,
+          storageKey: pdfStorageKey, sha256: pdf.sha256, isPrivate: false, createdBy: user.id,
+        } as any);
+        pdfDocumentId = doc?.id ?? null;
+        if (pdfDocumentId) {
+          await storage.createDocumentLink({
+            teamId, documentId: pdfDocumentId,
+            entityType: opp ? "opportunity" : "lead",
+            entityId: opp ? oppId : leadId, relation: "offer_letter",
+          } as any);
+        }
+      } catch (e: any) {
+        pdfDocumentId = null; pdfStorageKey = null;
+        pdfBase64 = pdf.bytes.toString("base64");
+        storageNote = `Document vault unavailable (${e?.message || e}); PDF stored as base64 on the enrollment.`;
+      }
+      const campaign: any = await storage.createCampaign({ userId: user.id, name: `Mailer — ${queued.propertyAddress}`, status: "active" } as any);
+      await storage.replaceCampaignSteps(campaign.id, mailerSteps().map(st => ({ campaignId: campaign.id, stepOrder: st.stepOrder, channel: "mail", offsetDays: st.offsetDays, templateText: String(req.body?.templateText || "Offer letter — manual mail") })) as any);
+      const enrollment = await createMailerEnrollment({
+        campaignId: campaign.id, opportunityId: oppId || null, leadId: leadId || null,
+        ownerName: queued.ownerName, mailingAddress: String(queued.mailingAddress),
+        propertyAddress: queued.propertyAddress, offerPrice: queued.offerPrice,
+        pdfDocumentId, pdfStorageKey, pdfSha256: pdf.sha256, pdfBase64,
+      });
+      res.json({ campaignId: campaign.id, enrollment, queued, manualSendOnly: true,
+        pdf: { filename: pdf.filename, sha256: pdf.sha256, sizeBytes: pdf.bytes.length,
+          documentId: pdfDocumentId, storage: pdfBase64 ? "base64_fallback" : "document_vault",
+          ...(pdfBase64 ? { base64: pdfBase64 } : {}), ...(storageNote ? { note: storageNote } : {}) } });
+    } catch (error: any) { res.status(422).json({ message: error.message }); }
+  });
+  reg("get", "/api/mailer/enrollments"); app.get("/api/mailer/enrollments", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res); if (!user) return;
+      res.json(await listMailerEnrollments(user.id, Number(req.query?.limit || 100)));
+    } catch (error: any) { res.status(500).json({ message: error.message }); }
+  });
+  // Human marking only: sent = "I printed and mailed it". System never mails.
+  reg("post", "/api/mailer/enrollments/:id/mark"); app.post("/api/mailer/enrollments/:id/mark", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res); if (!user) return;
+      const id = parseInt(req.params.id, 10);
+      const existing = await getMailerEnrollment(id);
+      if (!existing || existing.userId !== user.id) return res.status(404).json({ message: "Mailer enrollment not found" });
+      const event = String(req.body?.event || "").trim().toLowerCase();
+      const note = req.body?.note ? String(req.body.note).slice(0, 500) : null;
+      const enrollment = await markMailerEnrollment(id, event, note);
+      res.json({ enrollment, manualSendOnly: true });
+    } catch (error: any) { res.status(error.statusCode || 422).json({ message: error.message }); }
+  });
+  reg("get", "/api/mailer/enrollments/:id/pdf"); app.get("/api/mailer/enrollments/:id/pdf", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res); if (!user) return;
+      const id = parseInt(req.params.id, 10);
+      const enrollment = await getMailerEnrollment(id);
+      if (!enrollment || enrollment.userId !== user.id) return res.status(404).json({ message: "Mailer enrollment not found" });
+      let bytes: Buffer | null = null;
+      if (enrollment.pdfStorageKey) {
+        const content = await getDocumentContent({ storageKey: enrollment.pdfStorageKey }).catch(() => null);
+        if (content) bytes = content.body;
+      }
+      if (!bytes && enrollment.hasPdfBase64) {
+        const b64 = await getMailerPdfBase64(id);
+        if (b64) bytes = Buffer.from(b64, "base64");
+      }
+      if (!bytes) return res.status(404).json({ message: "Offer-letter PDF not stored for this enrollment (no data)" });
+      res.setHeader("Content-Type", "application/pdf");
+      res.setHeader("Content-Disposition", `attachment; filename="offer-letter-${id}.pdf"`);
+      res.setHeader("X-Content-Type-Options", "nosniff");
+      if (enrollment.pdfSha256) res.setHeader("X-Pdf-Sha256", enrollment.pdfSha256);
+      res.send(bytes);
+    } catch (error: any) { res.status(500).json({ message: error.message }); }
   });
   reg("get", "/api/opportunities/:id"); app.get("/api/opportunities/:id", async (req, res) => {
     try {
