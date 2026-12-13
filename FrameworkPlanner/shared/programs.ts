@@ -3,6 +3,8 @@
 // branding foundation in shared/tenant.ts. One sign-in, switch programs.
 // Closed = paid, per program pay path. Unknown = no-data, never invented.
 import { EXTERNAL_FEATURES, INTERNAL_FEATURES, type TenantTier } from "./tenant.js";
+import { SEED_PROGRAM_DEFINITIONS, tbdProgramDefinition, type ProgramDefinition } from "./program-definitions.js";
+export { PROGRAM_DEFINITION_POINTS, programDefinitionCompleteness, type ProgramDefinition, type ProgramPointKey } from "./program-definitions.js";
 
 export type ProgramConfig = {
   slug: string; name: string; sells: string; audience: string;
@@ -10,16 +12,23 @@ export type ProgramConfig = {
   commissionRule: { closedDefinition: string; payPath: string; rateLabel: string };
   relasWeights: Record<string, number>; channels: string[];
   features: Record<string, boolean>; monthlyPriceUsd: number; aiAssistantIncluded: true;
+  definition: ProgramDefinition;
 };
 const baseRelas = { absentee:30, outOfState:10, yearsOwned10Plus:25, yearsOwned5Plus:15, yearsOwned2Plus:5, preForeclosure:20, probate:15, taxDelinquent:15, vacancy:10, highEquity:15, codeViolations:10, distressedSale:10 };
 function prog(p: Partial<ProgramConfig> & Pick<ProgramConfig,"slug"|"name"|"sells"|"audience"|"offer"|"pipelineStages"|"commissionRule">): ProgramConfig {
-  return { scripts:[], relasWeights:{...baseRelas}, channels:["mailer","campaigns"], features:{...INTERNAL_FEATURES}, monthlyPriceUsd:50, aiAssistantIncluded:true, ...p };
+  return { scripts:[], relasWeights:{...baseRelas}, channels:["mailer","campaigns"], features:{...INTERNAL_FEATURES}, monthlyPriceUsd:50, aiAssistantIncluded:true, definition: SEED_PROGRAM_DEFINITIONS[p.slug] ?? tbdProgramDefinition(p.name), ...p };
 }
 export const DEFAULT_PROGRAM_SLUG = "wholesaling";
 export const SEED_PROGRAMS: ProgramConfig[] = [
   prog({ slug:"wholesaling", name:"Wholesaling / Ocean Luxe", sells:"Distressed-property seller deals, assigned to cash buyers", audience:"Wholesalers and acquisition teams",
     offer:"Cash as-is offer, assignment fee at closing", pipelineStages:["lead","contacted","qualified","negotiating","under_contract","disposition","closed_paid","dead"],
-    scripts:[{key:"seller_intro",label:"Seller intro",body:"Hi, this is Benjamin — I buy houses as-is for cash. Is selling something you'd consider if the number worked?"}],
+    scripts:[
+      {key:"seller_intro",label:"DRAFT Seller intro",body:"DRAFT: Hi, this is Benjamin — I buy houses as-is for cash. Is selling something you'd consider if the number worked?"},
+      {key:"qualification",label:"DRAFT Qualification",body:"DRAFT: What is your timeline, the condition/repairs needed, and the price that would make selling easy?"},
+      {key:"offer",label:"DRAFT Offer",body:"DRAFT: Based on condition and comparable sales, I can offer cash as-is with no repairs. I may assign the contract to a buyer and profit — is that acceptable if the price works?"},
+      {key:"objections",label:"DRAFT Objections",body:"DRAFT: Price/trust/timeline/other-offer responses — admin to approve exact wording."},
+      {key:"buyer_disposition",label:"DRAFT Buyer disposition",body:"DRAFT: Address, beds/baths/sqft, ARV basis, repairs estimate, asking assignment price, closing timeline, proof-of-funds request."},
+      {key:"voicemail_mail",label:"DRAFT Voicemail/mail",body:"DRAFT: Short callback + mailer follow-up referencing cash as-is offer; stop on opt-out."}],
     commissionRule:{closedDefinition:"Assignment fee paid at closing",payPath:"Title company disbursement",rateLabel:"Assignment fee; founding agents 70/30"}, channels:["mailer","campaigns","field_mode","contracts"] }),
   prog({ slug:"working-pros", name:"Working Pros", sells:"Homeowner job leads routed to local pros", audience:"Home-service pros and lead operators",
     offer:"Pro membership / lead routing", pipelineStages:["new","contacted","quoted","booked","completed","closed_paid","dead"],
@@ -85,7 +94,9 @@ export function validateProgramConfig(input:any): {ok:true;program:ProgramConfig
     relasWeights:{...baseRelas, ...(input?.relasWeights||base?.relasWeights||{})},
     channels:Array.isArray(input?.channels)?input.channels.map(String):(base?.channels||["mailer","campaigns"]),
     features:{...INTERNAL_FEATURES, ...(input?.features||base?.features||{})},
-    monthlyPriceUsd:50, aiAssistantIncluded:true,
+    monthlyPriceUsd: Number.isFinite(Number(input?.monthlyPriceUsd)) && Number(input.monthlyPriceUsd)>=0 ? Number(input.monthlyPriceUsd) : (base?.monthlyPriceUsd ?? 50),
+    aiAssistantIncluded:true,
+    definition: (input?.definition && typeof input.definition==="object") ? { ...(base?.definition ?? tbdProgramDefinition(name)), ...input.definition } : (base?.definition ?? tbdProgramDefinition(name)),
   };
   return {ok:true,program};
 }

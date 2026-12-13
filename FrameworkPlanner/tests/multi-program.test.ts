@@ -81,3 +81,53 @@ describe("program-building access control (admins/super admins only)", () => {
     expect(sw).not.toContain("canBuildPrograms");
   });
 });
+
+describe("15-point program definitions + switching scope", () => {
+  it("every seed program answers all 15 points or marks TBD", async () => {
+    const { PROGRAM_DEFINITION_POINTS, programDefinitionCompleteness } = await import("../shared/programs");
+    expect(PROGRAM_DEFINITION_POINTS).toHaveLength(15);
+    for (const p of SEED_PROGRAMS) {
+      const c = programDefinitionCompleteness(p.definition);
+      expect(c.total).toBe(15);
+      expect(c.defined + c.draft + c.tbd).toBe(15);
+      for (const pt of PROGRAM_DEFINITION_POINTS) {
+        const s = p.definition[pt.key];
+        expect(s.summary.length).toBeGreaterThan(3);
+        if (s.status === "tbd") expect(s.summary.startsWith("TBD")).toBe(true);
+      }
+    }
+    const w = programDefinitionCompleteness(seedProgram("wholesaling")!.definition);
+    expect(w.answered).toBe(15);
+    expect(seedProgram("wholesaling")!.scripts.every(s=>s.label.startsWith("DRAFT"))).toBe(true);
+    expect(seedProgram("working-pros")!.definition.closedPaid.details.join(" ")).toContain("$3");
+    expect(seedProgram("solar")!.definition.closedPaid.details.join(" ")).toContain("$16");
+    expect(seedProgram("sofi-referrals")!.definition.offer.details.join(" ")).toContain("P2P not eligible");
+    expect(seedProgram("merchant-world")!.definition.identity.details.join(" ")).toContain("never vendors");
+  });
+  it("validate preserves definition, price, scripts, commission from builder", () => {
+    const v = validateProgramConfig({ slug:"solar", name:"Solar", monthlyPriceUsd:50,
+      commissionRule:{closedDefinition:"Commission paid",payPath:"Partner",rateLabel:"Hourly + commission"},
+      channels:["field_mode"], relasWeights:{absentee:5},
+      scripts:[{key:"opener",label:"DRAFT Opener",body:"hi"}],
+      definition:{ metrics:{status:"defined",summary:"Doors to paid",details:[]} } });
+    expect(v.ok).toBe(true);
+    if (v.ok) { expect(v.program.definition.metrics.summary).toContain("Doors");
+      expect(v.program.relasWeights.absentee).toBe(5);
+      expect(v.program.scripts[0].label).toContain("DRAFT"); }
+  });
+  it("list screens + server scope by active program, guard intact", () => {
+    const routes = readFileSync(new URL("../server/routes.ts", import.meta.url), "utf8");
+    expect(routes).toContain('programSlug: typeof req.query?.program === "string"');
+    expect(routes).toContain('(p.programSlug || "wholesaling") === program');
+    expect(routes).toContain("programSlug: (q as any).program");
+    expect(routes).toContain("requireProgramBuilder");
+    for (const f of ["leads.tsx","properties.tsx","tasks.tsx"]) {
+      const ui = readFileSync(new URL(`../client/src/pages/${f}`, import.meta.url), "utf8");
+      expect(ui).toContain("useActiveProgram");
+      expect(ui).toContain("program");
+    }
+    const builder = readFileSync(new URL("../client/src/pages/programs.tsx", import.meta.url), "utf8");
+    for (const label of ["15-point definition","RELAS weights","Commission / rate","Scripts","Channels","Monthly price"])
+      expect(builder).toContain(label);
+  });
+});
