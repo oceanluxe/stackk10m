@@ -51,6 +51,7 @@ export function SetupWizardPage() {
   const [buildRate,setBuildRate]=useState(""); const [buildPrice,setBuildPrice]=useState("50");
   const [buildRelas,setBuildRelas]=useState(""); const [buildScripts,setBuildScripts]=useState("");
   const [buildDef,setBuildDef]=useState<Record<string,string>>({});
+  const [buildLabels,setBuildLabels]=useState(""); const [buildModules,setBuildModules]=useState(""); const [buildCustomFields,setBuildCustomFields]=useState("");
   const selectedSeed = seedProgram(slug);
   const completeness = programDefinitionCompleteness(selectedSeed?.definition);
   async function buildProgram(mode:"create"|"clone"|"edit"){
@@ -62,6 +63,10 @@ export function SetupWizardPage() {
         const summary = (buildDef[pt.key]||"").trim();
         if (summary) definition[pt.key] = { status: summary.startsWith("TBD") ? "tbd" : "defined", summary, details: [] };
       }
+      let labels:any=undefined, modules:any=undefined, customFields:any=undefined;
+      try { if (buildLabels.trim()) labels=JSON.parse(buildLabels); } catch { setError("Labels must be JSON"); return; }
+      try { if (buildModules.trim()) modules=JSON.parse(buildModules); } catch { setError("Modules must be JSON"); return; }
+      try { if (buildCustomFields.trim()) customFields=JSON.parse(buildCustomFields); } catch { setError("Custom fields must be a JSON array"); return; }
       let relasWeights:any = undefined;
       if (buildRelas.trim()) { try { relasWeights = JSON.parse(buildRelas); } catch { setError("RELAS weights must be JSON, e.g. {\"absentee\":30}"); return; } }
       const scripts = buildScripts.split("\n").map(l=>l.trim()).filter(Boolean).map(l=>{
@@ -71,7 +76,7 @@ export function SetupWizardPage() {
         channels: buildChannels.split(",").map(x=>x.trim()).filter(Boolean).length ? buildChannels.split(",").map(x=>x.trim()).filter(Boolean) : undefined,
         commissionRule: (buildClosed||buildPayPath||buildRate) ? { closedDefinition:buildClosed||undefined, payPath:buildPayPath||undefined, rateLabel:buildRate||undefined } : undefined,
         monthlyPriceUsd: buildPrice ? Number(buildPrice) : undefined,
-        relasWeights, scripts: scripts.length?scripts:undefined,
+        relasWeights, labels, modules, customFields, scripts: scripts.length?scripts:undefined,
         definition: Object.keys(definition).length?definition:undefined };
       const res = mode==="create" ? await apiRequest("POST","/api/programs",body)
         : mode==="clone" ? await apiRequest("POST",`/api/programs/${slug}/clone`,{name:buildName})
@@ -121,6 +126,12 @@ export function SetupWizardPage() {
             <label>Monthly price USD (package) <input value={buildPrice} onChange={e=>setBuildPrice(e.target.value)} inputMode="numeric" /></label>
             <label>Channels (comma-separated) <input value={buildChannels} onChange={e=>setBuildChannels(e.target.value)} placeholder="mailer, campaigns, field_mode, contracts" /></label>
             <label>RELAS weights JSON <input value={buildRelas} onChange={e=>setBuildRelas(e.target.value)} placeholder='{"absentee":30,"vacancy":10}' /></label>
+            <label>Page/entity labels JSON (universal pages, program words)
+              <textarea rows={3} style={{width:"100%"}} value={buildLabels} onChange={e=>setBuildLabels(e.target.value)} placeholder='{"partners":"Buyers","calculator":"Playground / MAO","pipeline":"Opportunities"}' /></label>
+            <label>Modules JSON (dialer, field_capture, listings, calculator, assets, documents; payments off until Phase E)
+              <textarea rows={2} style={{width:"100%"}} value={buildModules} onChange={e=>setBuildModules(e.target.value)} placeholder='{"field_capture":true,"listings":false}' /></label>
+            <label>Custom fields JSON array (admin-defined; external package capped at 10)
+              <textarea rows={3} style={{width:"100%"}} value={buildCustomFields} onChange={e=>setBuildCustomFields(e.target.value)} placeholder='[{"entity":"lead","key":"trade","label":"Trade","type":"text"}]' /></label>
             <label>Scripts (one per line: key | label | body; mark DRAFT until approved)
               <textarea rows={4} style={{width:"100%"}} value={buildScripts} onChange={e=>setBuildScripts(e.target.value)} /></label>
             <fieldset><legend>15-point definition — {selectedSeed?.name}: {completeness.answered}/{completeness.total} answered ({completeness.defined} defined, {completeness.draft} draft, {completeness.tbd} TBD)</legend>

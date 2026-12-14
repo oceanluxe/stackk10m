@@ -13,6 +13,8 @@ import { Badge } from "@/components/ui/badge";
 import { useLocation } from "wouter";
 import { computeDealMetrics } from "@/lib/deal-metrics";
 import { useTruthfulCounts, serverOr } from "@/hooks/useTruthfulCounts";
+import { useActiveProgramConfig } from "@/lib/programConfig";
+import { programLabel } from "@shared/programs";
 
 interface ActivityLog {
   id: number;
@@ -75,14 +77,15 @@ function formatTimeAgo(dateString: string | null): string {
 
 export default function Dashboard() {
   const [, setLocation] = useLocation();
+  const { slug: activeProgram, garden, program } = useActiveProgramConfig();
   const { data: leadsResp, isLoading: leadsLoading } = useQuery<any>({
-    queryKey: ['/api/leads?limit=500'],
+    queryKey: [`/api/leads?limit=500&program=${encodeURIComponent(activeProgram)}`],
   });
   const leads = Array.isArray(leadsResp?.items) ? leadsResp.items : [];
 
   // True DB counts for widgets that would otherwise be capped by list fetches.
   const { data: stats } = useQuery<any>({
-    queryKey: ['/api/dashboard/stats'],
+    queryKey: [`/api/dashboard/stats?program=${encodeURIComponent(activeProgram)}`],
   });
 
   // Gap 1: headline counts from the full dataset (TEST/archived excluded);
@@ -98,9 +101,10 @@ export default function Dashboard() {
     p.set("status", "open");
     p.set("includeCompleted", "false");
     p.set("limit", "200");
+    p.set("program", activeProgram);
     p.set("dueTo", todayEnd.toISOString());
     return `/api/tasks?${p.toString()}`;
-  }, []);
+  }, [activeProgram]);
 
   const { data: tasksResp } = useQuery<any>({
     queryKey: [tasksKey],
@@ -108,11 +112,11 @@ export default function Dashboard() {
   const tasks = Array.isArray(tasksResp?.items) ? tasksResp.items : [];
 
   const { data: properties = [], isLoading: propertiesLoading } = useQuery<any[]>({
-    queryKey: ['/api/properties'],
+    queryKey: [`/api/opportunities?program=${encodeURIComponent(activeProgram)}`],
   });
 
   const { data: contracts = [], isLoading: contractsLoading } = useQuery<any[]>({
-    queryKey: ['/api/contracts'],
+    queryKey: [`/api/contracts?program=${encodeURIComponent(activeProgram)}`],
   });
 
   const { data: contractDocuments = [] } = useQuery<any[]>({
@@ -384,8 +388,8 @@ export default function Dashboard() {
       <Layout>
         <MotivationalBanner />
         <div className="flex flex-col gap-2">
-          <h1 className="text-3xl font-bold tracking-tight text-foreground" data-testid="page-title">Dashboard</h1>
-          <p className="text-muted-foreground">Overview of your wholesaling operations and performance metrics.</p>
+          <h1 className="text-3xl font-bold tracking-tight text-foreground" data-testid="page-title">{garden ? "All Programs (Garden)" : programLabel(program, "dashboard")}</h1>
+          <p className="text-muted-foreground">{garden ? "Every program, one garden view." : `Overview of ${program.name} operations and performance metrics.`}</p>
         </div>
         <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-4">
           {[1, 2, 3, 4].map(i => (
@@ -409,8 +413,8 @@ export default function Dashboard() {
       <MotivationalBanner />
       <PipelineBar />
       <div className="flex flex-col gap-2">
-        <h1 className="text-3xl font-bold tracking-tight text-foreground" data-testid="page-title">Dashboard</h1>
-        <p className="text-muted-foreground">Overview of your wholesaling operations and performance metrics.</p>
+        <h1 className="text-3xl font-bold tracking-tight text-foreground" data-testid="page-title">{garden ? "All Programs (Garden)" : programLabel(program, "dashboard")}</h1>
+        <p className="text-muted-foreground">{garden ? "Every program, one garden view." : `Overview of ${program.name} operations and performance metrics.`}</p>
       </div>
 
       <div className="flex flex-wrap items-center gap-2">

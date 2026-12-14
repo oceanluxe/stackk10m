@@ -13,6 +13,8 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Textarea } from "@/components/ui/textarea";
 import { Checkbox } from "@/components/ui/checkbox";
 import { DealCalculator, type DealCalculatorValues } from "@/components/deals/DealCalculator";
+import { useActiveProgramConfig } from "@/lib/programConfig";
+import { CustomFields } from "@/components/crm/CustomFields";
 import { CommissionCalculator } from "@/components/deals/CommissionCalculator";
 import { EntityTasksWidget } from "@/components/tasks/EntityTasksWidget";
 import { SkipTraceJobPanel } from "@/components/skipTrace/SkipTraceJobPanel";
@@ -138,6 +140,7 @@ function photoUploadErrorTitle(e: any) {
 }
 
 export default function PropertyDetail() {
+  const { program: activeProgramConfig } = useActiveProgramConfig();
   const [, params] = useRoute("/opportunities/:id");
   const [, setLocation] = useLocation();
   const queryClient = useQueryClient();
@@ -1407,6 +1410,8 @@ export default function PropertyDetail() {
               </CardContent>
             </Card>
 
+            <Card><CardHeader><CardTitle className="text-lg">Program fields</CardTitle></CardHeader>
+              <CardContent><CustomFields defs={activeProgramConfig.customFields} entity="opportunity" values={(property as any)?.customFields} /></CardContent></Card>
             <Card>
               <CardHeader>
                 <CardTitle className="text-lg">Actions</CardTitle>

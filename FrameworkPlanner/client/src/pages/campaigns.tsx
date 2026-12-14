@@ -11,6 +11,8 @@ import { Badge } from "@/components/ui/badge";
 import { QueryError } from "@/components/ui/query-state";
 import { useAuth } from "@/contexts/AuthContext";
 import { useTenant } from "@/lib/tenant";
+import { useActiveProgramConfig } from "@/lib/programConfig";
+import { programLabel } from "@shared/programs";
 import { apiRequest } from "@/lib/queryClient";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -81,17 +83,18 @@ const LEAD_FILTER_FIELDS = [
 ];
 
 export default function Campaigns() {
+  const { slug: activeProgram, garden, program } = useActiveProgramConfig();
   const { user } = useAuth();
   const qc = useQueryClient();
   const [activeTab, setActiveTab] = useState("list");
   const [selectedId, setSelectedId] = useState<number | null>(null);
 
   const { data: campaigns = [], isLoading, isError, refetch } = useQuery<CampaignRow[]>({
-    queryKey: ["/api/campaigns"],
+    queryKey: ["/api/campaigns", activeProgram],
     enabled: !!user,
     queryFn: async () => {
       try {
-        const res = await apiRequest("GET", "/api/campaigns");
+        const res = await apiRequest("GET", `/api/campaigns?program=${encodeURIComponent(activeProgram)}`);
         return await res.json();
       } catch (e: any) {
         if (String(e?.message || "").includes("404:") && String(e?.message || "").includes("Not found")) return [];
@@ -105,7 +108,7 @@ export default function Campaigns() {
   const { data: stats } = useQuery<CampaignStats>({ queryKey: ["/api/campaigns", selectedId, "stats"], enabled: !!selectedId });
 
   const createMutation = useMutation({
-    mutationFn: async (name: string) => { const res = await apiRequest("POST", "/api/campaigns", { name, type: "sms" }); return await res.json(); },
+    mutationFn: async (name: string) => { const res = await apiRequest("POST", "/api/campaigns", { name, type: "sms", programSlug: garden ? "wholesaling" : activeProgram }); return await res.json(); },
     onSuccess: async (data: any) => { toast.success("Campaign created"); await qc.invalidateQueries({ queryKey: ["/api/campaigns"] }); setSelectedId(data?.id); setActiveTab("detail"); },
     onError: (e: any) => toast.error(String(e?.message || "Failed")),
   });
@@ -121,7 +124,7 @@ export default function Campaigns() {
       <div className="space-y-6">
         <div className="flex items-center justify-between">
           <div>
-            <h1 className="text-3xl font-bold tracking-tight">Campaigns</h1>
+            <h1 className="text-3xl font-bold tracking-tight">{garden ? "Campaigns (All Programs)" : programLabel(program, "campaigns")}</h1>
             <p className="text-muted-foreground">Build drip sequences, A/B tests, and manage compliant outreach.</p>
           </div>
           <div className="flex gap-2">

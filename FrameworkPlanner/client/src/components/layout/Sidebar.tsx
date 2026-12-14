@@ -43,6 +43,8 @@ import { useAuth } from "@/contexts/AuthContext";
 import { useSidebar } from "@/contexts/SidebarContext";
 import { useTenant } from "@/lib/tenant";
 import { ProgramSwitcher } from "./ProgramSwitcher";
+import { useActiveProgramConfig } from "@/lib/programConfig";
+import { programNavLabel, programNavVisible } from "@shared/programs";
 import { useQuery } from "@tanstack/react-query";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
@@ -133,9 +135,12 @@ export function Sidebar() {
   const { user, logout } = useAuth();
   const { state, cycleState, isExpanded, isIconOnly } = useSidebar();
   const tenant = useTenant();
-  // Gap 5: external tier hides internal-only nav (dialer/RVM/skip-trace...).
+  const { program, tier } = useActiveProgramConfig();
+  // Gap 5 + Phase A: nav = tenant tier ∩ program modules, labels from config.
+  const relabel = (i:any) => ({ ...i, name: programNavLabel(program, i.href, i.name) });
+  const visiblePrimary = primaryNavigation.filter((i) => tenant.navVisible(i.href) && programNavVisible(program, tier, i.href)).map(relabel);
   const visibleMenuGroups = menuGroups
-    .map((g) => ({ ...g, items: g.items.filter((i) => tenant.navVisible(i.href)) }))
+    .map((g) => ({ ...g, items: g.items.filter((i) => tenant.navVisible(i.href) && programNavVisible(program, tier, i.href)).map(relabel) }))
     .filter((g) => g.items.length > 0);
 
   const { data: userData } = useQuery<any>({
@@ -214,7 +219,7 @@ export function Sidebar() {
         {isExpanded && <ProgramSwitcher />}
         <div className="flex-1 scroll-y-container py-6 transition-all duration-300">
           <nav className={cn("space-y-1.5", isExpanded ? "px-3" : "px-2")}>
-            {primaryNavigation.map((item, idx) => {
+            {visiblePrimary.map((item, idx) => {
               const isActive = location === item.href || (item.href !== '/' && location.startsWith(item.href));
               
               const navItem = (

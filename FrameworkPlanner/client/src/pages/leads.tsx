@@ -1,5 +1,7 @@
 import { Layout } from "@/components/layout/Layout";
 import { useActiveProgram } from "@/lib/activeProgram";
+import { useActiveProgramConfig } from "@/lib/programConfig";
+import { CustomFields } from "@/components/crm/CustomFields";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import {
@@ -226,6 +228,7 @@ export default function Leads() {
     return () => clearTimeout(id);
   }, [filters]);
   const activeProgram = useActiveProgram();
+  const { program: activeProgramConfig } = useActiveProgramConfig();
   const leadsQueryKey = useMemo(() => ["leads", appliedFilters, activeProgram], [appliedFilters, activeProgram]);
 
   useEffect(() => {
@@ -2364,6 +2367,7 @@ export default function Leads() {
                 </div>
               </div>
 
+              <CustomFields defs={activeProgramConfig.customFields} entity="lead" values={(selectedLead as any).customFields} />
               <div className="grid grid-cols-2 gap-3 text-sm">
                 <div>
                   <div className="text-xs text-muted-foreground">Phone</div>

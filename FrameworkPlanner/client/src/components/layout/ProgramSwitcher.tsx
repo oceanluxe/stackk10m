@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { apiRequest } from "@/lib/queryClient";
-import { DEFAULT_PROGRAM_SLUG, SEED_PROGRAMS } from "@shared/programs";
+import { ALL_PROGRAMS, DEFAULT_PROGRAM_SLUG, SEED_PROGRAMS } from "@shared/programs";
 
 const KEY = "luxe-active-program";
 export function getActiveProgram(): string {
@@ -18,6 +18,7 @@ export function ProgramSwitcher() {
     <label style={{display:"block",padding:"8px 12px",fontSize:13}}>
       Sales program
       <select aria-label="Active sales program" value={slug} onChange={e=>setSlug(e.target.value)} style={{width:"100%",marginTop:4}}>
+        {data?.gardenViewAvailable && <option value={ALL_PROGRAMS}>All programs (garden)</option>}
         {programs.map((p:any)=><option key={p.slug} value={p.slug}>{p.name}</option>)}
       </select>
     </label>

@@ -15,6 +15,8 @@ import { EntityTasksWidget } from "@/components/tasks/EntityTasksWidget";
 import { useToast } from "@/hooks/use-toast";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { useAuth } from "@/contexts/AuthContext";
+import { useActiveProgramConfig } from "@/lib/programConfig";
+import { programLabel } from "@shared/programs";
 import { 
   Users, 
   Plus, 
@@ -442,6 +444,8 @@ function BuyerSmsPanel({ buyer, onBuyerChange }: { buyer: Buyer; onBuyerChange: 
 }
 
 export default function Buyers() {
+  const { slug: activeProgram, garden, program } = useActiveProgramConfig();
+  const partnersLabel = garden ? "Partners (All Programs)" : programLabel(program, "partners");
   const { toast } = useToast();
   const { user } = useAuth();
   const queryClient = useQueryClient();
@@ -475,7 +479,7 @@ export default function Buyers() {
   });
 
   const { data: buyers = [], isLoading } = useQuery<Buyer[]>({
-    queryKey: ["/api/buyers"],
+    queryKey: [`/api/buyers?program=${encodeURIComponent(activeProgram)}`],
   });
 
   const buyerIdFromQuery = useMemo(() => {
@@ -502,7 +506,7 @@ export default function Buyers() {
 
   const createBuyerMutation = useMutation({
     mutationFn: async (data: any) => {
-      return apiRequest("POST", "/api/buyers", data);
+      return apiRequest("POST", "/api/buyers", { ...data, programSlug: garden ? "wholesaling" : activeProgram });
     },
     // The server only returns 201 when the row is confirmed persisted (audit C2);
     // any failure throws and lands in onError with a real error message.
@@ -689,7 +693,7 @@ export default function Buyers() {
           <div>
             <h1 className="text-3xl font-bold tracking-tight flex items-center gap-2" data-testid="page-title">
               <Users className="h-8 w-8 text-primary" />
-              Cash Buyers CRM
+              {partnersLabel}
             </h1>
             <p className="text-muted-foreground">Manage your buyer relationships and track deals</p>
           </div>

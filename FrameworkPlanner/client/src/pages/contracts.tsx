@@ -14,6 +14,8 @@ import { toast } from "sonner";
 import { useMemo, useState } from "react";
 import { apiRequest } from "@/lib/queryClient";
 import { useTruthfulCounts, serverOr } from "@/hooks/useTruthfulCounts";
+import { useActiveProgramConfig } from "@/lib/programConfig";
+import { programLabel } from "@shared/programs";
 
 const CONTRACT_STATUSES = [
   { value: "draft", label: "Draft" },
@@ -65,6 +67,8 @@ type Contract = {
 };
 
 export default function Contracts() {
+  const { slug: activeProgram, garden, program } = useActiveProgramConfig();
+  const documentsLabel = garden ? "Documents (All Programs)" : programLabel(program, "documents");
   const queryClient = useQueryClient();
   const [location] = useLocation();
   const [createOpen, setCreateOpen] = useState(false);
@@ -97,13 +101,14 @@ export default function Contracts() {
   const [showArchived, setShowArchived] = useState(false);
 
   const { data: contracts = [], isLoading } = useQuery({
-    queryKey: ["/api/contracts", urlParams.statusIn, showArchived],
+    queryKey: ["/api/contracts", urlParams.statusIn, showArchived, activeProgram],
     queryFn: async () => {
       const params = new URLSearchParams();
       if (urlParams.statusIn.length > 0) {
         params.set("statusIn", urlParams.statusIn.join(","));
       }
       if (showArchived) params.set("includeArchived", "true");
+      params.set("program", activeProgram);
       const url = `/api/contracts${params.toString() ? `?${params.toString()}` : ""}`;
       const res = await fetch(url, { credentials: "include" });
       if (!res.ok) throw new Error(`Failed to fetch contracts (${res.status})`);
@@ -214,7 +219,7 @@ export default function Contracts() {
     <Layout>
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
         <div className="space-y-1">
-          <h1 className="text-3xl font-bold tracking-tight">Contracts</h1>
+          <h1 className="text-3xl font-bold tracking-tight">{documentsLabel}</h1>
           <p className="text-muted-foreground">Manage purchase agreements and contracts.</p>
         </div>
         <div className="flex items-center gap-2">
