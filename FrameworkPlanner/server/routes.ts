@@ -130,6 +130,8 @@ import { generateOfferLetterPdf } from "./services/mailer/offer-letter.js";
 import { createMailerEnrollment, getMailerEnrollment, getMailerPdfBase64, listMailerEnrollments, markMailerEnrollment } from "./services/mailer/mailer-store.js";
 import { resolveTenant, saveTenantConfig } from "./services/tenant/tenant-store.js";
 import { listPrograms, getProgram, saveProgram, cloneProgram, wizardImport } from "./services/programs/programs.js";
+import { opportunityAssetToLegacyShape, universalOpportunitiesEnabled, validateAssetInput, validateOpportunityInput } from "../shared/opportunity-asset.js";
+import { applyBackfillPlan, createAsset, createUniversalOpportunity, getUniversalOpportunity, listAssets, listUniversalOpportunities, planBackfillFromDb, updateAsset, updateUniversalOpportunity } from "./services/opportunities/universal-store.js";
 import { SEED_PROGRAMS, WIZARD_STEPS, PROGRAM_BUILD_FORBIDDEN, ALL_PROGRAMS, canBuildPrograms, canUseGardenView, isGardenScope, moduleEnabledForProgram, programFeaturesForTier, scopeByProgram, seedProgram, validateCustomFieldValues, validateProgramConfig } from "../shared/programs.js";
 import { FEATURE_LABELS, INTERNAL_ONLY_FEATURES, activationProgress, setActivationStep, tenantFeatureForApiPath, validateBranding } from "../shared/tenant.js";
 import { sendContractSigningEmail, sendContractReminderEmail } from "./services/contracts/email.js";
@@ -5750,6 +5752,15 @@ export async function registerRoutes(
       // Search must find by address / O-id across the full set, not just page 1.
       const oppScope = await resolveProgramScope(req, res, user); if (!oppScope) return;
       const program = oppScope.garden ? "" : (oppScope.program || "");
+      // Phase B cutover flag (default off = legacy properties, unchanged).
+      if (universalOpportunitiesEnabled(process.env)) {
+        const universal = await listUniversalOpportunities(program || null, oppScope.garden, limit || 50, offset);
+        const shaped = await Promise.all(universal.map(async (o:any) => {
+          const detail = await getUniversalOpportunity(o.id);
+          return opportunityAssetToLegacyShape(o, detail?.assets?.[0] || null);
+        }));
+        return res.json(shaped);
+      }
       const fetched = (q || program) ? await storage.getProperties(undefined, 0, assignedTo) : await storage.getProperties(limit, offset, assignedTo);
       const scoped = program ? scopeByProgram(fetched || [], program) : (fetched || []);
       const allProperties = q ? searchOpportunities(scoped, q).slice(offset, offset + (limit || 50)) : (program ? scoped.slice(offset, offset + (limit || 50)) : fetched);
@@ -5955,6 +5966,88 @@ export async function registerRoutes(
     } catch (error: any) { res.status(500).json({ message: error.message }); }
   });
 
+
+  // Phase B universal Opportunity/Asset API. Program-scoped; garden view
+  // internal-only via resolveProgramScope; assets module enforced per
+  // program (off for SoFi); custom fields validated against program defs.
+  reg("get", "/api/universal/opportunities"); app.get("/api/universal/opportunities", async (req, res) => {
+    try { const user = await requireAuth(req, res); if (!user) return;
+      const scope = await resolveProgramScope(req, res, user); if (!scope) return;
+      const { limit, offset } = parseLimitOffset(req.query);
+      const items = await listUniversalOpportunities(scope.garden ? null : scope.program, scope.garden, limit || 50, offset);
+      const byProgram: Record<string, number> = {};
+      if (scope.garden) for (const o of items as any[]) byProgram[o.programSlug] = (byProgram[o.programSlug] || 0) + 1;
+      res.json({ opportunities: items, program: scope.program, garden: scope.garden, ...(scope.garden ? { byProgram } : {}) });
+    } catch (e:any) { res.status(500).json({ message:e.message }); }
+  });
+  reg("post", "/api/universal/opportunities"); app.post("/api/universal/opportunities", async (req, res) => {
+    try { const user = await requireAuth(req, res); if (!user) return;
+      const teamId = await getOrInitActiveTeamId(req, user.id);
+      const program = await getProgram(String(req.body?.programSlug || "wholesaling"), teamId);
+      const v = validateOpportunityInput(req.body || {}, program?.pipelineStages);
+      if (!v.ok) return res.status(422).json({ message:(v as any).error });
+      if (!v.value.title) return res.status(422).json({ message:"Opportunity title required" });
+      const cf = await validateRecordCustomFields(req, user, "opportunity", v.value.programSlug || "wholesaling", req.body?.customFields, res);
+      if (cf === null) return; if (cf !== undefined) v.value.customFields = cf;
+      const opportunity = await createUniversalOpportunity(v.value, Number(req.body?.assetId) || null);
+      res.status(201).json({ opportunity });
+    } catch (e:any) { res.status(500).json({ message:e.message }); }
+  });
+  reg("patch", "/api/universal/opportunities/:id"); app.patch("/api/universal/opportunities/:id", async (req, res) => {
+    try { const user = await requireAuth(req, res); if (!user) return;
+      const teamId = await getOrInitActiveTeamId(req, user.id);
+      const program = await getProgram(String(req.body?.programSlug || "wholesaling"), teamId);
+      const v = validateOpportunityInput(req.body || {}, program?.pipelineStages);
+      if (!v.ok) return res.status(422).json({ message:(v as any).error });
+      const cf = await validateRecordCustomFields(req, user, "opportunity", v.value.programSlug || "wholesaling", req.body?.customFields, res);
+      if (cf === null) return; if (cf !== undefined) v.value.customFields = cf;
+      const opportunity = await updateUniversalOpportunity(parseInt(req.params.id, 10), v.value);
+      if (!opportunity) return res.status(404).json({ message:"Opportunity not found" });
+      res.json({ opportunity });
+    } catch (e:any) { res.status(500).json({ message:e.message }); }
+  });
+  reg("get", "/api/universal/assets"); app.get("/api/universal/assets", async (req, res) => {
+    try { const user = await requireAuth(req, res); if (!user) return;
+      if (!(await requireProgramModule(req, res, user, "assets"))) return;
+      const scope = await resolveProgramScope(req, res, user); if (!scope) return;
+      const { limit, offset } = parseLimitOffset(req.query);
+      res.json({ assets: await listAssets(scope.garden ? null : scope.program, scope.garden, limit || 50, offset),
+        program: scope.program, garden: scope.garden });
+    } catch (e:any) { res.status(500).json({ message:e.message }); }
+  });
+  reg("post", "/api/universal/assets"); app.post("/api/universal/assets", async (req, res) => {
+    try { const user = await requireAuth(req, res); if (!user) return;
+      if (!(await requireProgramModule(req, res, user, "assets"))) return;
+      const v = validateAssetInput(req.body || {});
+      if (!v.ok) return res.status(422).json({ message:(v as any).error });
+      if (!v.value.label) return res.status(422).json({ message:"Asset label required" });
+      res.status(201).json({ asset: await createAsset(v.value) });
+    } catch (e:any) { res.status(500).json({ message:e.message }); }
+  });
+  reg("patch", "/api/universal/assets/:id"); app.patch("/api/universal/assets/:id", async (req, res) => {
+    try { const user = await requireAuth(req, res); if (!user) return;
+      if (!(await requireProgramModule(req, res, user, "assets"))) return;
+      const v = validateAssetInput(req.body || {});
+      if (!v.ok) return res.status(422).json({ message:(v as any).error });
+      const asset = await updateAsset(parseInt(req.params.id, 10), v.value);
+      if (!asset) return res.status(404).json({ message:"Asset not found" });
+      res.json({ asset });
+    } catch (e:any) { res.status(500).json({ message:e.message }); }
+  });
+  // Backfill: admins/super-admins only, dry-run by default. Apply requires
+  // explicit dryRun:false; idempotent on legacy_property_id.
+  reg("post", "/api/admin/opportunity-asset-backfill"); app.post("/api/admin/opportunity-asset-backfill", async (req, res) => {
+    try { const ctx = await requireProgramBuilder(req, res); if (!ctx) return;
+      const plan = await planBackfillFromDb();
+      const summary = { sourceCount:plan.sourceCount, alreadyMigrated:plan.alreadyMigrated,
+        toCreate:plan.toCreate, byProgram:plan.byProgram, byStage:plan.byStage,
+        reconciliation:plan.reconciliation };
+      if (req.body?.dryRun !== false) return res.json({ dryRun:true, ...summary });
+      const applied = await applyBackfillPlan(plan);
+      res.json({ dryRun:false, ...summary, applied });
+    } catch (e:any) { res.status(500).json({ message:e.message }); }
+  });
+
   // BMAD multi-program sales tool: public picker catalog (pre-sign-in),
   // program CRUD/clone (snapshot config-only), setup-wizard import.
   reg("get", "/api/public/programs"); app.get("/api/public/programs", async (_req, res) => {
@@ -6137,6 +6230,14 @@ export async function registerRoutes(
       const user = await requireAuth(req, res);
       if (!user) return;
       const id = parseInt(req.params.id);
+      if (universalOpportunitiesEnabled(process.env)) {
+        const detail = await getUniversalOpportunity(id);
+        if (!detail) return res.status(404).json({ message: "Opportunity not found" });
+        const shaped:any = opportunityAssetToLegacyShape(detail.opportunity, detail.assets?.[0] || null);
+        let universalLead:any = null;
+        if (detail.opportunity.leadId) { try { universalLead = await storage.getLeadById(detail.opportunity.leadId); } catch {} }
+        return res.json({ property: shaped, lead: universalLead, asset: shaped.asset, assets: detail.assets });
+      }
       const property = await storage.getPropertyById(id);
       if (!property) return res.status(404).json({ message: "Opportunity not found" });
       let lead: any = null;

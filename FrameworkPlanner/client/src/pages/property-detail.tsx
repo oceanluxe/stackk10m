@@ -1412,6 +1412,19 @@ export default function PropertyDetail() {
 
             <Card><CardHeader><CardTitle className="text-lg">Program fields</CardTitle></CardHeader>
               <CardContent><CustomFields defs={activeProgramConfig.customFields} entity="opportunity" values={(property as any)?.customFields} /></CardContent></Card>
+            {(property as any)?.asset && (
+              <Card><CardHeader><CardTitle>{activeProgramConfig.labels?.asset || "Asset"}</CardTitle></CardHeader>
+              <CardContent>
+                <div className="text-sm font-medium">{(property as any).asset.label}</div>
+                <div className="text-sm text-muted-foreground">
+                  {[(property as any).asset.attributes?.beds ? `${(property as any).asset.attributes.beds} bd` : null,
+                    (property as any).asset.attributes?.baths ? `${(property as any).asset.attributes.baths} ba` : null,
+                    (property as any).asset.attributes?.sqft ? `${(property as any).asset.attributes.sqft} sqft` : null,
+                    (property as any).asset.attributes?.yearBuilt ? `built ${(property as any).asset.attributes.yearBuilt}` : null,
+                    (property as any).asset.attributes?.condition || null].filter(Boolean).join(" · ") || "No asset attributes recorded"}
+                </div>
+              </CardContent></Card>
+            )}
             <Card>
               <CardHeader>
                 <CardTitle className="text-lg">Actions</CardTitle>
