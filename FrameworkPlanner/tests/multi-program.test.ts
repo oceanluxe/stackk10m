@@ -117,9 +117,9 @@ describe("15-point program definitions + switching scope", () => {
   });
   it("list screens + server scope by active program, guard intact", () => {
     const routes = readFileSync(new URL("../server/routes.ts", import.meta.url), "utf8");
-    expect(routes).toContain('programSlug: typeof req.query?.program === "string"');
-    expect(routes).toContain('(p.programSlug || "wholesaling") === program');
-    expect(routes).toContain("programSlug: (q as any).program");
+    expect(routes).toContain('programSlug: leadScope.garden ? undefined : (leadScope.program || undefined)');
+    expect(routes).toContain('scopeByProgram(fetched || [], program)');
+    expect(routes).toContain('programSlug: taskScope.garden ? undefined : (q as any).program');
     expect(routes).toContain("requireProgramBuilder");
     for (const f of ["leads.tsx","properties.tsx","tasks.tsx"]) {
       const ui = readFileSync(new URL(`../client/src/pages/${f}`, import.meta.url), "utf8");
@@ -129,5 +129,70 @@ describe("15-point program definitions + switching scope", () => {
     const builder = readFileSync(new URL("../client/src/pages/programs.tsx", import.meta.url), "utf8");
     for (const label of ["15-point definition","RELAS weights","Commission / rate","Scripts","Channels","Monthly price"])
       expect(builder).toContain(label);
+  });
+});
+
+describe("Phase A universal program framework", () => {
+  it("labels come from program config for all 8 programs", async () => {
+    const { programLabel, UNIVERSAL_PAGES } = await import("../shared/programs");
+    expect(UNIVERSAL_PAGES).toContain("partners");
+    for (const p of SEED_PROGRAMS) for (const page of UNIVERSAL_PAGES)
+      expect(programLabel(p, page).length).toBeGreaterThan(2);
+    expect(programLabel(seedProgram("wholesaling")!, "partners")).toBe("Buyers");
+    expect(programLabel(seedProgram("working-pros")!, "partners")).toBe("Pros");
+    expect(programLabel(seedProgram("merchant-world")!, "partners")).toBe("Merchants");
+    expect(programLabel(seedProgram("wholesaling")!, "calculator")).toContain("MAO");
+    expect(programLabel(seedProgram("sofi-referrals")!, "contacts")).toBe("Friends");
+  });
+  it("modules intersect program config with tier; payments placeholder off", async () => {
+    const { moduleEnabledForProgram, programNavVisible, programNavLabel } = await import("../shared/programs");
+    const w = seedProgram("wholesaling")!, sofi = seedProgram("sofi-referrals")!;
+    expect(moduleEnabledForProgram(w, "internal", "field_capture")).toBe(true);
+    expect(moduleEnabledForProgram(w, "external", "dialer")).toBe(false); // tier subset
+    expect(moduleEnabledForProgram(sofi, "internal", "assets")).toBe(false);
+    expect(moduleEnabledForProgram(sofi, "internal", "field_capture")).toBe(false);
+    for (const p of SEED_PROGRAMS) expect(moduleEnabledForProgram(p, "internal", "payments")).toBe(false);
+    expect(programNavVisible(sofi, "internal", "/field")).toBe(false);
+    expect(programNavLabel(w, "/buyers", "Partners")).toBe("Buyers");
+    expect(programNavLabel(seedProgram("home-build")!, "/buyers", "Partners")).toBe("Skilled Providers");
+  });
+  it("scoping filters by program, garden internal-only", async () => {
+    const { scopeByProgram, canUseGardenView, ALL_PROGRAMS } = await import("../shared/programs");
+    const rows = [{id:1,programSlug:"wholesaling"},{id:2,programSlug:"solar"},{id:3}];
+    expect(scopeByProgram(rows, "wholesaling").map(r=>r.id)).toEqual([1,3]);
+    expect(scopeByProgram(rows, "solar").map(r=>r.id)).toEqual([2]);
+    expect(scopeByProgram(rows, ALL_PROGRAMS)).toHaveLength(3);
+    expect(canUseGardenView("internal")).toBe(true);
+    expect(canUseGardenView("external")).toBe(false);
+    const routes = readFileSync(new URL("../server/routes.ts", import.meta.url), "utf8");
+    expect(routes).toContain("GARDEN_INTERNAL_ONLY");
+    expect(routes).toContain("gardenViewAvailable: canUseGardenView(config.tier)");
+    for (const frag of ['scopeByProgram(rows as any, scope.program)','scopeByProgram(items as any, scope.program)','scopeByProgram(buyers as any, scope.program)','resolveProgramScope(req, res, user)'])
+      expect(routes).toContain(frag);
+    const sw = readFileSync(new URL("../client/src/components/layout/ProgramSwitcher.tsx", import.meta.url), "utf8");
+    expect(sw).toContain("gardenViewAvailable");
+    expect(sw).toContain("All programs (garden)");
+  });
+  it("custom fields: cap, def validation, value validation", async () => {
+    const { validateCustomFieldDefs, validateCustomFieldValues, EXTERNAL_CUSTOM_FIELD_CAP } = await import("../shared/programs");
+    const many = Array.from({length: EXTERNAL_CUSTOM_FIELD_CAP + 1}, (_,i)=>({entity:"lead",key:`f${i}`,label:`F${i}`,type:"text"}));
+    expect(validateCustomFieldDefs(many, "external").ok).toBe(false);
+    expect(validateCustomFieldDefs(many, "internal").ok).toBe(true);
+    expect(validateCustomFieldDefs([{entity:"lead",key:"x",label:"X",type:"bogus"}], "internal").ok).toBe(false);
+    expect(validateCustomFieldDefs([{entity:"lead",key:"x",label:"X",type:"text"},{entity:"lead",key:"x",label:"Y",type:"text"}], "internal").ok).toBe(false);
+    const v = validateProgramConfig({ slug:"solar", name:"Solar", customFields:many }, { tier:"external" });
+    expect(v.ok).toBe(false);
+    const defs = seedProgram("sofi-referrals")!.customFields;
+    expect(validateCustomFieldValues(defs, "lead", { product_interest:"Banking" }).ok).toBe(true);
+    expect(validateCustomFieldValues(defs, "lead", { product_interest:"Nope" }).ok).toBe(false);
+    expect(validateCustomFieldValues(defs, "lead", { unknown:1 }).ok).toBe(false);
+    const mig = readFileSync(new URL("../migrations/0078_universal_program_phase_a.sql", import.meta.url), "utf8");
+    for (const t of ["buyers","contracts","campaigns"]) expect(mig).toContain(`ALTER TABLE ${t} ADD COLUMN IF NOT EXISTS program_slug`);
+    expect(mig).toContain("custom_fields jsonb");
+    const builder = readFileSync(new URL("../client/src/pages/programs.tsx", import.meta.url), "utf8");
+    for (const label of ["Page/entity labels JSON","Modules JSON","Custom fields JSON"]) expect(builder).toContain(label);
+    const sidebar = readFileSync(new URL("../client/src/components/layout/Sidebar.tsx", import.meta.url), "utf8");
+    expect(sidebar).toContain("programNavVisible");
+    expect(sidebar).toContain("programNavLabel");
   });
 });

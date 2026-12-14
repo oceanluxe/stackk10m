@@ -130,7 +130,7 @@ import { generateOfferLetterPdf } from "./services/mailer/offer-letter.js";
 import { createMailerEnrollment, getMailerEnrollment, getMailerPdfBase64, listMailerEnrollments, markMailerEnrollment } from "./services/mailer/mailer-store.js";
 import { resolveTenant, saveTenantConfig } from "./services/tenant/tenant-store.js";
 import { listPrograms, getProgram, saveProgram, cloneProgram, wizardImport } from "./services/programs/programs.js";
-import { SEED_PROGRAMS, WIZARD_STEPS, PROGRAM_BUILD_FORBIDDEN, canBuildPrograms, programFeaturesForTier, validateProgramConfig } from "../shared/programs.js";
+import { SEED_PROGRAMS, WIZARD_STEPS, PROGRAM_BUILD_FORBIDDEN, ALL_PROGRAMS, canBuildPrograms, canUseGardenView, isGardenScope, moduleEnabledForProgram, programFeaturesForTier, scopeByProgram, seedProgram, validateCustomFieldValues, validateProgramConfig } from "../shared/programs.js";
 import { FEATURE_LABELS, INTERNAL_ONLY_FEATURES, activationProgress, setActivationStep, tenantFeatureForApiPath, validateBranding } from "../shared/tenant.js";
 import { sendContractSigningEmail, sendContractReminderEmail } from "./services/contracts/email.js";
 import { startContractReminderWorker } from "./cron/contract-reminders.js";
@@ -506,6 +506,43 @@ async function requireProgramBuilder(req: any, res: any) {
     return null;
   }
   return { user, membership, teamId };
+}
+// Phase A: resolve ?program= scope. "all" = internal-only garden view;
+// external tenants get 403, never an aggregate. Absent = unscoped (legacy).
+async function resolveProgramScope(req:any, res:any, user:any): Promise<{program:string|null;garden:boolean;tier:string}|null> {
+  const raw = typeof req.query?.program === "string" ? req.query.program.trim() : "";
+  const teamId = await getOrInitActiveTeamId(req, user.id);
+  const { config } = await resolveTenant(teamId);
+  if (isGardenScope(raw)) {
+    if (!canUseGardenView(config.tier)) {
+      res.status(403).json({ code:"GARDEN_INTERNAL_ONLY", message:"All-programs view is internal only" });
+      return null;
+    }
+    return { program: ALL_PROGRAMS, garden:true, tier:config.tier };
+  }
+  return { program: raw || null, garden:false, tier:config.tier };
+}
+async function requireProgramModule(req:any, res:any, user:any, module:any): Promise<boolean> {
+  const raw = typeof req.query?.program === "string" ? req.query.program.trim()
+    : typeof req.body?.programSlug === "string" ? req.body.programSlug.trim() : "";
+  if (!raw || isGardenScope(raw)) return true;
+  const teamId = await getOrInitActiveTeamId(req, user.id);
+  const { config } = await resolveTenant(teamId);
+  const program = await getProgram(raw, teamId);
+  if (program && !moduleEnabledForProgram(program, config.tier, module)) {
+    res.status(403).json({ code:"MODULE_NOT_IN_PROGRAM", module, program:raw,
+      message:`${module} module is not enabled for program ${raw}` });
+    return false;
+  }
+  return true;
+}
+async function validateRecordCustomFields(req:any, user:any, entity:"lead"|"opportunity", programSlug:string, values:any, res:any): Promise<any|null|undefined> {
+  if (values === undefined) return undefined;
+  const teamId = await getOrInitActiveTeamId(req, user.id);
+  const program = await getProgram(programSlug || "wholesaling", teamId);
+  const checked = validateCustomFieldValues(program?.customFields || [], entity, values);
+  if (!checked.ok) { res.status(422).json({ message:(checked as any).error }); return null; }
+  return checked.values;
 }
 function makeInviteCode() {
   return crypto.randomBytes(6).toString("hex");
@@ -3366,6 +3403,7 @@ export async function registerRoutes(
     try {
       const user = await requireAuth(req, res);
       if (!user) return;
+      const scope = await resolveProgramScope(req, res, user); if (!scope) return;
       const cutoff = new Date();
       cutoff.setHours(0, 0, 0, 0);
       cutoff.setDate(cutoff.getDate() - 14);
@@ -3375,16 +3413,26 @@ export async function registerRoutes(
           count(*) filter (where last_touch_at is null or last_touch_at < ${cutoff.toISOString()})::int as stale
         from leads
         where archived_at is null and status not in ('dead','voided','closed')
+          and (${scope.program}::text is null or ${scope.garden} or coalesce(program_slug,'wholesaling') = ${scope.program})
       `);
       const staleTop = await db.execute(sql`
         select id, address, city, state, last_touch_at as "lastTouchAt"
         from leads
         where archived_at is null and status not in ('dead','voided','closed')
+          and (${scope.program}::text is null or ${scope.garden} or coalesce(program_slug,'wholesaling') = ${scope.program})
           and (last_touch_at is null or last_touch_at < ${cutoff.toISOString()})
         order by last_touch_at asc nulls first
         limit 5
       `);
+      let byProgram:any[] = [];
+      if (scope.garden) {
+        try { const bp:any = await db.execute(sql`
+          select coalesce(program_slug,'wholesaling') as program, count(*)::int as leads
+          from leads where archived_at is null group by 1 order by 2 desc`);
+          byProgram = bp.rows || []; } catch {}
+      }
       res.json({
+        program: scope.program, garden: scope.garden, byProgram,
         activeLeads: Number(leadCount.rows?.[0]?.active || 0),
         staleLeadsCount: Number(leadCount.rows?.[0]?.stale || 0),
         staleLeadsTop: staleTop.rows || [],
@@ -3478,8 +3526,9 @@ export async function registerRoutes(
         const d = new Date(nextFollowUpToRaw);
         if (!Number.isNaN(d.getTime())) nextFollowUpTo = d;
       }
+      const leadScope = await resolveProgramScope(req, res, user); if (!leadScope) return;
       const { items, total } = await storage.listLeads({
-        programSlug: typeof req.query?.program === "string" ? req.query.program : undefined,
+        programSlug: leadScope.garden ? undefined : (leadScope.program || undefined),
         q,
         status,
         statusIn,
@@ -4952,8 +5001,9 @@ export async function registerRoutes(
       const user = await requireAuth(req, res);
       if (!user) return;
       if (!(await isFeatureEnabled(user.id, "campaigns", isFeatureBypassUser(user)))) return res.status(404).json({ message: "Not found" });
+      const scope = await resolveProgramScope(req, res, user); if (!scope) return;
       const rows = await storage.getCampaigns(user.id);
-      res.json(rows);
+      res.json(scopeByProgram(rows as any, scope.program));
     } catch (error: any) {
       res.status(500).json({ message: error.message });
     }
@@ -4963,9 +5013,9 @@ export async function registerRoutes(
       const user = await requireAuth(req, res);
       if (!user) return;
       if (!(await isFeatureEnabled(user.id, "campaigns", isFeatureBypassUser(user)))) return res.status(404).json({ message: "Not found" });
-      const schema = z.object({ name: z.string().trim().min(1).max(120) });
+      const schema = z.object({ name: z.string().trim().min(1).max(120), programSlug: z.string().trim().max(60).optional() });
       const payload = schema.parse(req.body || {});
-      const row = await storage.createCampaign({ userId: user.id, name: payload.name, status: "active" } as any);
+      const row = await storage.createCampaign({ userId: user.id, name: payload.name, status: "active", programSlug: payload.programSlug || "wholesaling" } as any);
       res.status(201).json(row);
     } catch (error: any) {
       res.status(400).json({ message: error.message });
@@ -5335,6 +5385,7 @@ export async function registerRoutes(
       const user = await requireAuth(req, res);
       if (!user) return;
       if (!(await isFeatureEnabled(user.id, "field_mode", isFeatureBypassUser(user)))) return res.status(404).json({ message: "Not found" });
+      if (!(await requireProgramModule(req, res, user, "field_capture"))) return;
       const schema = z.object({
         actions: z.array(
           z.object({
@@ -5422,6 +5473,8 @@ export async function registerRoutes(
       const user = await requireAuth(req, res);
       if (!user) return;
       const validated = insertLeadSchema.parse(req.body) as InsertLead;
+      const cfValues = await validateRecordCustomFields(req, user, "lead", (validated as any).programSlug, (validated as any).customFields, res);
+      if (cfValues === null) return; if (cfValues !== undefined) (validated as any).customFields = cfValues;
       const source = String((validated as any).source || "").trim();
       if (!source || source === "__custom__") {
         return res.status(400).json({ message: "Lead source is required" });
@@ -5484,6 +5537,8 @@ export async function registerRoutes(
       const user = await requireAuth(req, res);
       if (!user) return;
       const partial = insertLeadSchema.partial().parse(req.body) as Partial<InsertLead>;
+      const cfValues = await validateRecordCustomFields(req, user, "lead", (partial as any).programSlug, (partial as any).customFields, res);
+      if (cfValues === null) return; if (cfValues !== undefined) (partial as any).customFields = cfValues;
       const id = parseInt(req.params.id);
       const assignedTo = (partial as any).assignedTo;
       if (typeof assignedTo === "number") {
@@ -5693,9 +5748,10 @@ export async function registerRoutes(
       const assignedTo = assignedToRaw ? parseInt(assignedToRaw, 10) : undefined;
       const q = typeof req.query?.q === "string" ? req.query.q.trim() : "";
       // Search must find by address / O-id across the full set, not just page 1.
-      const program = typeof req.query?.program === "string" ? req.query.program.trim() : "";
+      const oppScope = await resolveProgramScope(req, res, user); if (!oppScope) return;
+      const program = oppScope.garden ? "" : (oppScope.program || "");
       const fetched = (q || program) ? await storage.getProperties(undefined, 0, assignedTo) : await storage.getProperties(limit, offset, assignedTo);
-      const scoped = program ? (fetched || []).filter((p:any)=>(p.programSlug || "wholesaling") === program) : (fetched || []);
+      const scoped = program ? scopeByProgram(fetched || [], program) : (fetched || []);
       const allProperties = q ? searchOpportunities(scoped, q).slice(offset, offset + (limit || 50)) : (program ? scoped.slice(offset, offset + (limit || 50)) : fetched);
       res.json(
         (allProperties || []).map((p: any) => ({
@@ -5917,12 +5973,14 @@ export async function registerRoutes(
         if (membership && String(membership.status || "").toLowerCase() !== "active") membership = null;
       }
       res.json({ tier: config.tier, canBuildPrograms: canBuildPrograms(user, membership?.role),
+        gardenViewAvailable: canUseGardenView(config.tier),
         programs: programs.map(p => ({ ...p, features: programFeaturesForTier(p, config.tier) })) });
     } catch (e:any) { res.status(500).json({ message:e.message }); }
   });
   reg("post", "/api/programs"); app.post("/api/programs", async (req, res) => {
     try { const ctx = await requireProgramBuilder(req, res); if (!ctx) return;
-      const v = validateProgramConfig(req.body || {}); if (!v.ok) return res.status(422).json({ message:v.error });
+      const { config } = await resolveTenant(ctx.teamId);
+      const v = validateProgramConfig(req.body || {}, { tier: config.tier }); if (!v.ok) return res.status(422).json({ message:v.error });
       res.json({ program: await saveProgram({ program:v.program, teamId:ctx.teamId, userId:ctx.user.id }) });
     } catch (e:any) { res.status(500).json({ message:e.message }); }
   });
@@ -5938,7 +5996,8 @@ export async function registerRoutes(
       const slug = String(req.params.slug);
       const existing = await getProgram(slug, ctx.teamId);
       if (!existing) return res.status(404).json({ message:"Program not found" });
-      const v = validateProgramConfig({ ...existing, ...(req.body || {}), slug });
+      const { config } = await resolveTenant(ctx.teamId);
+      const v = validateProgramConfig({ ...existing, ...(req.body || {}), slug }, { tier: config.tier });
       if (!v.ok) return res.status(422).json({ message:v.error });
       res.json({ program: await saveProgram({ program:v.program, teamId:ctx.teamId, userId:ctx.user.id }) });
     } catch (e:any) { res.status(500).json({ message:e.message }); }
@@ -6514,6 +6573,8 @@ export async function registerRoutes(
       const user = await requireAuth(req, res);
       if (!user) return;
       const validated = insertPropertySchema.parse(req.body);
+      const cfValues = await validateRecordCustomFields(req, user, "opportunity", (validated as any).programSlug, (validated as any).customFields, res);
+      if (cfValues === null) return; if (cfValues !== undefined) (validated as any).customFields = cfValues;
       const dedupeKey = computeOpportunityDedupeKey(validated as any);
       const assignedTo = (validated as any).assignedTo;
       if (typeof assignedTo === "number") {
@@ -6579,6 +6640,8 @@ export async function registerRoutes(
       const user = await requireAuth(req, res);
       if (!user) return;
       const partial = insertPropertySchema.partial().parse(req.body);
+      const cfValues = await validateRecordCustomFields(req, user, "opportunity", (partial as any).programSlug, (partial as any).customFields, res);
+      if (cfValues === null) return; if (cfValues !== undefined) (partial as any).customFields = cfValues;
       const id = parseInt(req.params.id);
       const assignedTo = (partial as any).assignedTo;
       if (typeof assignedTo === "number") {
@@ -7301,6 +7364,8 @@ export async function registerRoutes(
   });
 
   reg("get", "/api/opportunities/:id/listings"); app.get("/api/opportunities/:id/listings", async (req, res) => {
+      const _u = await requireAuth(req, res); if (!_u) return;
+      if (!(await requireProgramModule(req, res, _u, "listings"))) return;
     try {
       const user = await requireAuth(req, res);
       if (!user) return;
@@ -7319,6 +7384,8 @@ export async function registerRoutes(
     }
   });
   reg("post", "/api/opportunities/:id/listings"); app.post("/api/opportunities/:id/listings", async (req, res) => {
+      const _u = await requireAuth(req, res); if (!_u) return;
+      if (!(await requireProgramModule(req, res, _u, "listings"))) return;
     try {
       const user = await requireAuth(req, res);
       if (!user) return;
@@ -7594,9 +7661,11 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
     try {
       const user = await requireAuth(req, res);
       if (!user) return;
+      const scope = await resolveProgramScope(req, res, user); if (!scope) return;
       const { limit, offset } = parseLimitOffset(req.query);
-      const allProperties = await storage.getProperties(limit, offset);
-      res.json(allProperties);
+      const allProperties = await storage.getProperties(scope.program && !scope.garden ? undefined : limit, scope.program && !scope.garden ? 0 : offset);
+      const scopedProps = scopeByProgram(allProperties as any, scope.program);
+      res.json(scope.program && !scope.garden ? scopedProps.slice(offset, offset + (limit || 50)) : scopedProps);
     } catch (error: any) {
       res.status(500).json({ message: error.message });
     }
@@ -9928,6 +9997,8 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
     try {
       const actor = await requireAuth(req, res);
       if (!actor) return;
+      const scope = await resolveProgramScope(req, res, actor); if (!scope) return;
+      if (!(await requireProgramModule(req, res, actor, "documents"))) return;
       const propertyId = req.query.propertyId ? parseInt(req.query.propertyId as string) : undefined;
       // M50: the Deal Room filters by opportunity; legacy rows carry
       // property_id, canonical rows carry opportunity_id (both point at the
@@ -9946,8 +10017,9 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
         }
         return res.json(byProp);
       }
-      const items = await storage.getContracts(limit, offset, { includeArchived });
-      res.json(items);
+      const items = await storage.getContracts(scope.program && !scope.garden ? undefined : limit, scope.program && !scope.garden ? 0 : offset, { includeArchived });
+      const scopedItems = scopeByProgram(items as any, scope.program);
+      res.json(scope.program && !scope.garden ? scopedItems.slice(offset, offset + (limit || 50)) : scopedItems);
     } catch (error: any) {
       res.status(500).json({ message: error.message });
     }
@@ -13496,6 +13568,7 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
         offset: z.coerce.number().int().min(0).optional(),
       });
       const q = schema.parse(req.query || {});
+      const taskScope = await resolveProgramScope(req, res, user); if (!taskScope) return;
       if (typeof q.assignedToUserId === "number") {
         const ok = await requireAssigneeInActiveTeam(req, res, user, q.assignedToUserId);
         if (!ok) return;
@@ -13509,7 +13582,7 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
           type: q.type,
           priority: q.priority,
           relatedEntityType: q.relatedEntityType,
-          programSlug: (q as any).program,
+          programSlug: taskScope.garden ? undefined : (q as any).program,
           relatedEntityId: q.relatedEntityId,
           dueFrom: q.dueFrom,
           dueTo: q.dueTo,
@@ -14467,11 +14540,15 @@ reg("post", "/api/buyer-offers/:id/counter"); app.post("/api/buyer-offers/:id/co
       const { limit, offset } = parseLimitOffset(req.query);
       // A list UI that never paginates must not silently cap: only apply the
       // server default when the caller explicitly passes ?limit=.
+      const scope = await resolveProgramScope(req, res, user); if (!scope) return;
       const buyers = await storage.getBuyers(
-        req.query?.limit ? parseLimitOffset(req.query).limit : undefined,
-        req.query?.offset ? parseLimitOffset(req.query).offset : 0,
+        scope.program && !scope.garden ? undefined : (req.query?.limit ? parseLimitOffset(req.query).limit : undefined),
+        scope.program && !scope.garden ? 0 : (req.query?.offset ? parseLimitOffset(req.query).offset : 0),
       );
-      res.json(buyers);
+      const scopedBuyers = scopeByProgram(buyers as any, scope.program);
+      res.json(scope.program && !scope.garden && req.query?.limit
+        ? scopedBuyers.slice(parseLimitOffset(req.query).offset, parseLimitOffset(req.query).offset + parseLimitOffset(req.query).limit)
+        : scopedBuyers);
     } catch (error: any) {
       res.status(500).json({ message: error.message });
     }

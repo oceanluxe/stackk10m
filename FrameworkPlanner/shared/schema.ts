@@ -27,6 +27,7 @@ export const leads = pgTable("leads", {
   relasReasons: jsonb("relas_reasons"),
   relasScoredAt: timestamp("relas_scored_at"),
   programSlug: varchar("program_slug", { length: 60 }).notNull().default("wholesaling"),
+  customFields: jsonb("custom_fields").notNull().default(sql`'{}'::jsonb`),
   motivation: varchar("motivation", { length: 50 }),
   status: varchar("status", { length: 50 }).default("new"),
   notes: text("notes"),
@@ -110,6 +111,7 @@ export const properties = pgTable("properties", {
   relasReasons: jsonb("relas_reasons"),
   relasScoredAt: timestamp("relas_scored_at"),
   programSlug: varchar("program_slug", { length: 60 }).notNull().default("wholesaling"),
+  customFields: jsonb("custom_fields").notNull().default(sql`'{}'::jsonb`),
   createdAt: timestamp("created_at").defaultNow(),
   updatedAt: timestamp("updated_at").defaultNow(),
 });
@@ -201,6 +203,7 @@ export const contracts = pgTable("contracts", {
   signDate: timestamp("sign_date"),
   closeDate: timestamp("close_date"),
   notes: text("notes"),
+  programSlug: varchar("program_slug", { length: 60 }).notNull().default("wholesaling"),
   createdAt: timestamp("created_at").defaultNow(),
   updatedAt: timestamp("updated_at").defaultNow(),
 });
@@ -735,6 +738,7 @@ export const buyers = pgTable("buyers", {
   notes: text("notes"),
   tags: text("tags").array(),
   lastContactDate: timestamp("last_contact_date"),
+  programSlug: varchar("program_slug", { length: 60 }).notNull().default("wholesaling"),
   createdAt: timestamp("created_at").defaultNow(),
   updatedAt: timestamp("updated_at").defaultNow(),
 });

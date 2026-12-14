@@ -28,6 +28,7 @@ export const leads = pgTable("leads", {
   relasReasons: jsonb("relas_reasons"),
   relasScoredAt: timestamp("relas_scored_at"),
   programSlug: varchar("program_slug", { length: 60 }).notNull().default("wholesaling"),
+  customFields: jsonb("custom_fields").notNull().default(sql`'{}'::jsonb`),
   motivation: varchar("motivation", { length: 50 }),
   status: varchar("status", { length: 50 }).default("new"),
   notes: text("notes"),
@@ -235,6 +236,7 @@ export const properties = pgTable("properties", {
   relasReasons: jsonb("relas_reasons"),
   relasScoredAt: timestamp("relas_scored_at"),
   programSlug: varchar("program_slug", { length: 60 }).notNull().default("wholesaling"),
+  customFields: jsonb("custom_fields").notNull().default(sql`'{}'::jsonb`),
   createdAt: timestamp("created_at").defaultNow(),
   updatedAt: timestamp("updated_at").defaultNow(),
 });
@@ -457,6 +459,7 @@ export const campaigns = pgTable("campaigns", {
   userId: integer("user_id").notNull(),
   name: varchar("name", { length: 120 }).notNull(),
   status: varchar("status", { length: 20 }).notNull().default("active"),
+  programSlug: varchar("program_slug", { length: 60 }).notNull().default("wholesaling"),
   createdAt: timestamp("created_at").defaultNow(),
   updatedAt: timestamp("updated_at").defaultNow(),
 });
@@ -637,6 +640,7 @@ export const contracts = pgTable("contracts", {
   voidedAt: timestamp("voided_at"),
   voidedReason: text("voided_reason"),
   ownerUserId: integer("owner_user_id"),
+  programSlug: varchar("program_slug", { length: 60 }).notNull().default("wholesaling"),
 });
 
 export const insertContractSchema = createInsertSchema(contracts).omit({ id: true, createdAt: true, updatedAt: true } as any);
@@ -1674,6 +1678,7 @@ export const buyers = pgTable("buyers", {
   dedupeKey: varchar("dedupe_key", { length: 400 }),
   doNotCall: boolean("do_not_call").notNull().default(false),
   dncUpdatedAt: timestamp("dnc_updated_at", { withTimezone: true }),
+  programSlug: varchar("program_slug", { length: 60 }).notNull().default("wholesaling"),
   createdAt: timestamp("created_at").defaultNow(),
   updatedAt: timestamp("updated_at").defaultNow(),
 });
