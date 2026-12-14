@@ -1074,3 +1074,42 @@ export const programMembers = pgTable("program_members", {
   teamId: integer("team_id"), role: varchar("role", { length: 20 }).notNull().default("member"),
   createdAt: timestamp("created_at").defaultNow(),
 });
+
+// PHASE B UNIVERSAL ENTITIES (Dec 14, 2026): Opportunity (deal) split from
+// Asset (house/device/listing/roof/project). Legacy properties stays intact.
+export const opportunities = pgTable("opportunities", {
+  id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
+  legacyPropertyId: integer("legacy_property_id").unique(),
+  programSlug: varchar("program_slug", { length: 60 }).notNull().default("wholesaling"),
+  title: varchar("title", { length: 400 }).notNull(),
+  stage: varchar("stage", { length: 50 }).notNull().default("lead"),
+  status: varchar("status", { length: 30 }).notNull().default("active"),
+  leadId: integer("lead_id"), contactId: integer("contact_id"), partnerId: integer("partner_id"),
+  assignedTo: integer("assigned_to"),
+  valueUsd: decimal("value_usd", { precision: 12, scale: 2 }),
+  feeUsd: decimal("fee_usd", { precision: 12, scale: 2 }),
+  score: integer("score"), scoreConfidence: decimal("score_confidence", { precision: 4, scale: 2 }),
+  scoreReasons: jsonb("score_reasons"),
+  customFields: jsonb("custom_fields").notNull().default(sql`'{}'::jsonb`),
+  financials: jsonb("financials").notNull().default(sql`'{}'::jsonb`),
+  notes: text("notes"), nextActionAt: timestamp("next_action_at"), stageChangedAt: timestamp("stage_changed_at"),
+  createdAt: timestamp("created_at").defaultNow(), updatedAt: timestamp("updated_at").defaultNow(),
+});
+export const assets = pgTable("assets", {
+  id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
+  legacyPropertyId: integer("legacy_property_id").unique(),
+  programSlug: varchar("program_slug", { length: 60 }).notNull().default("wholesaling"),
+  type: varchar("type", { length: 30 }).notNull().default("generic"),
+  label: varchar("label", { length: 400 }).notNull(),
+  attributes: jsonb("attributes").notNull().default(sql`'{}'::jsonb`),
+  customFields: jsonb("custom_fields").notNull().default(sql`'{}'::jsonb`),
+  createdAt: timestamp("created_at").defaultNow(), updatedAt: timestamp("updated_at").defaultNow(),
+});
+export const opportunityAssets = pgTable("opportunity_assets", {
+  id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
+  opportunityId: integer("opportunity_id").notNull(), assetId: integer("asset_id").notNull(),
+  role: varchar("role", { length: 30 }).notNull().default("primary"),
+  createdAt: timestamp("created_at").defaultNow(),
+});
+export type OpportunityRow = typeof opportunities.$inferSelect;
+export type AssetRow = typeof assets.$inferSelect;
