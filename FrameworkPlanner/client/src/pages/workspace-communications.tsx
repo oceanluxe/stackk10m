@@ -331,6 +331,30 @@ export default function CommunicationsWorkspace() {
     onError: (e: any) => toast.error(e?.message || "Failed to create task"),
   });
 
+  const createTeamMeeting = async () => {
+    setVideoBusy(true);
+    try {
+      const res = await apiRequest("POST", "/api/video/rooms", {
+        name: `Internal team video call`,
+        maxParticipants: 8,
+        propertyId: undefined,
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json?.error || "Failed to create meeting");
+      const room = json?.room || json;
+      const roomId = room?.room_id || room?.roomId || room?.id;
+      if (!roomId) throw new Error("No room id returned");
+      setVideoRoomId(roomId);
+      setVideoRoomName(room?.name || "Team Video Call");
+      setVideoOpen(true);
+      toast.success("Team video room created");
+    } catch (e: any) {
+      toast.error(e?.message || "Failed to create meeting");
+    } finally {
+      setVideoBusy(false);
+    }
+  };
+
   const createMeeting = async () => {
     if (!selectedLeadId && !selectedThreadPhone) return;
     setVideoBusy(true);
@@ -431,6 +455,9 @@ export default function CommunicationsWorkspace() {
                     {f}
                   </Button>
                 ))}
+                <Button size="sm" variant="outline" className="h-7 px-2 text-xs" onClick={() => window.location.href = "/messages"}>
+                  <MessageSquare className="w-3 h-3 mr-1" /> Team Chat
+                </Button>
               </div>
             </CardHeader>
             <CardContent className="p-0">
@@ -524,16 +551,42 @@ export default function CommunicationsWorkspace() {
                 </div>
               ) : (
                 <div>
-                  <CardTitle className="text-lg">Select a lead or conversation</CardTitle>
-                  <CardDescription className="text-xs">Pick an item from the left panel to load the workspace.</CardDescription>
+                  <CardTitle className="text-lg">Quick call or text</CardTitle>
+                  <CardDescription className="text-xs">Enter a number above, or pick a lead/conversation from the left.</CardDescription>
                 </div>
               )}
             </CardHeader>
             <CardContent>
               {!lead && !selectedThreadPhone ? (
-                <div className="flex flex-col items-center justify-center py-24 text-muted-foreground">
-                  <Phone className="w-10 h-10 mb-2 opacity-40" />
-                  <p className="text-sm">Nothing selected yet</p>
+                <div className="space-y-4 py-6">
+                  <div className="text-center text-muted-foreground">
+                    <Phone className="w-10 h-10 mb-2 opacity-40 mx-auto" />
+                    <p className="text-sm font-medium">Quick call or text</p>
+                    <p className="text-xs">Enter any number — no need to pick a lead first.</p>
+                  </div>
+                  <div className="max-w-md mx-auto space-y-3">
+                    <div className="space-y-1">
+                      <Label htmlFor="quick-comm-number">Phone number</Label>
+                      <Input
+                        id="quick-comm-number"
+                        value={number}
+                        onChange={(e) => setNumber(e.target.value)}
+                        placeholder="+1 (321) 294-0738"
+                        className="font-mono"
+                      />
+                    </div>
+                    <div className="flex gap-2">
+                      <Button className="flex-1" onClick={() => handleDial(number)} disabled={!number.trim()}>
+                        <Phone className="w-4 h-4 mr-2" /> Call
+                      </Button>
+                      <Button variant="outline" className="flex-1" onClick={() => { if (number.trim()) { setSelectedThreadPhone(formatE164(number.trim())); setCenterTab("sms"); } }} disabled={!number.trim()}>
+                        <MessageSquare className="w-4 h-4 mr-2" /> Text
+                      </Button>
+                    </div>
+                    <p className="text-xs text-muted-foreground text-center">
+                      Or pick a lead, call, or SMS thread from the left panel.
+                    </p>
+                  </div>
                 </div>
               ) : (
                 <Tabs value={centerTab} onValueChange={(v) => setCenterTab(v as CenterTab)}>
@@ -608,9 +661,9 @@ export default function CommunicationsWorkspace() {
                     <ScrollArea className="h-[34vh] border rounded-md p-3 space-y-2">
                       {selectedThreadPhone && (threadMessages.data || []).length === 0 && <p className="text-sm text-muted-foreground">No messages in this thread yet.</p>}
                       {(threadMessages.data || []).map((m: any) => (
-                        <div key={m.id} className={`flex ${m.direction === "outbound" ? "justify-end" : "justify-start"}`}>
-                          <div className={`max-w-[75%] rounded-lg px-3 py-2 text-sm ${m.direction === "outbound" ? "bg-primary text-primary-foreground" : "bg-muted"}`}>
-                            <p className="whitespace-pre-wrap break-words">{m.body}</p>
+                        <div key={m.id} className={`flex min-w-0 ${m.direction === "outbound" ? "justify-end" : "justify-start"}`}>
+                          <div className={`min-w-0 max-w-[75%] rounded-lg px-3 py-2 text-sm ${m.direction === "outbound" ? "bg-primary text-primary-foreground" : "bg-muted"}`}>
+                            <p className="whitespace-pre-wrap break-words [overflow-wrap:anywhere]">{m.body}</p>
                             <div className="text-[10px] opacity-70 mt-1 flex items-center gap-2">
                               <span>{timeAgo(m.created_at || m.createdAt)}</span>
                               <span>{m.status || ""}</span>
@@ -663,14 +716,18 @@ export default function CommunicationsWorkspace() {
 
                   <TabsContent value="video" className="space-y-3 mt-3">
                     <div className="rounded-md border p-4 text-sm space-y-2">
-                      <p className="font-medium flex items-center gap-2"><Video className="w-4 h-4" /> Video Meeting</p>
+                      <p className="font-medium flex items-center gap-2"><Video className="w-4 h-4" /> Team Video Meeting</p>
                       <p className="text-xs text-muted-foreground">
-                        Creates a secure Telnyx room. Join with a short-lived token — no API keys are exposed to the browser.
+                        Internal only — video chat with team members. Creates a secure Telnyx room.
+                        Join with a short-lived token — no API keys are exposed to the browser.
                       </p>
-                      <Button onClick={createMeeting} disabled={videoBusy || (!selectedLeadId && !selectedThreadPhone)}>
+                      <Button onClick={createTeamMeeting} disabled={videoBusy}>
                         {videoBusy ? <Loader2 className="w-4 h-4 mr-2 animate-spin" /> : <Video className="w-4 h-4 mr-2" />}
-                        {selectedLeadId ? `Create meeting with ${lead?.ownerName || "lead"}` : "Create meeting"}
+                        Start Team Video Call
                       </Button>
+                      <p className="text-xs text-muted-foreground">
+                        Tip: use <span className="font-medium">Team Chat</span> (/messages) for 1-on-1 video calls with a teammate.
+                      </p>
                     </div>
                   </TabsContent>
 

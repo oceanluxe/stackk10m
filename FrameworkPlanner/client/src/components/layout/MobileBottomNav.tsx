@@ -1,4 +1,4 @@
-import { Building2, Lightbulb, Menu, Phone, Users } from "lucide-react";
+import { Building2, FlaskConical, Menu, Phone, Users } from "lucide-react";
 import { useLocation, Link } from "wouter";
 import { cn } from "@/lib/utils";
 import { useTenant } from "@/lib/tenant";
@@ -15,12 +15,12 @@ export function MobileBottomNav({ onMore }: MobileBottomNavProps) {
     { label: "Leads", href: "/leads", icon: Users },
     { label: "Opps", href: "/opportunities", icon: Building2 },
     { label: "Dial", href: "/dialer-workspace", icon: Phone },
-    { label: "Play", href: "/playground", icon: Lightbulb },
+    { label: "Lab", href: "/playground", icon: FlaskConical },
   ].filter((i) => tenant.navVisible(i.href));
 
   return (
     <nav
-      className="fixed bottom-0 left-0 right-0 z-40 border-t bg-background/95 backdrop-blur supports-[backdrop-filter]:bg-background/70 lg:hidden"
+      className="fixed bottom-0 left-0 right-0 z-40 border-t bg-background/95 backdrop-blur supports-[backdrop-filter]:bg-background/70 lg:hidden lg-bottomnav"
       aria-label="Primary navigation"
       data-testid="mobile-bottom-nav"
     >

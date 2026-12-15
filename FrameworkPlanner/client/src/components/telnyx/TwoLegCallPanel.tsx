@@ -61,6 +61,10 @@ export function TwoLegCallPanel({ leadId }: { leadId?: number | null }) {
   const [features, setFeatures] = useState<{ twoLeg: boolean; aiScreening: boolean; aiHandoff: boolean } | null>(null);
   const [agentPhone, setAgentPhone] = useState("");
   const [agentPhoneDraft, setAgentPhoneDraft] = useState("");
+  // Ticket 8: per-user outbound caller ID + recording default.
+  const [callerId, setCallerId] = useState("");
+  const [callerIdDraft, setCallerIdDraft] = useState("");
+  const [defaultRecording, setDefaultRecording] = useState(true);
   const [editingPhone, setEditingPhone] = useState(false);
   const [mode, setMode] = useState<CallMode>("human_first");
   const [session, setSession] = useState<any>(null);
@@ -68,6 +72,8 @@ export function TwoLegCallPanel({ leadId }: { leadId?: number | null }) {
   const [error, setError] = useState("");
   const [disposition, setDisposition] = useState("");
   const [note, setNote] = useState("");
+  const [record, setRecord] = useState(false);
+  const [recordingEnabled, setRecordingEnabled] = useState(false);
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   useTelephonyEvents({
@@ -89,6 +95,17 @@ export function TwoLegCallPanel({ leadId }: { leadId?: number | null }) {
       const p = await pRes.json();
       setFeatures(f);
       setAgentPhone(p.phoneE164 || "");
+      setCallerId(p.callerIdE164 || "");
+      setCallerIdDraft(p.callerIdE164 || "");
+      setDefaultRecording(p.recordingEnabled !== false);
+      setRecord(p.recordingEnabled !== false);
+      try {
+        const rRes = await apiRequest("GET", "/api/settings/telecom/call-recording");
+        const r = await rRes.json();
+        setRecordingEnabled(Boolean(r.enabled));
+      } catch {
+        // Recording stays hidden when the setting can't be read.
+      }
     } catch {
       // Non-fatal: panel still usable; agent phone will be requested at dial time.
     }
@@ -142,7 +159,7 @@ export function TwoLegCallPanel({ leadId }: { leadId?: number | null }) {
   const start = () =>
     run(async () => {
       if (!leadId) throw new Error("Select a lead first");
-      const res = await apiRequest("POST", "/api/v1/telecom/call-sessions", { leadId, mode });
+      const res = await apiRequest("POST", "/api/v1/telecom/call-sessions", { leadId, mode, record });
       const data = await res.json();
       setSession(data.session);
       setDisposition("");
@@ -179,8 +196,14 @@ export function TwoLegCallPanel({ leadId }: { leadId?: number | null }) {
 
   const saveAgentPhone = () =>
     run(async () => {
-      await apiRequest("PUT", "/api/v1/telecom/agent-phone", { phoneE164: agentPhoneDraft, defaultCallMode: mode });
+      await apiRequest("PUT", "/api/v1/telecom/agent-phone", {
+        phoneE164: agentPhoneDraft,
+        callerIdE164: callerIdDraft,
+        defaultCallMode: mode,
+        recordingEnabled: defaultRecording,
+      });
       setAgentPhone(agentPhoneDraft);
+      setCallerId(callerIdDraft);
       setEditingPhone(false);
     });
 
@@ -201,12 +224,18 @@ export function TwoLegCallPanel({ leadId }: { leadId?: number | null }) {
         <div className="space-y-1">
           <Label className="text-xs">Your phone</Label>
           {editingPhone ? (
-            <div className="flex gap-2">
+            <div className="flex flex-wrap gap-2">
               <Input
-                className="h-8"
+                className="h-8 w-44"
                 value={agentPhoneDraft}
                 onChange={(e) => setAgentPhoneDraft(e.target.value)}
-                placeholder="+15550000000"
+                placeholder="Your phone +15550000000"
+              />
+              <Input
+                className="h-8 w-52"
+                value={callerIdDraft}
+                onChange={(e) => setCallerIdDraft(e.target.value)}
+                placeholder="Caller ID shown to leads"
               />
               <Button size="sm" onClick={saveAgentPhone} disabled={busy}>
                 Save
@@ -226,6 +255,7 @@ export function TwoLegCallPanel({ leadId }: { leadId?: number | null }) {
           ) : (
             <div className="flex items-center gap-2">
               <span className="text-sm font-medium">{agentPhone ? mask(agentPhone) : "Not set"}</span>
+              <span className="text-xs text-muted-foreground">{callerId ? `· shows ${mask(callerId)}` : "· default caller ID"}</span>
               <Button
                 size="sm"
                 variant="outline"
@@ -259,6 +289,19 @@ export function TwoLegCallPanel({ leadId }: { leadId?: number | null }) {
           </div>
           <p className="text-xs text-muted-foreground">{MODES.find((m) => m.value === mode)?.hint}</p>
         </div>
+
+        {recordingEnabled ? (
+          <label className="flex items-center gap-2 text-sm">
+            <input
+              type="checkbox"
+              className="accent-primary"
+              checked={record}
+              disabled={active}
+              onChange={(e) => setRecord(e.target.checked)}
+            />
+            Record call <span className="text-xs text-muted-foreground">(consent beep plays)</span>
+          </label>
+        ) : null}
 
         <div className="flex items-center justify-between rounded-md border p-2">
           <div className="text-sm">
@@ -298,6 +341,16 @@ export function TwoLegCallPanel({ leadId }: { leadId?: number | null }) {
 
         {session ? (
           <div className="space-y-2 border-t pt-2">
+            {session.status === "completed" && session.providerRecordingId ? (
+              <a
+                className="inline-flex items-center gap-1 text-xs text-primary underline"
+                href={`/api/v1/telecom/call-sessions/${session.id}/recording`}
+                target="_blank"
+                rel="noreferrer"
+              >
+                ▶ Listen to recording
+              </a>
+            ) : null}
             <Label className="text-xs">Disposition</Label>
             <div className="flex gap-2">
               <select

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { apiRequest } from "@/lib/queryClient";
+import { useTelnyxRTCCall } from "./useTelnyxRTCCall";
 
 export interface SignalWireCall {
   id: string;
@@ -26,6 +27,9 @@ function mapExternalState(raw: string): SignalWireCall["state"] | null {
 }
 
 export function useSignalWire() {
+  // WebRTC-first: real browser audio (mic → Telnyx parked leg → PSTN bridge).
+  // The PSTN click-to-dial below is the fallback when WebRTC isn't connected.
+  const rtc = useTelnyxRTCCall();
   const [connectionState, setConnectionState] = useState<"idle" | "connecting" | "ready" | "error">("idle");
   const [error, setError] = useState<string | null>(null);
   const [lastError, setLastError] = useState<string | null>(null);
@@ -54,66 +58,39 @@ export function useSignalWire() {
     async (number: string, opts?: MakeCallOptions) => {
       setError(null);
       setLastError(null);
-      setConnectionState("connecting");
-      clearRingTimer();
 
-      try {
-        const res = await apiRequest("POST", "/api/telephony/outbound/dispatch", {
-          toNumber: number,
-          fromNumber: opts?.fromNumber || null,
-          metadata: opts?.metadata || null,
-        });
-
-        const data = await res.json();
-        const callControlId = data.callControlId;
-        if (!callControlId) throw new Error("Missing callControlId from server");
-
-        callControlIdRef.current = callControlId;
-        setAiAssistantActive(false);
-        setCallBoth((prev) => {
-          const next: SignalWireCall = {
-            id: callControlId,
+      // ── WebRTC path (preferred): mic audio + parked-outbound bridge. ──
+      // The server-side DNC/active-call gates inside rtc.makeCall surface
+      // blocked dials here as a thrown error.
+      if (rtc.connState === "ready") {
+        const started = await rtc.makeCall(number);
+        if (started?.call) {
+          setConnectionState("ready");
+          setCallBoth(() => ({
+            id: String((started.call as any).id || Date.now()),
             remoteNumber: number,
             state: "ringing",
             muted: false,
-          };
-          return prev && (prev.state === "active" || prev.state === "held") ? prev : next;
-        });
-        setConnectionState("ready");
-
-        // Safety net: never leave the UI stuck on "ringing" if the provider never
-        // reports an answer, hangup, or failure (no webhook / WS available).
-        const timeoutMs = opts?.ringingTimeoutMs ?? DEFAULT_RINGING_TIMEOUT_MS;
-        ringTimerRef.current = window.setTimeout(() => {
-          ringTimerRef.current = null;
-          const current = callRef.current;
-          if (!current || current.state === "active" || current.state === "held" || current.state === "finished" || current.state === "failed") return;
-          const ccId = callControlIdRef.current;
-          setCallBoth((prev) => (prev && (prev.state === "ringing" || prev.state === "new") ? { ...prev, state: "failed" } : prev));
-          const msg = `Call timed out while ringing after ${Math.round(timeoutMs / 1000)}s`;
-          setError(msg);
-          setLastError(msg);
-          if (ccId) {
-            apiRequest("POST", `/api/telephony/outbound/${encodeURIComponent(ccId)}/hangup`).catch(() => {});
-          }
-          callControlIdRef.current = null;
-        }, timeoutMs);
-
-        return data;
-      } catch (e: any) {
-        clearRingTimer();
-        setConnectionState("error");
-        const msg = String(e?.message || e || "Telnyx call failed");
-        setError(msg);
-        setLastError(msg);
-        throw e;
+          }));
+          return { callControlId: null, callLogId: started.callLogId || null, transport: "webrtc" };
+        }
+        // WebRTC was ready but the call failed to start — surface the error.
+        // Do NOT fall through to PSTN: the PSTN fallback dials the destination
+        // without bridging the agent (lead hears silence). Fail fast instead.
+        throw new Error("WebRTC call failed to start. Check your microphone and try again.");
       }
+
+      // ── WebRTC not connected: fail fast with a clear message. ──
+      // The old PSTN fallback has been removed (2026-10-08) because it placed
+      // dead calls. The agent must connect their softphone first.
+      throw new Error("Softphone not connected. Click the microphone icon to enable your softphone, then try again.");
     },
-    [clearRingTimer, setCallBoth],
+    [clearRingTimer, setCallBoth, rtc],
   );
 
   const endCall = useCallback(async () => {
     clearRingTimer();
+    if (rtc.call) { await rtc.hangup().catch(() => {}); }
     const callControlId = callControlIdRef.current;
     callControlIdRef.current = null;
     setCallBoth((prev) => (prev ? { ...prev, state: "finished" } : null));
@@ -142,7 +119,9 @@ export function useSignalWire() {
 
   // Server-confirmed mute: flip local state only after the provider accepts
   // the command, so the UI never shows a mute that Telnyx rejected.
+  // On the WebRTC path mute runs locally on the Call object (checklist #5).
   const toggleMute = useCallback(async () => {
+    if (rtc.call) { await rtc.toggleMute(); setCallBoth((prev) => (prev ? { ...prev, muted: !prev.muted } : prev)); return; }
     const ccId = callControlIdRef.current;
     if (!ccId) return;
     const target = !(callRef.current?.muted ?? false);
@@ -159,6 +138,7 @@ export function useSignalWire() {
 
   // Server-confirmed hold/unhold.
   const toggleHold = useCallback(async () => {
+    if (rtc.call) { await rtc.toggleHold(); setCallBoth((prev) => (prev ? { ...prev, state: prev.state === "held" ? "active" : "held" } : prev)); return; }
     const ccId = callControlIdRef.current;
     if (!ccId) return;
     const next = callRef.current?.state === "held" ? "active" : "held";
@@ -223,6 +203,8 @@ export function useSignalWire() {
   }, [clearRingTimer]);
 
   return {
+    rtcConnState: rtc.connState,
+    rtcError: rtc.connError,
     ready: connectionState === "ready",
     connectionState,
     error,
@@ -238,5 +220,12 @@ export function useSignalWire() {
     aiAssistantActive,
     startAiAssistant,
     stopAiAssistant,
+    // CallBar support: DTMF + incoming-call answer/decline delegate straight
+    // to the underlying WebRTC leg; dialing still goes through makeCall's
+    // server-side DNC gates.
+    sendDigits: rtc.sendDigits,
+    incomingCall: rtc.incoming,
+    answerIncoming: rtc.answerIncoming,
+    rejectIncoming: rtc.rejectIncoming,
   };
 }

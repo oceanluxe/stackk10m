@@ -7,8 +7,9 @@ import { createRequire } from "node:module";
 import { storage } from "./storage.js";
 import { seedDocsForTeam, docsSlugify } from "./docs-seed.js";
 import { computeManualTimeEntry, MAX_TIME_ENTRY_HOURS } from "./lib/time-entry-math.js";
+import { assertPublicHostname, isBlockedHostname, readBodyWithCap } from "./lib/ssrf-guard.js";
 import { db, pool } from "./db.js";
-import { and, desc, eq, gte, inArray, lte, sql } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, lte, sql, lt, isNull, isNotNull, ne, or, notInArray } from "drizzle-orm";
 import { initTelephonyWs, emitTelephonyEventToAll } from "./telephony/ws.js";
 import { publishTelephonyEvent } from "./telephony/pubsub.js";
 import { getTelephonyMediaSignedUrl, uploadTelephonyMediaFromUrl } from "./telephony/objectStorage.js";
@@ -30,6 +31,10 @@ import {
   suggestMapping,
   verifyExportToken,
 } from "./crm/import-export.js";
+import { canApproveImports, computeImportSignature, evaluateImportGate } from "./crm/import-approval.js";
+import { QUARANTINE_ENTITY_TYPES, canRestoreQuarantine } from "./crm/quarantine.js";
+import { listQuarantinedRecords, restoreQuarantinedRecord, scanAndFlagEntity } from "./crm/quarantine-service.js";
+import { setImportApproval } from "./crm/import-export.js";
 import { 
   insertLeadSchema,
   type InsertLead, 
@@ -51,6 +56,7 @@ import {
   backupCodes,
   insertTeamSchema,
   insertTeamMemberSchema,
+  teamMembers,
   insertTeamActivityLogSchema,
   insertNotificationPreferenceSchema,
   insertUserNotificationSchema,
@@ -87,16 +93,36 @@ import {
   insertPropertyUnitSchema,
   insertBuyerInquirySchema,
   insertOpportunityEventSchema,
+  globalActivityLogs,
   opportunityParties, publicListings, buyerInquiries, opportunityEvents,
-  defaultNotificationCategories, insertInternalMessageSchema, insertCalendarEventSchema
+  defaultNotificationCategories, insertInternalMessageSchema, insertCalendarEventSchema,
+  tasks, taskSlaRules, taskAudit, quarantinedRecords, insertTaskSlaRuleSchema,
+  buyers
 } from "./shared-schema.js";
 import { z } from "zod";
 import { computeArvFromComps, computeCommissionMath, computeDealMath, computeRepairTotal, commissionSnapshotInputSchema, underwritingSchemaV1, underwritingTemplateConfigSchema } from "../shared/underwriting.js";
+import {
+  OPPORTUNITY_STAGES,
+  OPPORTUNITY_STAGE_CONFIG,
+  isValidStage,
+  canTransitionOpportunityStage as canTransitionStage,
+  DEFAULT_PIPELINE_COLUMNS,
+  validatePipelineColumns,
+} from "../shared/pipeline-stages.js";
+import type { OpportunityStage } from "../shared/pipeline-stages.js";
+import { settingsFromRow as agentPhoneSettingsFromRow, validateAgentPhoneSettings } from "./dialer/user-settings.js";
+import { validateWidgetLayout } from "./dialer/widget-layouts.js";
 import { createSkipTraceJob, isHttpError, runProviderSkipTraceForEntity, runSkipTraceJob } from "./services/skipTrace/orchestrator.js";
 import { hydrateSkipTraceResultForApi, mergeSkipTraceResult } from "./services/skipTrace/merge.js";
+import { recomputeBuyerMatchesForOpportunity } from "./services/buyerMatch/recompute.js";
+import { validateManualCompInput } from "./services/comps/manual.js";
 import { getSkipTraceProvider } from "./services/skipTrace/provider.js";
 import { telnyx, TelnyxConfigError, createTelnyxWebhookRouter } from "./services/telecom/telnyx-client.js";
-import { sendResendEmail } from "./services/messaging/resend.js";
+import { sendEmail } from "./services/messaging/email-router.js";
+import { emailProviderReadiness } from "./email/provider.js";
+import { sendCrmEmail } from "./email/sender.js";
+import { isSuppressed, addSuppression, removeSuppression, listSuppressions } from "./email/suppression.js";
+import { verifyWebhookSecret, ingestWebhookBatch } from "./email/webhooks.js";
 import { getAuthStatusSnapshot, getEmailProviderMissing } from "./auth/config.js";
 import { isEmailNotConfiguredError, sendAuthError } from "./auth/errors.js";
 import { completeTaskWithRecurrence, createTask, onContractSigned, onLeadCreated, onLeadStatusChanged } from "./services/tasks/task-service.js";
@@ -221,6 +247,46 @@ async function issueAuthToken(payload: { sub: string; email?: string }) {
 function isManagerUser(user: any) {
   const role = String(user?.role || "").toLowerCase();
   return !!user?.isSuperAdmin || role === "admin" || role === "manager" || role === "owner";
+}
+/**
+ * Extended manager check that also honors team-level admin/owner roles.
+ * The Settings → Team role dropdown edits team_members.role (not users.role),
+ * so a user promoted to admin there must also pass manager-gated endpoints
+ * like API key management. Falls back gracefully on DB errors.
+ */
+async function isManagerUserWithTeams(user: any): Promise<boolean> {
+  if (isManagerUser(user)) return true;
+  try {
+    const memberships = await db
+      .select({ role: teamMembers.role, status: teamMembers.status })
+      .from(teamMembers)
+      .where(and(eq(teamMembers.userId, user.id), eq(teamMembers.status, "active")));
+    return memberships.some((m: any) => {
+      const r = String(m.role || "").toLowerCase();
+      return r === "admin" || r === "owner";
+    });
+  } catch {
+    return false;
+  }
+}
+// P0 fix (audit IDOR): ownership check for by-ID endpoints. Managers/admins
+// see everything; everyone else must own the record (assignedTo / ownerUserId
+// / userId / createdBy — whichever the table uses). Returns true if allowed.
+function canAccessOwnedRecord(actor: any, record: any): boolean {
+  if (!actor || !record) return false;
+  if (isManagerUser(actor)) return true;
+  const actorId = Number(actor.id);
+  const ownerIds = [
+    (record as any).assignedTo,
+    (record as any).ownerUserId,
+    (record as any).owner_id,
+    (record as any).userId,
+    (record as any).user_id,
+    (record as any).createdBy,
+    (record as any).created_by,
+    (record as any).assignedToUserId,
+  ].map(Number).filter(Number.isFinite);
+  return ownerIds.includes(actorId);
 }
 function isAdminUser(user: any) {
   return isManagerUser(user);
@@ -416,6 +482,31 @@ function isXpOpsUser(user: any) {
   return isAdminUser(user) || isConciergeUser(user);
 }
 async function requireAuth(req: any, res: any) {
+  // API key auth (0104): check for Bearer token first.
+  const authHeader = req.headers?.authorization;
+  if (authHeader && authHeader.startsWith("Bearer ")) {
+    const token = authHeader.slice(7).trim();
+    if (token.startsWith("lxrm_")) {
+      try {
+        const { validateApiKey } = await import("./services/api-keys.js");
+        const result = await validateApiKey(token);
+        if (result) {
+          const user = await storage.getUserByIdWithoutProfilePicture(result.userId);
+          if (user) {
+            // Attach API key context for scope checking.
+            (req as any).apiKey = { keyId: result.keyId, scopes: result.scopes };
+            return user;
+          }
+        }
+      } catch (e) {
+        console.error("API key validation failed:", e);
+      }
+      res.status(401).json({ message: "Invalid API key" });
+      return null;
+    }
+  }
+
+  // Session auth (existing).
   const userId = req.session?.userId;
   if (!userId) {
     res.status(401).json({ message: "Unauthorized" });
@@ -650,19 +741,11 @@ function haversineMiles(a: { lat: number; lng: number }, b: { lat: number; lng: 
   return 2 * R * Math.asin(Math.sqrt(h));
 }
 // ===== OPPORTUNITY STAGE WORKFLOW CONSTANTS =====
-export const OPPORTUNITY_STAGES = [
-  "lead",
-  "contacted",
-  "negotiating",
-  "under_contract",
-  "in_disposition",
-  "reserved",
-  "sold",
-  "closed",
-  "dead",
-  "voided",
-] as const;
-export type OpportunityStage = (typeof OPPORTUNITY_STAGES)[number];
+// Ticket 7: the canonical taxonomy lives in shared/pipeline-stages.ts and is
+// re-exported here for existing importers, so there is exactly one vocabulary
+// across the server, client, and automations.
+export { OPPORTUNITY_STAGES, OPPORTUNITY_STAGE_CONFIG, isValidStage, canTransitionStage };
+export type { OpportunityStage };
 export const OPPORTUNITY_TYPE_OPTIONS = [
   "acquisition",
   "disposition",
@@ -680,30 +763,6 @@ export const OPPORTUNITY_STATUS_OPTIONS = [
   "archived",
 ] as const;
 export type OpportunityStatus = (typeof OPPORTUNITY_STATUS_OPTIONS)[number];
-export const OPPORTUNITY_STAGE_CONFIG: Record<OpportunityStage, { label: string; expects: string[] }> = {
-  lead: { label: "Lead", expects: ["Contact seller", "Initial outreach", "Qualify property"] },
-  contacted: { label: "Contacted", expects: ["Schedule showing", "Send CMA", "Gather seller details"] },
-  negotiating: { label: "Negotiating", expects: ["Review offer terms", "Counter offer", "Finalize contract terms"] },
-  under_contract: { label: "Under Contract", expects: ["EMD deposit", "Inspection deadline", "Due diligence", "Secure financing"] },
-  in_disposition: { label: "In Disposition", expects: ["Build buyer list", "Create public listing", "Schedule tours"] },
-  reserved: { label: "Reserved", expects: ["Confirm buyer commitment", "Coordinate closing", "Assign contract"] },
-  sold: { label: "Sold", expects: ["Close deal", "Receive assignment fee", "Disburse funds"] },
-  closed: { label: "Closed", expects: ["Post-close wrap-up", "Archive documents"] },
-  dead: { label: "Dead", expects: ["Document reasons", "Attempt re-engagement"] },
-  voided: { label: "Voided", expects: ["Reason recorded", "Cancel related tasks", "Archive"] },
-};
-export function isValidStage(stage: string): stage is OpportunityStage {
-  return (OPPORTUNITY_STAGES as readonly string[]).includes(stage);
-}
-export function canTransitionStage(from: OpportunityStage, to: OpportunityStage): boolean {
-  if (from === to) return true;
-  const terminal = new Set(["dead", "voided"]);
-  if (terminal.has(from) && !terminal.has(to)) return false;
-  // N3: closed↔sold must be reversible — Sold is the stage whose expectations
-  // include receiving the assignment fee, and the audit caught a real close
-  // that needed to move closed→sold. Only dead/voided are one-way now.
-  return true;
-}
 export function generateSlug(title: string): string {
   const base = String(title || "")
     .toLowerCase()
@@ -955,6 +1014,13 @@ export async function registerRoutes(
     const format = detectFormat(file.originalname, file.mimetype);
     if (!format) return res.status(400).json({ message: "Unsupported file type" });
     const fileBase64 = file.buffer.toString("base64");
+    // Ticket 01: every bulk import is gated behind explicit approval. Machine
+    // integrations must identify themselves with a known `source`.
+    const gate = evaluateImportGate({ source: req.body.source, actor: user as any });
+    if (gate.approvalStatus === "rejected") {
+      return res.status(400).json({ message: gate.reason, code: "IMPORT_SOURCE_UNKNOWN" });
+    }
+    const importSignature = computeImportSignature({ entityType, fileBase64, mapping, options });
     const job = await createImportJob({
       entityType: entityType as any,
       createdBy: user.id,
@@ -963,7 +1029,21 @@ export async function registerRoutes(
       fileMimeType: file.mimetype,
       mapping,
       options,
+      source: gate.source,
+      approvalStatus: gate.approvalStatus,
+      approvedBy: gate.allowed && gate.approvalStatus === "approved" ? user.id : null,
+      approvedAt: gate.allowed && gate.approvalStatus === "approved" ? new Date() : null,
+      importSignature,
+      status: gate.allowed ? "queued" : "blocked_pending_approval",
     });
+    if (!gate.allowed) {
+      return res.status(202).json({
+        jobId: job.id,
+        approvalRequired: true,
+        approvalStatus: gate.approvalStatus,
+        message: gate.reason,
+      });
+    }
     if (mode === "server") {
       setImmediate(() => {
         processImportJob(job.id).catch((e: any) => {
@@ -989,21 +1069,116 @@ export async function registerRoutes(
     if (!Number.isFinite(jobId)) return res.status(400).json({ message: "Invalid job id" });
     const job = await getImportJob(jobId);
     if (!job) return res.status(404).json({ message: "Not found" });
-    if (job.createdBy !== user.id) return res.status(403).json({ message: "Forbidden" });
-    await processImportJob(jobId, { maxRows: 100, maxBatches: 1, resume: true });
+    if (job.createdBy !== user.id && !canApproveImports(user as any)) return res.status(403).json({ message: "Forbidden" });
+    try {
+      await processImportJob(jobId, { maxRows: 100, maxBatches: 1, resume: true });
+    } catch (e: any) {
+      if (e?.code === "IMPORT_NOT_APPROVED") {
+        return res.status(403).json({ message: e.message, code: e.code, approvalStatus: (job as any).approvalStatus ?? "pending" });
+      }
+      throw e;
+    }
     const nextJob = await getImportJob(jobId);
     const errors = await listImportJobErrors(jobId, 50);
     return res.json({ job: nextJob, errors });
   });
+  reg("post", "/api/crm/import/jobs/:id/approve"); app.post("/api/crm/import/jobs/:id/approve", async (req, res) => {
+    const user = await requireAuth(req, res);
+    if (!user) return;
+    if (!canApproveImports(user as any)) return res.status(403).json({ message: "Not permitted to approve imports" });
+    const jobId = parseInt(req.params.id, 10);
+    if (!Number.isFinite(jobId)) return res.status(400).json({ message: "Invalid job id" });
+    const job = await getImportJob(jobId);
+    if (!job) return res.status(404).json({ message: "Not found" });
+    if ((job as any).approvalStatus !== "approved") {
+      await setImportApproval(jobId, { approvalStatus: "approved", approvedBy: user.id });
+    }
+    if (mode === "server") {
+      setImmediate(() => {
+        processImportJob(jobId).catch((e: any) => {
+          console.error(JSON.stringify({ ts: new Date().toISOString(), event: "crm_import", kind: "approved_process_failed", jobId, message: String(e?.message || e) }));
+        });
+      });
+    } else {
+      try {
+        await processImportJob(jobId, { maxRows: 100, maxBatches: 1, resume: true });
+      } catch (e: any) {
+        if (e?.code !== "IMPORT_NOT_APPROVED") throw e;
+      }
+    }
+    const updated = await getImportJob(jobId);
+    return res.json({ job: updated });
+  });
+  reg("post", "/api/crm/import/jobs/:id/reject"); app.post("/api/crm/import/jobs/:id/reject", async (req, res) => {
+    const user = await requireAuth(req, res);
+    if (!user) return;
+    if (!canApproveImports(user as any)) return res.status(403).json({ message: "Not permitted to review imports" });
+    const jobId = parseInt(req.params.id, 10);
+    if (!Number.isFinite(jobId)) return res.status(400).json({ message: "Invalid job id" });
+    const job = await getImportJob(jobId);
+    if (!job) return res.status(404).json({ message: "Not found" });
+    const reason = String(req.body?.reason || "").slice(0, 500) || null;
+    await setImportApproval(jobId, { approvalStatus: "rejected", approvedBy: null, rejectionReason: reason });
+    const updated = await getImportJob(jobId);
+    return res.json({ job: updated });
+  });
+  // Ticket 02 — quarantine view / scan / restore (reversible; nothing deleted).
+  reg("get", "/api/crm/quarantine"); app.get("/api/crm/quarantine", async (req, res) => {
+    const user = await requireAuth(req, res);
+    if (!user) return;
+    const records = await listQuarantinedRecords({
+      entityType: String(req.query.entityType || "").trim() || undefined,
+      status: String(req.query.status || "").trim() || undefined,
+      limit: req.query.limit ? parseInt(String(req.query.limit), 10) : 200,
+    });
+    return res.json({ records });
+  });
+  reg("post", "/api/crm/quarantine/scan"); app.post("/api/crm/quarantine/scan", async (req, res) => {
+    const user = await requireAuth(req, res);
+    if (!user) return;
+    if (!canRestoreQuarantine(user as any)) return res.status(403).json({ message: "Not permitted to run quarantine scans" });
+    const entityType = String(req.body?.entityType || "lead").trim();
+    if (!(QUARANTINE_ENTITY_TYPES as readonly string[]).includes(entityType)) {
+      return res.status(400).json({ message: "Invalid entityType" });
+    }
+    const result = await scanAndFlagEntity(entityType as any, user.id);
+    return res.json(result);
+  });
+  reg("post", "/api/crm/quarantine/:id/restore"); app.post("/api/crm/quarantine/:id/restore", async (req, res) => {
+    const user = await requireAuth(req, res);
+    if (!user) return;
+    if (!canRestoreQuarantine(user as any)) return res.status(403).json({ message: "Not permitted to restore quarantined records" });
+    const id = parseInt(req.params.id, 10);
+    if (!Number.isFinite(id)) return res.status(400).json({ message: "Invalid id" });
+    const notes = String(req.body?.notes || "").slice(0, 500) || null;
+    const restored = await restoreQuarantinedRecord(id, user.id, notes);
+    if (!restored) return res.status(404).json({ message: "Not found" });
+    return res.json({ record: restored });
+  });
   reg("get", "/api/crm/import/jobs"); app.get("/api/crm/import/jobs", async (req, res) => {
     const user = await requireAuth(req, res);
     if (!user) return;
+    // Ticket 01: import-batch history is filterable by source/status/approval/date.
+    // Approvers can review all batches; ordinary users only see their own.
+    const conditions: any[] = [];
+    if (!canApproveImports(user as any)) conditions.push(eq(crmImportJobs.createdBy, user.id));
+    const sourceFilter = String(req.query.source || "").trim();
+    if (sourceFilter) conditions.push(eq(crmImportJobs.source, sourceFilter));
+    const statusFilter = String(req.query.status || "").trim();
+    if (statusFilter) conditions.push(eq(crmImportJobs.status, statusFilter));
+    const approvalFilter = String(req.query.approvalStatus || "").trim();
+    if (approvalFilter) conditions.push(eq(crmImportJobs.approvalStatus, approvalFilter));
+    const fromFilter = String(req.query.from || "").trim();
+    if (fromFilter) conditions.push(gte(crmImportJobs.createdAt, new Date(fromFilter)));
+    const toFilter = String(req.query.to || "").trim();
+    if (toFilter) conditions.push(lte(crmImportJobs.createdAt, new Date(toFilter)));
+    const importListWhere = conditions.length ? and(...conditions) : undefined;
     const rows = await db
       .select()
       .from(crmImportJobs)
-      .where(eq(crmImportJobs.createdBy, user.id))
+      .where(importListWhere)
       .orderBy(desc(crmImportJobs.updatedAt))
-      .limit(20);
+      .limit(50);
     return res.json({ jobs: rows });
   });
   reg("get", "/api/crm/import/jobs/:id"); app.get("/api/crm/import/jobs/:id", async (req, res) => {
@@ -1428,7 +1603,7 @@ export async function registerRoutes(
           } catch {}
           const xpWhen = `${new Date((confirmed as any).startAt).toLocaleString("en-US", { dateStyle: "medium", timeStyle: "short" })}`;
           try {
-            await sendResendEmail({
+            await sendEmail({
               to: String((confirmed as any).customerEmail || ""),
               subject: `Your Ocean Luxe Experiences booking is confirmed${xpRef ? ` — ${xpRef}` : ""}`,
               text: [
@@ -2342,7 +2517,7 @@ export async function registerRoutes(
       const text = baseUrl
         ? `Use this link to reset your password (expires in 1 hour):\n\n${resetLink}\n\nIf you did not request this, you can ignore this email.`
         : `Your password reset token (expires in 1 hour):\n\n${resetLink}\n\nIf you did not request this, you can ignore this email.`;
-      await sendResendEmail({
+      await sendEmail({
         to: user.email,
         subject,
         text,
@@ -2457,7 +2632,7 @@ export async function registerRoutes(
       const host = String(req.headers.host || "").trim();
       const baseUrl = baseUrlFromEnv || (host ? `${proto}://${host}` : "");
       const signInLink = baseUrl ? `${baseUrl}/magic-link?token=${encodeURIComponent(token)}` : token;
-      await sendResendEmail({
+      await sendEmail({
         to: user.email,
         subject: "Your Ocean Luxe CRM sign-in link",
         text: baseUrl
@@ -2728,6 +2903,43 @@ export async function registerRoutes(
         if (at) req.session.activeTeamId = at;
         else delete req.session.activeTeamId;
       }
+      // Auto-create the onboarding checklist for the new user.
+      // If they signed up with an @oceanluxe.org address, the business
+      // email is already provisioned (forward exists in IONOS).
+      try {
+        const store = await import("./email-provisioning/store.js");
+        const checklist = await store.ensureChecklist(newUser.id);
+        if (normalizedEmail.endsWith("@oceanluxe.org")) {
+          await store.updateChecklistItem(newUser.id, "email_provisioned", true);
+          // Record the existing address as an active forward (no IONOS call —
+          // the forward must already exist for them to have the address).
+          try {
+            await store.createForwardRequest({
+              userId: newUser.id,
+              address: normalizedEmail,
+              targetEmail: normalizedEmail,
+              source: "crm_signup",
+            });
+            const fwd = await store.getForwardByUser(newUser.id);
+            if (fwd) await store.markForwardActive(fwd.id, newUser.id, "Auto-linked on signup with @oceanluxe.org address");
+          } catch {
+            // Forward row may already exist — non-fatal.
+          }
+          // Legacy record for dedup reference.
+          await store.saveProvision({
+            userId: newUser.id,
+            email: normalizedEmail,
+            mailboxId: null,
+            forwardingTo: null,
+            status: "active",
+            error: null,
+          });
+        }
+        void checklist;
+      } catch (e: any) {
+        console.error("[Onboarding] Failed to create checklist on signup:", e?.message || e);
+        // Non-fatal — signup succeeds even if the checklist write fails.
+      }
       const { passwordHash: _, ...userWithoutPassword } = newUser;
       const token = await issueAuthToken({ sub: String(newUser.id), email: newUser.email });
       res.status(201).json({ user: userWithoutPassword, token });
@@ -2766,8 +2978,99 @@ export async function registerRoutes(
       res.status(500).json({ message: error.message, requestId });
     }
   });
+  // ── API Keys (0104): programmatic access for AI agents & integrations ──────
+  // Only admins/managers (team leads) can manage API keys — not regular members.
+  reg("get", "/api/api-keys"); app.get("/api/api-keys", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      if (!(await isManagerUserWithTeams(user))) return res.status(403).json({ message: "Only admins and team leads can manage API keys" });
+      const { listApiKeys } = await import("./services/api-keys.js");
+      const keys = await listApiKeys(user.id);
+      res.json({ keys });
+    } catch (error: any) {
+      res.status(500).json({ message: error.message });
+    }
+  });
+
+  reg("post", "/api/api-keys"); app.post("/api/api-keys", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      if (!(await isManagerUserWithTeams(user))) return res.status(403).json({ message: "Only admins and team leads can create API keys" });
+      const name = String(req.body?.name || "").trim();
+      if (!name) return res.status(400).json({ message: "Name is required" });
+      const scopes = Array.isArray(req.body?.scopes) ? req.body.scopes.map(String) : [];
+      const { createApiKey } = await import("./services/api-keys.js");
+      const { key, record } = await createApiKey(user.id, name, scopes);
+      // Return the plaintext key ONCE — it cannot be retrieved again.
+      res.status(201).json({
+        key,
+        id: record.id,
+        name: record.name,
+        keyPrefix: record.keyPrefix,
+        scopes: record.scopes,
+        createdAt: record.createdAt,
+      });
+    } catch (error: any) {
+      res.status(500).json({ message: error.message });
+    }
+  });
+
+  reg("delete", "/api/api-keys/:id"); app.delete("/api/api-keys/:id", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      if (!(await isManagerUserWithTeams(user))) return res.status(403).json({ message: "Only admins and team leads can revoke API keys" });
+      const { revokeApiKey } = await import("./services/api-keys.js");
+      const ok = await revokeApiKey(parseInt(req.params.id), user.id);
+      if (!ok) return res.status(404).json({ message: "API key not found" });
+      res.json({ ok: true });
+    } catch (error: any) {
+      res.status(500).json({ message: error.message });
+    }
+  });
+
+  // ── First-sign-in tutorial (0098): server-side tour state ──────────────────
+  reg("post", "/api/auth/tour/complete"); app.post("/api/auth/tour/complete", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      await db.execute(sql`UPDATE users SET tour_completed_at = now() WHERE id = ${user.id}`);
+      res.json({ ok: true });
+    } catch (error: any) {
+      res.status(500).json({ message: error.message });
+    }
+  });
+  reg("post", "/api/auth/tour/skip"); app.post("/api/auth/tour/skip", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      await db.execute(sql`UPDATE users SET tour_skipped_at = now() WHERE id = ${user.id}`);
+      res.json({ ok: true });
+    } catch (error: any) {
+      res.status(500).json({ message: error.message });
+    }
+  });
   // ---- In-app browser proxy: strips iframe-blocking headers ----
+  // SSRF posture: session auth + http(s) validation + hostname blocklist +
+  // DNS-resolution guard (defeats DNS rebinding) + 5MB response cap +
+  // 60 req/min/user. See server/lib/ssrf-guard.ts.
   const proxyRateLimit = new Map<number, { count: number; resetAt: number }>();
+  const PROXY_MAX_BYTES = 5 * 1024 * 1024;
+
+  function checkProxyRateLimit(userId: number): boolean {
+    const now = Date.now();
+    const entry = proxyRateLimit.get(userId);
+    if (entry && entry.resetAt > now) {
+      if (entry.count >= 60) return false;
+      entry.count++;
+    } else {
+      proxyRateLimit.set(userId, { count: 1, resetAt: now + 60_000 });
+    }
+    return true;
+  }
+
   reg("get", "/api/playground/proxy"); app.get("/api/playground/proxy", async (req, res) => {
     try {
       const userId = req.session.userId;
@@ -2788,31 +3091,21 @@ export async function registerRoutes(
         return res.status(400).json({ message: "Only http/https URLs allowed" });
       }
 
-      // Block private / internal addresses
+      // Block private / internal addresses (hostname layer)
       const host = target.hostname.toLowerCase();
-      if (
-        host === "localhost" ||
-        host === "127.0.0.1" ||
-        host === "::1" ||
-        host.startsWith("192.168.") ||
-        host.startsWith("10.") ||
-        /^172\.(1[6-9]|2\d|3[01])\./.test(host) ||
-        host.endsWith(".local") ||
-        host.endsWith(".internal")
-      ) {
+      if (isBlockedHostname(host)) {
         return res.status(403).json({ message: "Private/internal URLs are not allowed" });
       }
 
+      // DNS-level SSRF guard: reject if the hostname resolves to any
+      // private/loopback/link-local address (defeats DNS rebinding).
+      if (!(await assertPublicHostname(host))) {
+        return res.status(403).json({ message: "URL resolves to a private/internal address" });
+      }
+
       // Rate limit: 60 requests per minute per user
-      const now = Date.now();
-      const entry = proxyRateLimit.get(userId);
-      if (entry && entry.resetAt > now) {
-        if (entry.count >= 60) {
-          return res.status(429).json({ message: "Rate limit exceeded. Try again shortly." });
-        }
-        entry.count++;
-      } else {
-        proxyRateLimit.set(userId, { count: 1, resetAt: now + 60_000 });
+      if (!checkProxyRateLimit(userId)) {
+        return res.status(429).json({ message: "Rate limit exceeded. Try again shortly." });
       }
 
       const controller = new AbortController();
@@ -2862,7 +3155,12 @@ export async function registerRoutes(
 
       // For HTML responses: rewrite relative URLs to absolute
       if (contentType.includes("text/html")) {
-        let html = await upstream.text();
+        let html: string;
+        try {
+          html = (await readBodyWithCap(upstream, PROXY_MAX_BYTES)).toString("utf-8");
+        } catch (e: any) {
+          return res.status(413).json({ message: "Proxied page too large", detail: String(e?.message || e) });
+        }
         // Rewrite relative src/href to absolute using the target origin
         html = html.replace(/(src|href)=["'](?![a-z]+:)([^"']+)["']/gi, (match, attr, rel) => {
           try {
@@ -2915,7 +3213,12 @@ export async function registerRoutes(
         res.send(html);
       } else if (contentType.includes("text/css")) {
         // Rewrite CSS url() references to go through the proxy for same-origin resources
-        let css = await upstream.text();
+        let css: string;
+        try {
+          css = (await readBodyWithCap(upstream, PROXY_MAX_BYTES)).toString("utf-8");
+        } catch (e: any) {
+          return res.status(413).json({ message: "Proxied stylesheet too large", detail: String(e?.message || e) });
+        }
         const cssHostname = target.hostname;
         css = css.replace(/url\((['"]?)((?!data:|blob:)[^)'"]+?)\)/gi, (match, q, rawUrl) => {
           try {
@@ -2936,15 +3239,87 @@ export async function registerRoutes(
         res.setHeader("Content-Type", "text/css; charset=utf-8");
         res.send(css);
       } else {
-        // Stream non-HTML responses (images, JS, etc.)
+        // Non-HTML responses (images, JS, etc.) — still size-capped
         for (const [key, value] of responseHeaders.entries()) {
           if (!skip.has(key.toLowerCase())) res.setHeader(key, value);
         }
-        const buffer = Buffer.from(await upstream.arrayBuffer());
+        let buffer: Buffer;
+        try {
+          buffer = await readBodyWithCap(upstream, PROXY_MAX_BYTES);
+        } catch (e: any) {
+          return res.status(413).json({ message: "Proxied resource too large", detail: String(e?.message || e) });
+        }
         res.send(buffer);
       }
     } catch (error: any) {
       res.status(500).json({ message: "Proxy error", detail: String(error?.message || error) });
+    }
+  });
+
+  // ── Reader-mode extraction: fetch a page through Jina Reader and return
+  // clean markdown for comp auto-fill. Opt-in per click (never automatic):
+  // the target URL is validated with the same SSRF guards as the proxy, and
+  // the upstream fetch always goes to r.jina.ai (fixed host), so our network
+  // is never exposed to the target. Free tier: 20 RPM keyless.
+  reg("get", "/api/playground/extract"); app.get("/api/playground/extract", async (req, res) => {
+    try {
+      const userId = req.session.userId;
+      if (!userId) return res.status(401).json({ message: "Unauthorized" });
+
+      const rawUrl = String(req.query.url || "").trim();
+      if (!rawUrl) return res.status(400).json({ message: "Missing url parameter" });
+
+      let target: URL;
+      try {
+        const withProto = rawUrl.startsWith("http://") || rawUrl.startsWith("https://") ? rawUrl : `https://${rawUrl}`;
+        target = new URL(withProto);
+      } catch {
+        return res.status(400).json({ message: "Invalid URL" });
+      }
+      if (target.protocol !== "http:" && target.protocol !== "https:") {
+        return res.status(400).json({ message: "Only http/https URLs allowed" });
+      }
+      const host = target.hostname.toLowerCase();
+      if (isBlockedHostname(host)) {
+        return res.status(403).json({ message: "Private/internal URLs are not allowed" });
+      }
+      if (!(await assertPublicHostname(host))) {
+        return res.status(403).json({ message: "URL resolves to a private/internal address" });
+      }
+      if (!checkProxyRateLimit(userId)) {
+        return res.status(429).json({ message: "Rate limit exceeded. Try again shortly." });
+      }
+
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 20_000);
+      let upstream: Response;
+      try {
+        upstream = await fetch(`https://r.jina.ai/${target.toString()}`, {
+          signal: controller.signal,
+          headers: {
+            "Accept": "text/markdown",
+            "X-Return-Format": "markdown",
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+          },
+        });
+      } catch (e: any) {
+        clearTimeout(timeout);
+        const detail = e?.name === "AbortError" ? "Request timed out" : String(e?.message || e);
+        return res.status(502).json({ message: "Reader service unreachable", detail });
+      }
+      clearTimeout(timeout);
+      if (!upstream.ok) {
+        return res.status(502).json({ message: "Reader service could not extract this page", detail: `HTTP ${upstream.status}` });
+      }
+      let markdown: string;
+      try {
+        markdown = (await readBodyWithCap(upstream, 512 * 1024)).toString("utf-8");
+      } catch (e: any) {
+        return res.status(413).json({ message: "Extracted content too large", detail: String(e?.message || e) });
+      }
+      res.json({ url: target.toString(), markdown: markdown.slice(0, 200_000) });
+    } catch (error: any) {
+      res.status(500).json({ message: "Extract error", detail: String(error?.message || error) });
     }
   });
 
@@ -3401,6 +3776,71 @@ export async function registerRoutes(
     }
   });
   // LEADS ENDPOINTS
+  reg("get", "/api/dashboard/summary"); app.get("/api/dashboard/summary", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+
+      // Single query for all dashboard KPIs — replaces 9 separate frontend queries
+      const [leadStats, propStats, contractStats, taskStats] = await Promise.all([
+        db.execute(sql`
+          SELECT
+            COUNT(*)::int as total,
+            COUNT(*) FILTER (WHERE status IN ('new','contacted','qualified'))::int as active,
+            COUNT(*) FILTER (WHERE archived_at IS NULL AND status NOT IN ('dead','voided','closed'))::int as unarchived
+          FROM leads
+        `),
+        db.execute(sql`
+          SELECT
+            COUNT(*)::int as total,
+            COUNT(*) FILTER (WHERE stage = 'closed')::int as closed
+          FROM properties
+        `),
+        db.execute(sql`
+          SELECT
+            COUNT(*)::int as total,
+            COUNT(*) FILTER (WHERE status IN ('draft','sent','executed'))::int as in_pipeline,
+            COALESCE(SUM(
+              CASE WHEN status IN ('draft','sent','executed')
+              THEN COALESCE(
+                NULLIF(regexp_replace(COALESCE(merge_data->>'assignmentFee', ''), '[^0-9.]', '', 'g'), '')::numeric,
+                0
+              ) ELSE 0 END
+            ), 0)::numeric as pipeline_value
+          FROM contract_documents
+        `),
+        db.execute(sql`
+          SELECT COUNT(*)::int as pending
+          FROM tasks
+          WHERE status = 'pending' AND (assigned_to = ${user.id} OR assigned_to IS NULL)
+        `),
+      ]);
+
+      res.json({
+        leads: {
+          total: Number(leadStats.rows?.[0]?.total || 0),
+          active: Number(leadStats.rows?.[0]?.active || 0),
+        },
+        properties: {
+          total: Number(propStats.rows?.[0]?.total || 0),
+          closed: Number(propStats.rows?.[0]?.closed || 0),
+        },
+        contracts: {
+          total: Number(contractStats.rows?.[0]?.total || 0),
+          inPipeline: Number(contractStats.rows?.[0]?.in_pipeline || 0),
+          pipelineValue: Number(contractStats.rows?.[0]?.pipeline_value || 0),
+        },
+        tasks: {
+          pending: Number(taskStats.rows?.[0]?.pending || 0),
+        },
+      });
+    } catch (error: any) {
+      if (isDbConnectivityError(error)) {
+        return res.status(503).json({ message: "Database is unavailable" });
+      }
+      res.status(500).json({ message: error.message });
+    }
+  });
   reg("get", "/api/dashboard/stats"); app.get("/api/dashboard/stats", async (req, res) => {
     try {
       const user = await requireAuth(req, res);
@@ -3606,8 +4046,10 @@ export async function registerRoutes(
     try {
       const authCtx = await requireAuth(req, res);
       if (!authCtx) return;
-      const lead = await storage.getLeadById(parseInt(req.params.id));
+      const lead = await storage.getLeadById(parseInt(req.params.id)) as any;
       if (!lead) return res.status(404).json({ message: "Lead not found" });
+      // P0 fix (audit IDOR): non-managers can only read leads assigned to them.
+      if (!canAccessOwnedRecord(authCtx, lead)) return res.status(403).json({ message: "Forbidden" });
       res.json(lead);
     } catch (error: any) {
       res.status(500).json({ message: error.message });
@@ -4780,16 +5222,129 @@ export async function registerRoutes(
         });
       }
       const providerName = getSkipTraceProvider().name;
+      // Free-web research is always-on; the env var is an explicit opt-out.
       const publicResearchEnabled = String(process.env.SKIP_TRACE_PUBLIC_RESEARCH_ENABLED || "")
         .trim()
-        .toLowerCase() === "true";
+        .toLowerCase() !== "false";
       const allowedModes = publicResearchEnabled ? ["provider", "public_research", "both"] : ["provider"];
+      const { getSkipTraceRuntimeSettings, getSpendSummary, getKeyStatus, SKIP_TRACE_QUOTA_GUIDANCE } = await import(
+        "./services/skipTrace/settings.js"
+      );
+      // New 0108 tables may not exist yet on dev DBs — degrade gracefully.
+      let settings = { defaultProvider: "auto", defaultMode: "both", killSwitch: false, killSwitchSource: "env", caps: { dailyCapCents: 0, monthlyCapCents: 0 } } as any;
+      let spend = { todaySpendCents: 0, monthSpendCents: 0 };
+      let alerts: any[] | undefined;
+      try {
+        settings = await getSkipTraceRuntimeSettings();
+        spend = await getSpendSummary();
+        alerts = isManagerUser(user) ? await storage.listUnresolvedSkipTraceAlerts(20) : undefined;
+      } catch (e: any) {
+        console.error(JSON.stringify({ ts: new Date().toISOString(), event: "skip_trace_config", kind: "extended_config_failed", message: String(e?.message || e) }));
+      }
+      const keys = getKeyStatus();
       res.json({
         enabled: true,
         providerName,
         publicResearchEnabled,
         allowedModes,
+        defaultProvider: settings.defaultProvider,
+        defaultMode: settings.defaultMode,
+        killSwitch: settings.killSwitch,
+        killSwitchSource: settings.killSwitchSource,
+        dailySpendCapCents: settings.caps.dailyCapCents,
+        monthlySpendCapCents: settings.caps.monthlyCapCents,
+        todaySpendCents: spend.todaySpendCents,
+        monthSpendCents: spend.monthSpendCents,
+        tracerfyConfigured: keys.tracerfyConfigured,
+        courtlistenerConfigured: keys.courtlistenerConfigured,
+        validationKeysConfigured: keys.validationKeysConfigured,
+        quotaGuidance: SKIP_TRACE_QUOTA_GUIDANCE,
+        // Manager-only: unresolved admin alerts (e.g. insufficient credits).
+        alerts,
       });
+    } catch (error: any) {
+      res.status(500).json({ message: error.message });
+    }
+  });
+  reg("put", "/api/skip-trace/config"); app.put("/api/skip-trace/config", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      if (!isManagerUser(user)) return res.status(403).json({ message: "Managers only" });
+      const { normalizeProviderName } = await import("./services/skipTrace/provider.js");
+      const body = z
+        .object({
+          defaultProvider: z.string().trim().max(40).optional().nullable(),
+          defaultMode: z.enum(["provider", "public_research", "both"]).optional().nullable(),
+          killSwitch: z.boolean().optional().nullable(),
+        })
+        .parse(req.body);
+      const saved: Record<string, string> = {};
+      if (body.defaultProvider != null) {
+        const normalized = normalizeProviderName(body.defaultProvider);
+        if (normalized === null) {
+          return res.status(400).json({
+            message: `Unknown defaultProvider "${body.defaultProvider}". Use auto, free-web, courtlistener, tracerfy, tracerfy-batch, or enformiongo.`,
+          });
+        }
+        await storage.setSkipTraceSetting("default_provider", normalized);
+        saved.defaultProvider = normalized;
+      }
+      if (body.defaultMode != null) {
+        await storage.setSkipTraceSetting("default_mode", body.defaultMode);
+        saved.defaultMode = body.defaultMode;
+      }
+      if (body.killSwitch != null) {
+        await storage.setSkipTraceSetting("kill_switch", body.killSwitch ? "true" : "false");
+        saved.killSwitch = body.killSwitch ? "true" : "false";
+        await storage.createSkipTraceAlert({
+          type: body.killSwitch ? "kill_switch_on" : "kill_switch_off",
+          message: `Skip-trace kill switch ${body.killSwitch ? "ENABLED" : "disabled"} by ${(user as any).email || `user ${user.id}`}.`,
+          metadataJson: { byUserId: user.id, killSwitch: body.killSwitch },
+        } as any);
+      }
+      res.json({ ok: true, saved });
+    } catch (error: any) {
+      res.status(500).json({ message: error.message });
+    }
+  });
+  reg("post", "/api/skip-trace/alerts/:alertId/resolve"); app.post("/api/skip-trace/alerts/:alertId/resolve", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      if (!isManagerUser(user)) return res.status(403).json({ message: "Managers only" });
+      const alertId = parseInt(req.params.alertId, 10);
+      if (!Number.isFinite(alertId)) return res.status(400).json({ message: "Invalid alert id" });
+      const resolved = await storage.resolveSkipTraceAlert(alertId);
+      if (!resolved) return res.status(404).json({ message: "Alert not found" });
+      res.json({ ok: true, alert: resolved });
+    } catch (error: any) {
+      res.status(500).json({ message: error.message });
+    }
+  });
+  reg("post", "/api/skip-trace/daily-enrichment/run"); app.post("/api/skip-trace/daily-enrichment/run", async (req, res) => {    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      // Managers may trigger manually; automation (runtime cron) uses the CRM API key.
+      const viaApiKey = Boolean((req as any).apiKey);
+      if (!viaApiKey && !isManagerUser(user)) return res.status(403).json({ message: "Managers or API key only" });
+      const { runDailyFreeLaneEnrichment } = await import("./cron/skip-trace-daily-enrichment.js");
+      const out = await runDailyFreeLaneEnrichment();
+      res.json(out);
+    } catch (error: any) {
+      res.status(500).json({ message: error.message });
+    }
+  });
+  reg("post", "/api/skip-trace/process-queue"); app.post("/api/skip-trace/process-queue", async (req, res) => {    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      // Managers may trigger manually; automation (runtime cron) uses the CRM API key.
+      const viaApiKey = Boolean((req as any).apiKey);
+      if (!viaApiKey && !isManagerUser(user)) return res.status(403).json({ message: "Managers or API key only" });
+      // Free lane only: paid/provider jobs stay manual so automation never spends.
+      const { drainSkipTraceQueue } = await import("./cron/skip-trace-daily-enrichment.js");
+      const out = await drainSkipTraceQueue();
+      res.json(out);
     } catch (error: any) {
       res.status(500).json({ message: error.message });
     }
@@ -4799,18 +5354,26 @@ export async function registerRoutes(
       const user = await requireAuth(req, res);
       if (!user) return;
       if (!(await isFeatureEnabled(user.id, "skip_trace", isFeatureBypassUser(user)))) return res.status(404).json({ message: "Not found" });
+      const { normalizeProviderName } = await import("./services/skipTrace/provider.js");
       const body = z
         .object({
           entityType: z.enum(["lead", "opportunity"]),
           entityId: z.coerce.number().int().positive(),
           mode: z.enum(["provider", "public_research", "both"]),
+          providerName: z.string().trim().max(40).optional().nullable(),
         })
         .parse(req.body);
+      if (body.providerName != null && normalizeProviderName(body.providerName) === null) {
+        return res.status(400).json({
+          message: `Unknown providerName "${body.providerName}". Use auto, free-web, courtlistener, tracerfy, tracerfy-batch, or enformiongo.`,
+        });
+      }
       const job = await createSkipTraceJob({
         entityType: body.entityType,
         entityId: body.entityId,
         mode: body.mode,
         requestedByUserId: user.id,
+        providerName: body.providerName ?? null,
       });
       if (body.mode === "provider") {
         const out = await runSkipTraceJob(job.id);
@@ -4907,6 +5470,66 @@ export async function registerRoutes(
       res.status(500).json({ message: error.message });
     }
   });
+  // ── Skip-trace bottleneck fix (0098): bulk backfill for phoneless leads ────
+  // Queues free public-research skip-trace jobs for leads without phones.
+  // Batched to avoid hammering providers; run repeatedly until the backlog clears.
+  reg("post", "/api/skip-trace/backfill"); app.post("/api/skip-trace/backfill", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      if (!(await isFeatureEnabled(user.id, "skip_trace", isFeatureBypassUser(user)))) return res.status(404).json({ message: "Not found" });
+      const batchSize = Math.min(Math.max(Number(req.body?.batchSize) || 50, 1), 200);
+      const mode = req.body?.mode === "provider" ? "provider" : "public_research";
+      // Find leads with no phone and no recent skip-trace job
+      const rows: any = await db.execute(sql`
+        SELECT l.id FROM leads l
+        WHERE (l.owner_phone IS NULL OR regexp_replace(l.owner_phone, '\\D', '', 'g') = '')
+          AND l.archived_at IS NULL
+          AND NOT EXISTS (
+            SELECT 1 FROM skip_trace_jobs j
+            WHERE j.entity_type = 'lead' AND j.entity_id = l.id
+              AND j.created_at > now() - interval '7 days'
+          )
+        ORDER BY l.id ASC
+        LIMIT ${batchSize}
+      `);
+      const leadIds: number[] = ((rows as any).rows || []).map((r: any) => Number(r.id));
+      const { createSkipTraceJob, runSkipTraceJob } = await import("./services/skipTrace/orchestrator.js");
+      let queued = 0;
+      for (const leadId of leadIds) {
+        try {
+          const job = await createSkipTraceJob({
+            entityType: "lead",
+            entityId: leadId,
+            mode,
+            requestedByUserId: user.id,
+          });
+          queued++;
+          // Stagger execution — don't await, but add a small delay between kicks
+          setTimeout(() => {
+            runSkipTraceJob(job.id).catch((e: any) =>
+              console.error(`[backfill] job ${job.id} failed:`, e?.message || e));
+          }, queued * 2000);
+        } catch (e: any) {
+          console.error(`[backfill] queue failed for lead ${leadId}:`, e?.message || e);
+        }
+      }
+      // Count remaining backlog
+      const remaining: any = await db.execute(sql`
+        SELECT COUNT(*)::int AS c FROM leads l
+        WHERE (l.owner_phone IS NULL OR regexp_replace(l.owner_phone, '\\D', '', 'g') = '')
+          AND l.archived_at IS NULL
+      `);
+      res.json({
+        ok: true,
+        queued,
+        remainingBacklog: Number(((remaining as any).rows || [])[0]?.c || 0),
+        mode,
+      });
+    } catch (error: any) {
+      res.status(500).json({ message: error.message });
+    }
+  });
   reg("post", "/api/leads/:id/skip-trace"); app.post("/api/leads/:id/skip-trace", async (req, res) => {
     try {
       const user = await requireAuth(req, res);
@@ -4958,6 +5581,21 @@ export async function registerRoutes(
         seen.add(v);
         deduped.push({ id: r.id, value: v, label: r.label, isActive: r.isActive, sortOrder: r.sortOrder });
       }
+      // Also include any distinct sources actually present in the leads table
+      // (e.g. fsbo-craigslist, municipal-signal from automated imports) so the
+      // filter never hides leads whose source wasn't manually configured.
+      try {
+        const { db } = await import("./db.js");
+        const { leads } = await import("../shared-schema.js");
+        const distinct = await db.selectDistinct({ source: leads.source }).from(leads);
+        for (const d of distinct) {
+          const v = String(d?.source || '').trim();
+          if (!v || seen.has(v)) continue;
+          seen.add(v);
+          deduped.push({ id: `auto-${v}`, value: v, label: v, isActive: true, sortOrder: 999 });
+        }
+      } catch {}
+      deduped.sort((a: any, b: any) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0));
       res.json(deduped);
     } catch (error: any) {
       try {
@@ -5017,7 +5655,8 @@ export async function registerRoutes(
       if (!(await isFeatureEnabled(user.id, "campaigns", isFeatureBypassUser(user)))) return res.status(404).json({ message: "Not found" });
       const schema = z.object({ name: z.string().trim().min(1).max(120), programSlug: z.string().trim().max(60).optional() });
       const payload = schema.parse(req.body || {});
-      const row = await storage.createCampaign({ userId: user.id, name: payload.name, status: "active", programSlug: payload.programSlug || "wholesaling" } as any);
+      // New campaigns start as "draft": build -> activate (M20 SMS gate) -> scheduler executes.
+      const row = await storage.createCampaign({ userId: user.id, name: payload.name, status: "draft", programSlug: payload.programSlug || "wholesaling" } as any);
       res.status(201).json(row);
     } catch (error: any) {
       res.status(400).json({ message: error.message });
@@ -5131,6 +5770,62 @@ export async function registerRoutes(
       res.status(400).json({ message: error.message });
     }
   });
+  // Real audience preview: counts leads matching the builder filters and
+  // breaks out DNC/opt-out vs missing-consent exclusions. Replaces the old
+  // client-side fabricated fallback numbers.
+  reg("post", "/api/campaigns/:id/audience-preview"); app.post("/api/campaigns/:id/audience-preview", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      if (!(await isFeatureEnabled(user.id, "campaigns", isFeatureBypassUser(user)))) return res.status(404).json({ message: "Not found" });
+      const filters = Array.isArray((req.body as any)?.filters) ? (req.body as any).filters : [];
+      // Safe allowlist: only real leads columns, exact or ILIKE match.
+      const allowed: Record<string, { col: string; like: boolean }> = {
+        source: { col: "source", like: true },
+        status: { col: "status", like: false },
+        state: { col: "state", like: false },
+        county: { col: "county", like: true },
+        leadType: { col: "lead_type", like: false },
+        assignedTo: { col: "assigned_to", like: false },
+      };
+      // Column names come from the hardcoded allowlist above (never user input);
+      // values are bound as drizzle parameters.
+      const conds: any[] = [];
+      for (const f of filters) {
+        const spec = allowed[String((f as any)?.field || "")];
+        const rawVal = String((f as any)?.value || "").trim();
+        if (!spec || !rawVal) continue;
+        const col = sql.raw(`"${spec.col}"`);
+        if (spec.col === "assigned_to") {
+          const n = parseInt(rawVal, 10);
+          if (!Number.isFinite(n)) continue;
+          conds.push(sql`${col} = ${n}`);
+        } else if (spec.like) {
+          conds.push(sql`${col} ILIKE ${`%${rawVal}%`}`);
+        } else {
+          conds.push(sql`${col} = ${rawVal}`);
+        }
+      }
+      const where = conds.length ? sql`WHERE ${sql.join(conds, sql` AND `)}` : sql``;
+      const out: any = await db.execute(sql`
+        SELECT
+          COUNT(*)::int AS total,
+          SUM(CASE WHEN do_not_call OR do_not_text OR do_not_email THEN 1 ELSE 0 END)::int AS dnc_excluded,
+          SUM(CASE WHEN NOT (do_not_call OR do_not_text OR do_not_email)
+            AND sms_consent IS NOT TRUE AND email_consent IS NOT TRUE THEN 1 ELSE 0 END)::int AS no_consent_excluded
+        FROM leads
+        ${where}
+      `);
+      const row = ((out as any).rows || [])[0] || {};
+      const total = Number(row.total || 0);
+      const dnc = Number(row.dnc_excluded || 0);
+      const noConsent = Number(row.no_consent_excluded || 0);
+      res.json({ count: total, eligible: Math.max(0, total - dnc - noConsent), excluded: dnc + noConsent, dncExcluded: dnc, noConsentExcluded: noConsent });
+    } catch (error: any) {
+      res.status(500).json({ message: error.message });
+    }
+  });
+
   reg("get", "/api/campaigns/:id/stats"); app.get("/api/campaigns/:id/stats", async (req, res) => {
     try {
       const user = await requireAuth(req, res);
@@ -5138,7 +5833,226 @@ export async function registerRoutes(
       if (!(await isFeatureEnabled(user.id, "campaigns", isFeatureBypassUser(user)))) return res.status(404).json({ message: "Not found" });
       const id = parseInt(req.params.id);
       const stats = await storage.getCampaignStats(id);
+      // Ticket 15: enrich with broadcast recipient + cost stats.
+      try {
+        const b: any = await db.execute(sql`
+          SELECT
+            COUNT(*)::int AS recipients,
+            SUM(CASE WHEN status='sent' THEN 1 ELSE 0 END)::int AS b_sent,
+            SUM(CASE WHEN status='failed' THEN 1 ELSE 0 END)::int AS b_failed,
+            SUM(CASE WHEN status IN ('opted_out','skipped') THEN 1 ELSE 0 END)::int AS b_excluded,
+            SUM(CASE WHEN status='pending' THEN 1 ELSE 0 END)::int AS b_pending,
+            COALESCE(SUM(cost_cents),0)::int AS b_cost_cents
+          FROM campaign_recipients WHERE campaign_id = ${id}
+        `);
+        const br = ((b as any).rows || [])[0] || {};
+        (stats as any).broadcast = {
+          recipients: Number(br.recipients || 0),
+          sent: Number(br.b_sent || 0),
+          failed: Number(br.b_failed || 0),
+          excluded: Number(br.b_excluded || 0),
+          pending: Number(br.b_pending || 0),
+          costCents: Number(br.b_cost_cents || 0),
+        };
+      } catch {}
       res.json(stats);
+    } catch (error: any) {
+      res.status(500).json({ message: error.message });
+    }
+  });
+
+  // ── Ticket 15: Broadcast campaign endpoints ──────────────────────────
+  // PUT alias for campaign update (PATCH already exists above).
+  reg("put", "/api/campaigns/:id"); app.put("/api/campaigns/:id", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      if (!(await isFeatureEnabled(user.id, "campaigns", isFeatureBypassUser(user)))) return res.status(404).json({ message: "Not found" });
+      const id = parseInt(req.params.id);
+      const schema = z.object({
+        name: z.string().trim().min(1).max(120).optional(),
+        description: z.string().max(2000).nullable().optional(),
+        channel: z.enum(["sms", "email"]).optional(),
+        status: z.string().trim().min(1).max(20).optional(),
+        scheduledAt: z.string().nullable().optional(),
+        audienceFilters: z.array(z.object({ field: z.string(), value: z.string() })).optional(),
+        audience: z.enum(["leads", "buyers", "both"]).optional(),
+        pilotMode: z.boolean().optional(),
+        pilotLimit: z.number().int().min(1).max(500).optional(),
+      });
+      const payload = schema.parse(req.body || {});
+      const patch: any = {};
+      if (payload.name !== undefined) patch.name = payload.name;
+      if (payload.description !== undefined) patch.description = payload.description;
+      if (payload.channel !== undefined) patch.channel = payload.channel;
+      if (payload.status !== undefined) patch.status = payload.status;
+      if (payload.scheduledAt !== undefined) patch.scheduledAt = payload.scheduledAt ? new Date(payload.scheduledAt) : null;
+      if (payload.audienceFilters !== undefined) patch.audienceFilters = payload.audienceFilters;
+      if (payload.audience !== undefined) patch.audience = payload.audience;
+      if (payload.pilotMode !== undefined) patch.pilotMode = payload.pilotMode;
+      if (payload.pilotLimit !== undefined) patch.pilotLimit = payload.pilotLimit;
+      const row = await storage.updateCampaign(id, patch);
+      res.json(row);
+    } catch (error: any) {
+      res.status(400).json({ message: error.message });
+    }
+  });
+
+  // Exact-recipient preview: the FULL list with per-recipient exclusion reasons.
+  // Nothing is sent from this endpoint; it also persists the recipient list.
+  reg("post", "/api/campaigns/:id/audience/preview"); app.post("/api/campaigns/:id/audience/preview", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      if (!(await isFeatureEnabled(user.id, "campaigns", isFeatureBypassUser(user)))) return res.status(404).json({ message: "Not found" });
+      const id = parseInt(req.params.id);
+      const schema = z.object({
+        channel: z.enum(["sms", "email"]).default("sms"),
+        audience: z.enum(["leads", "buyers", "both"]).default("leads"),
+        filters: z.array(z.object({ field: z.string(), value: z.string() })).default([]),
+      });
+      const { channel, audience: aud, filters } = schema.parse(req.body || {});
+      const { buildAudience, persistRecipients, estimateCost } = await import("./campaigns/audience.js");
+      const preview = await buildAudience({ channel, audience: aud, filters });
+      const persisted = await persistRecipients(id, preview);
+      await db.execute(sql`UPDATE campaigns SET channel=${channel}, audience_filters=${JSON.stringify(filters)}::jsonb, updated_at=now() WHERE id=${id}`);
+      const cost = estimateCost(channel, preview.eligible);
+      res.json({ ...preview, persisted, cost });
+    } catch (error: any) {
+      res.status(400).json({ message: error.message });
+    }
+  });
+
+  // Save/update the broadcast message body.
+  reg("put", "/api/campaigns/:id/message"); app.put("/api/campaigns/:id/message", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      if (!(await isFeatureEnabled(user.id, "campaigns", isFeatureBypassUser(user)))) return res.status(404).json({ message: "Not found" });
+      const id = parseInt(req.params.id);
+      const schema = z.object({
+        subject: z.string().max(255).nullable().optional(),
+        body: z.string().min(1).max(5000),
+      });
+      const { subject, body } = schema.parse(req.body || {});
+      await db.execute(sql`
+        INSERT INTO campaign_messages (campaign_id, subject, body)
+        VALUES (${id}, ${subject || null}, ${body})
+        ON CONFLICT (campaign_id) DO UPDATE SET subject=${subject || null}, body=${body}
+      `);
+      res.json({ ok: true });
+    } catch (error: any) {
+      res.status(400).json({ message: error.message });
+    }
+  });
+
+  // Schedule a broadcast for a future time.
+  reg("post", "/api/campaigns/:id/schedule"); app.post("/api/campaigns/:id/schedule", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      if (!(await isFeatureEnabled(user.id, "campaigns", isFeatureBypassUser(user)))) return res.status(404).json({ message: "Not found" });
+      const id = parseInt(req.params.id);
+      const schema = z.object({ scheduledAt: z.string().min(1) });
+      const { scheduledAt } = schema.parse(req.body || {});
+      const when = new Date(scheduledAt);
+      if (!Number.isFinite(when.getTime()) || when.getTime() <= Date.now()) {
+        return res.status(400).json({ message: "scheduledAt must be a future date/time" });
+      }
+      await db.execute(sql`UPDATE campaigns SET scheduled_at=${when.toISOString()}, status='scheduled', updated_at=now() WHERE id=${id}`);
+      res.json({ ok: true, scheduledAt: when.toISOString(), status: "scheduled" });
+    } catch (error: any) {
+      res.status(400).json({ message: error.message });
+    }
+  });
+
+  // Start a broadcast send now (runs in background; pause/cancel take effect immediately).
+  reg("post", "/api/campaigns/:id/send"); app.post("/api/campaigns/:id/send", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      if (!(await isFeatureEnabled(user.id, "campaigns", isFeatureBypassUser(user)))) return res.status(404).json({ message: "Not found" });
+      const id = parseInt(req.params.id);
+      const cur: any = await db.execute(sql`SELECT status FROM campaigns WHERE id=${id} LIMIT 1`);
+      const status = ((cur as any).rows || [])[0]?.status;
+      if (status === "sending") return res.status(409).json({ message: "Campaign is already sending" });
+      if (!["draft", "scheduled", "paused", "failed"].includes(String(status))) {
+        return res.status(409).json({ message: `Cannot send from status '${status}'` });
+      }
+      const { runBroadcast } = await import("./campaigns/sender.js");
+      // Fire-and-forget: the run checks pause/cancel before every message.
+      runBroadcast(id, user.id).catch((e) => console.error(`[campaign ${id}] broadcast failed:`, e?.message || e));
+      res.json({ ok: true, message: "Broadcast started" });
+    } catch (error: any) {
+      res.status(500).json({ message: error.message });
+    }
+  });
+
+  // Immediate pause — the sender checks status before every message.
+  reg("post", "/api/campaigns/:id/pause"); app.post("/api/campaigns/:id/pause", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      if (!(await isFeatureEnabled(user.id, "campaigns", isFeatureBypassUser(user)))) return res.status(404).json({ message: "Not found" });
+      const id = parseInt(req.params.id);
+      await db.execute(sql`UPDATE campaigns SET status='paused', updated_at=now() WHERE id=${id}`);
+      res.json({ ok: true, status: "paused" });
+    } catch (error: any) {
+      res.status(500).json({ message: error.message });
+    }
+  });
+
+  reg("post", "/api/campaigns/:id/resume"); app.post("/api/campaigns/:id/resume", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      if (!(await isFeatureEnabled(user.id, "campaigns", isFeatureBypassUser(user)))) return res.status(404).json({ message: "Not found" });
+      const id = parseInt(req.params.id);
+      const { runBroadcast } = await import("./campaigns/sender.js");
+      runBroadcast(id, user.id).catch((e) => console.error(`[campaign ${id}] resume failed:`, e?.message || e));
+      res.json({ ok: true, message: "Broadcast resumed" });
+    } catch (error: any) {
+      res.status(500).json({ message: error.message });
+    }
+  });
+
+  reg("post", "/api/campaigns/:id/cancel"); app.post("/api/campaigns/:id/cancel", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      if (!(await isFeatureEnabled(user.id, "campaigns", isFeatureBypassUser(user)))) return res.status(404).json({ message: "Not found" });
+      const id = parseInt(req.params.id);
+      await db.execute(sql`UPDATE campaigns SET status='cancelled', updated_at=now() WHERE id=${id}`);
+      await db.execute(sql`UPDATE campaign_recipients SET status='skipped', error='Campaign cancelled' WHERE campaign_id=${id} AND status='pending'`);
+      res.json({ ok: true, status: "cancelled" });
+    } catch (error: any) {
+      res.status(500).json({ message: error.message });
+    }
+  });
+
+  // Paginated recipient list for the exact-recipient preview UI.
+  reg("get", "/api/campaigns/:id/recipients"); app.get("/api/campaigns/:id/recipients", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      if (!(await isFeatureEnabled(user.id, "campaigns", isFeatureBypassUser(user)))) return res.status(404).json({ message: "Not found" });
+      const id = parseInt(req.params.id);
+      const limit = Math.min(parseInt(String(req.query.limit || "100"), 10) || 100, 500);
+      const offset = Math.max(parseInt(String(req.query.offset || "0"), 10) || 0, 0);
+      const statusFilter = String(req.query.status || "").trim();
+      const where = statusFilter ? sql`AND status = ${statusFilter}` : sql``;
+      const out: any = await db.execute(sql`
+        SELECT cr.id, cr.recipient_type, cr.lead_id, cr.buyer_id, cr.phone, cr.email,
+               cr.status, cr.sent_at, cr.error, cr.cost_cents,
+               COALESCE(l.owner_name, b.name, 'Unknown') AS name
+        FROM campaign_recipients cr
+        LEFT JOIN leads l ON cr.lead_id = l.id
+        LEFT JOIN buyers b ON cr.buyer_id = b.id
+        WHERE cr.campaign_id = ${id} ${where}
+        ORDER BY cr.id ASC LIMIT ${limit} OFFSET ${offset}
+      `);
+      const cnt: any = await db.execute(sql`SELECT COUNT(*)::int AS c FROM campaign_recipients WHERE campaign_id=${id} ${where}`);
+      res.json({ recipients: ((out as any).rows || []), total: Number((((cnt as any).rows || [])[0] || {}).c || 0) });
     } catch (error: any) {
       res.status(500).json({ message: error.message });
     }
@@ -5317,10 +6231,15 @@ export async function registerRoutes(
       const remaining = Math.max(0, dailyCap - todayCount);
       if (remaining <= 0) return res.status(400).json({ message: "Daily RVM cap reached" });
       const toLaunch = payload.leadIds.slice(0, remaining);
+      // NOTE: do not use `= ANY(${toLaunch})` — the Neon serverless driver does not
+      // serialize JS arrays as Postgres arrays (code 42809). Explicit IN list instead.
       const leadsRows: any = await db.execute(sql`
         SELECT id, owner_phone, do_not_call, do_not_text
         FROM leads
-        WHERE id = ANY(${toLaunch})
+        WHERE id IN (${sql.join(
+          toLaunch.map((id: number) => sql`${id}`),
+          sql`, `,
+        )})
       `);
       const leadRows = (leadsRows as any).rows || [];
       const eligible: { leadId: number; to: string }[] = [];
@@ -6437,7 +7356,7 @@ export async function registerRoutes(
       const opportunityId = parseInt(req.params.id, 10);
       const rows = await storage.getCompSnapshotRowsByOpportunity(opportunityId, 500);
       if (!rows.length) return res.json({ avgArv: null, avgRent: null, saleComps: [], rentalComps: [] });
-      const ids = Array.from(new Set(rows.map((r: any) => Number(r.compPropertyId)).filter(Number.isFinite)));
+      const ids = Array.from(new Set(rows.map((r: any) => ((r as any).compPropertyId != null ? Number((r as any).compPropertyId) : NaN)).filter(Number.isFinite)));
       const compsById = new Map<number, any>();
       if (ids.length) {
         const idSql = sql.join(ids.map((id) => sql`${id}`), sql`, `);
@@ -6451,15 +7370,25 @@ export async function registerRoutes(
       const sale: any[] = [];
       const rental: any[] = [];
       for (const r of rows) {
-        const comp = compsById.get(Number((r as any).compPropertyId)) || null;
+        const comp = (r as any).compPropertyId != null ? compsById.get(Number((r as any).compPropertyId)) || null : null;
         const base = {
           id: (r as any).id,
-          compPropertyId: Number((r as any).compPropertyId),
+          compPropertyId: (r as any).compPropertyId != null ? Number((r as any).compPropertyId) : null,
           distanceMiles: toNumberOrNull((r as any).distanceMiles),
           soldPrice: toNumberOrNull((r as any).soldPrice),
           soldDate: (r as any).soldDate ?? null,
           rentPerMonth: toNumberOrNull((r as any).rentPerMonth),
           isRentalComp: !!(r as any).isRentalComp,
+          isManual: !!(r as any).isManual,
+          manualAddress: (r as any).manualAddress ?? null,
+          manualCity: (r as any).manualCity ?? null,
+          manualState: (r as any).manualState ?? null,
+          manualZip: (r as any).manualZip ?? null,
+          manualSqft: toNumberOrNull((r as any).manualSqft),
+          manualBeds: toNumberOrNull((r as any).manualBeds),
+          manualBaths: toNumberOrNull((r as any).manualBaths),
+          manualSource: (r as any).manualSource ?? null,
+          manualNotes: (r as any).manualNotes ?? null,
           comp,
         };
         if (base.isRentalComp) rental.push(base);
@@ -6567,79 +7496,50 @@ export async function registerRoutes(
       res.status(400).json({ message: error.message });
     }
   });
-  async function recomputeBuyerMatches(opportunityId: number, userId: number) {
-    const property = await storage.getPropertyById(opportunityId);
-    if (!property) throw new Error("Opportunity not found");
-    const dealZipCode = String((property as any).zipCode || "").trim();
-    const dealState = String((property as any).state || "").trim();
-    const dealPrice = toNumberOrNull((property as any).price);
-    const dealRepairCost = toNumberOrNull((property as any).repairCost ?? (property as any).repair_cost);
-    const snapshotRows = await storage.getCompSnapshotRowsByOpportunity(opportunityId, 500);
-    const saleRows = snapshotRows.filter((r: any) => !r.isRentalComp);
-    const avgArvFromSnapshots = (() => {
-      const vals = saleRows.map((r: any) => toNumberOrNull(r.soldPrice)).filter((x): x is number => x !== null);
-      if (!vals.length) return null;
-      return vals.reduce((a, b) => a + b, 0) / vals.length;
-    })();
-    const dealArv = avgArvFromSnapshots ?? toNumberOrNull((property as any).arv);
-    const dealSpread =
-      dealArv !== null && dealPrice !== null
-        ? dealArv - dealPrice - (dealRepairCost ?? 0)
-        : null;
-    const buyers = await storage.getBuyers(2000, 0);
-    const buyerIds = (buyers || []).map((b: any) => Number(b.id)).filter(Number.isFinite);
-    const profilesById = new Map<number, any>();
-    if (buyerIds.length) {
-      const idsSql = sql.join(buyerIds.map((id) => sql`${id}`), sql`, `);
-      const out: any = await db.execute(sql`SELECT * FROM buyer_profiles WHERE id IN (${idsSql})`);
-      for (const r of (out as any).rows || []) profilesById.set(Number(r.id), r);
+
+  // Manual comp entry: the documented fallback when the internal pull finds
+  // nothing. Manual comps are REAL user-entered data — address, a price signal,
+  // and the source are all required. Never fabricated; flagged is_manual so the
+  // UI badges them and the internal pull never overwrites them.
+  reg("post", "/api/opportunities/:id/comps/manual"); app.post("/api/opportunities/:id/comps/manual", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      const opportunityId = parseInt(req.params.id, 10);
+      const property = await storage.getPropertyById(opportunityId);
+      if (!property) return res.status(404).json({ message: "Opportunity not found" });
+      const checked = validateManualCompInput((req.body || {}) as any);
+      if (!checked.ok) return res.status(400).json({ message: "Invalid manual comp", errors: (checked as any).errors });
+      const v = checked.value;
+      const row = await storage.insertCompSnapshotRow({
+        opportunityId,
+        compPropertyId: null,
+        distanceMiles: null,
+        soldPrice: v.soldPrice != null ? String(v.soldPrice) : null,
+        soldDate: v.soldDate,
+        isRentalComp: v.isRentalComp,
+        rentPerMonth: v.rentPerMonth != null ? String(v.rentPerMonth) : null,
+        isManual: true,
+        manualAddress: v.address,
+        manualCity: v.city,
+        manualState: v.state,
+        manualZip: v.zip,
+        manualSqft: v.sqft,
+        manualBeds: v.beds,
+        manualBaths: v.baths != null ? String(v.baths) : null,
+        manualSource: v.source,
+        manualNotes: v.notes,
+      } as any);
+      res.status(201).json({ ok: true, id: (row as any).id });
+    } catch (error: any) {
+      res.status(400).json({ message: error.message });
     }
-    const historyBuyerIds = new Set<number>();
-    if (dealZipCode) {
-      const out: any = await db.execute(sql`
-        SELECT DISTINCT da.buyer_id
-        FROM deal_assignments da
-        INNER JOIN properties p ON p.id = da.property_id
-        WHERE p.zip_code = ${dealZipCode}
-      `);
-      for (const r of (out as any).rows || []) historyBuyerIds.add(Number(r.buyer_id));
-    }
-    const scored = (buyers || [])
-      .map((b: any) => {
-        const buyerId = Number(b.id);
-        const profile = profilesById.get(buyerId) || null;
-        const targetZips = Array.isArray(profile?.target_zips) ? profile.target_zips.map(String) : Array.isArray(b.zipCodes) ? b.zipCodes.map(String) : [];
-        const targetStates = Array.isArray(profile?.target_states) ? profile.target_states.map(String) : [];
-        const minSpread = toNumberOrNull(profile?.min_spread);
-        let score = 0;
-        const reasons: string[] = [];
-        if (dealZipCode && targetZips.includes(dealZipCode)) {
-          score += 0.4;
-          reasons.push(`Invests in ${dealZipCode}`);
-        }
-        if (dealState && targetStates.includes(dealState)) {
-          score += 0.2;
-          reasons.push(`Invests in ${dealState}`);
-        }
-        if (dealSpread !== null && minSpread !== null && dealSpread >= minSpread) {
-          score += 0.3;
-          reasons.push("Meets minimum spread");
-        }
-        if (historyBuyerIds.has(buyerId) && dealZipCode) {
-          score += 0.3;
-          reasons.push(`Has bought in ${dealZipCode}`);
-        }
-        const scoreInt = Math.max(0, Math.round(score * 1000));
-        return { buyerId, scoreInt, reasons };
-      })
-      .filter((m: any) => m.scoreInt > 0)
-      .sort((a: any, b: any) => b.scoreInt - a.scoreInt)
-      .slice(0, 50);
-    await storage.replaceDealBuyerMatches(
-      opportunityId,
-      scored.map((m: any) => ({ buyerId: m.buyerId, score: m.scoreInt, reasons: m.reasons, computedAt: new Date() })) as any,
-    );
-    return scored;
+  });
+  // Buyer-match recompute now delegates to the shared engine service
+  // (server/services/buyerMatch/recompute.ts) — same route contract,
+  // human-readable reasons from scoreBuyerMatch.
+  async function recomputeBuyerMatches(opportunityId: number) {
+    return recomputeBuyerMatchesForOpportunity(opportunityId);
   }
   reg("get", "/api/opportunities/:id/buyer-matches"); app.get("/api/opportunities/:id/buyer-matches", async (req, res) => {
     try {
@@ -6663,8 +7563,35 @@ export async function registerRoutes(
       const user = await requireAuth(req, res);
       if (!user) return;
       const propertyId = parseInt(req.params.id);
-      const matches = await recomputeBuyerMatches(propertyId, user.id);
+      const matches = await recomputeBuyerMatches(propertyId);
       res.json({ ok: true, count: matches.length });
+    } catch (error: any) {
+      res.status(400).json({ message: error.message });
+    }
+  });
+  // ── Lead-to-buyer matching (0097) ─────────────────────────────────────────
+  reg("get", "/api/leads/:id/buyer-matches"); app.get("/api/leads/:id/buyer-matches", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      const leadId = parseInt(req.params.id);
+      if (!Number.isFinite(leadId)) return res.status(400).json({ message: "Invalid lead id" });
+      const { getLeadBuyerMatches } = await import("./services/buyerMatch/matchLead.js");
+      const matches = await getLeadBuyerMatches(leadId);
+      res.json({ items: matches });
+    } catch (error: any) {
+      res.status(500).json({ message: error.message });
+    }
+  });
+  reg("post", "/api/leads/:id/buyer-matches/recompute"); app.post("/api/leads/:id/buyer-matches/recompute", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      const leadId = parseInt(req.params.id);
+      if (!Number.isFinite(leadId)) return res.status(400).json({ message: "Invalid lead id" });
+      const { matchBuyersToLead } = await import("./services/buyerMatch/matchLead.js");
+      const matches = await matchBuyersToLead(leadId);
+      res.json({ ok: true, count: matches.length, matches: matches.slice(0, 10) });
     } catch (error: any) {
       res.status(400).json({ message: error.message });
     }
@@ -8204,6 +9131,13 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
         startedAt: startedAt ? new Date(startedAt) : new Date(),
         metadata: metadata ? JSON.stringify(metadata) : null as any,
       } as any);
+      // Speed-to-lead (0098): first outreach tracking
+      if (resolvedLeadId && Number.isFinite(resolvedLeadId)) {
+        try {
+          const { recordFirstOutreach } = await import("./services/notifications/speedToLead.js");
+          await recordFirstOutreach(resolvedLeadId, user.id);
+        } catch {}
+      }
       if (metadata && typeof metadata === "object") {
         const metaLeadId = (metadata as any).leadId ? Number((metadata as any).leadId) : null;
         const propertyId = (metadata as any).propertyId ? Number((metadata as any).propertyId) : null;
@@ -8662,6 +9596,121 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
     }
   });
 
+  // WebRTC dialer: the browser registers its intent right before client.newCall()
+  // so the parked-leg webhook can correlate, DNC-gate, and bind the PSTN leg.
+  reg("post", "/api/telephony/webrtc/calls"); app.post("/api/telephony/webrtc/calls", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      const toNumber = String(req.body?.toNumber || "").trim();
+      const e164Re = /^\+[1-9]\d{1,14}$/;
+      if (!e164Re.test(toNumber)) {
+        return res.status(400).json({ error: "Invalid E.164 destination number", code: "INVALID_TO" });
+      }
+      try {
+        const active = await storage.getActiveOutboundCallForUser(user.id);
+        if (active) {
+          return res.status(409).json({
+            error: "An outbound call is already in progress. End it before dialing again.",
+            code: "CALL_ACTIVE",
+            callControlId: (active as any).call_control_id || null,
+          });
+        }
+      } catch (e) {
+        console.error("Active call check failed (non-blocking):", e);
+      }
+
+      // Same DNC gates as PSTN dispatch: leads and contacts flagged do-not-call
+      // must hold in the WebRTC path too.
+      let leadId: number | null = req.body?.leadId ? Number(req.body.leadId) : null;
+      const digits = toNumber.replace(/\D/g, "");
+      const last10 = digits.slice(-10);
+      if (last10.length >= 7) {
+        try {
+          if (leadId) {
+            const lead = await storage.getLeadById(leadId);
+            if (lead?.doNotCall) {
+              return res.status(403).json({ error: "This lead is marked Do Not Call and cannot be dialed.", code: "DO_NOT_CALL", leadId });
+            }
+          } else {
+            const rows: any = await db.execute(sql`
+              SELECT id, do_not_call FROM leads
+              WHERE regexp_replace(COALESCE(owner_phone, ''), '\\D', '', 'g') LIKE ${`%${last10}`}
+              ORDER BY id DESC LIMIT 1
+            `);
+            const row = (rows as any).rows?.[0];
+            if (row?.id) {
+              leadId = Number(row.id);
+              if (row.do_not_call) {
+                return res.status(403).json({ error: "This lead is marked Do Not Call and cannot be dialed.", code: "DO_NOT_CALL", leadId });
+              }
+            }
+          }
+          const contactRows: any = await db.execute(sql`
+            SELECT id FROM contacts
+            WHERE do_not_call = true
+              AND regexp_replace(COALESCE(phone, ''), '\\D', '', 'g') LIKE ${`%${last10}`}
+            ORDER BY id DESC LIMIT 1
+          `);
+          if ((contactRows as any).rows?.[0]) {
+            return res.status(403).json({ error: "This contact is marked Do Not Call and cannot be dialed.", code: "DO_NOT_CALL" });
+          }
+        } catch (e) {
+          console.error("WebRTC dial DNC lookup failed (non-blocking):", e);
+        }
+      }
+
+      const callLog = await storage.createCallLog({
+        userId: user.id,
+        direction: "outbound",
+        number: toNumber,
+        status: "dialing",
+        startedAt: new Date(),
+        leadId,
+        metadata: JSON.stringify({ webrtcPending: true, destinationNumber: toNumber }),
+      } as any);
+      res.status(201).json({ callLogId: callLog?.id || null });
+    } catch (error: any) {
+      console.error("WebRTC call registration failed:", error);
+      res.status(500).json({ error: error?.message || "Internal error", code: "INTERNAL_ERROR" });
+    }
+  });
+
+  // Mark a registered WebRTC call as failed when the SDK reports the call
+  // ended without ever reaching the PSTN leg (no webhook will close it).
+  reg("post", "/api/telephony/webrtc/calls/:callLogId/fail");
+  app.post("/api/telephony/webrtc/calls/:callLogId/fail", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      const callLogId = Number(req.params.callLogId);
+      if (!Number.isInteger(callLogId) || callLogId <= 0) {
+        return res.status(400).json({ error: "Invalid callLogId" });
+      }
+      const owned: any = await db.execute(sql`
+        SELECT id, ended_at FROM call_logs
+        WHERE id = ${callLogId} AND user_id = ${user.id} AND direction = 'outbound'
+        LIMIT 1
+      `);
+      const log = owned?.rows?.[0];
+      if (!log) {
+        return res.status(404).json({ error: "Call log not found" });
+      }
+      if (log.ended_at == null) {
+        await db.execute(sql`
+          UPDATE call_logs
+          SET status = 'failed', ended_at = NOW(),
+              note = COALESCE(note, '') || ${` [auto-fail${req.body?.sipCode ? ` SIP ${String(req.body.sipCode).slice(0, 12)}` : ""}${req.body?.cause ? `: ${String(req.body.cause).slice(0, 60)}` : ""}]`}
+          WHERE id = ${callLogId}
+        `);
+      }
+      res.json({ ok: true });
+    } catch (error: any) {
+      console.error("WebRTC call fail-marker failed:", error);
+      res.status(500).json({ error: error?.message || "Internal error" });
+    }
+  });
+
   // Telnyx Onboarding Wizard: Live Validation
   reg("post", "/api/telnyx/validate/api-key"); app.post("/api/telnyx/validate/api-key", async (req, res) => {
     try {
@@ -8773,6 +9822,110 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
     }
   });
 
+
+  // ADMIN: Telnyx root-cause diagnostic — queries Telnyx API directly
+  // to check number assignment, webhook config, and delivery attempts.
+  reg("get", "/api/admin/telnyx/diagnose-webhooks");
+  app.get("/api/admin/telnyx/diagnose-webhooks", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      if (user.role !== "admin" && user.role !== "super_admin") {
+        return res.status(403).json({ error: "Admin required" });
+      }
+
+      const apiKey = process.env.TELNYX_API_KEY;
+      if (!apiKey) {
+        return res.status(500).json({ error: "TELNYX_API_KEY not configured" });
+      }
+
+      const headers = {
+        "Authorization": `Bearer ${apiKey}`,
+        "Content-Type": "application/json",
+      };
+
+      const results: any = {};
+
+      // 1. Check phone number assignment
+      try {
+        const numRes = await fetch(
+          "https://api.telnyx.com/v2/phone_numbers?filter[phone_number]=%2B13212940738",
+          { headers }
+        );
+        const numData: any = await numRes.json();
+        const num = numData.data?.[0];
+        results.number = {
+          found: !!num,
+          phone_number: num?.phone_number,
+          messaging_profile_id: num?.messaging_profile_id,
+          voice_connection_id: num?.connection_id,
+          status: num?.status,
+        };
+      } catch (e: any) {
+        results.number = { error: e.message };
+      }
+
+      // 2. Check messaging profile webhook URL
+      try {
+        if (results.number?.messaging_profile_id) {
+          const profRes = await fetch(
+            `https://api.telnyx.com/v2/messaging_profiles/${results.number.messaging_profile_id}`,
+            { headers }
+          );
+          const profData: any = await profRes.json();
+          results.messaging_profile = {
+            id: profData.data?.id,
+            name: profData.data?.name,
+            webhook_url: profData.data?.webhook_url,
+            webhook_failover_url: profData.data?.webhook_failover_url,
+          };
+        }
+      } catch (e: any) {
+        results.messaging_profile = { error: e.message };
+      }
+
+      // 3. Check recent webhook deliveries
+      try {
+        const delRes = await fetch(
+          "https://api.telnyx.com/v2/webhook_deliveries?page[size]=10",
+          { headers }
+        );
+        const delData: any = await delRes.json();
+        results.webhook_deliveries = (delData.data || []).map((d: any) => ({
+          id: d.id,
+          event_type: d.event_type,
+          status: d.status,
+          created_at: d.created_at,
+          webhook_url: d.webhook_url,
+          response_status: d.last_attempt?.response_status_code,
+          error: d.last_attempt?.error,
+        }));
+        results.delivery_count = (delData.data || []).length;
+      } catch (e: any) {
+        results.webhook_deliveries = { error: e.message };
+      }
+
+      // 4. Check public key matches
+      try {
+        const keyRes = await fetch("https://api.telnyx.com/v2/public_key", { headers });
+        const keyData: any = await keyRes.json();
+        const apiKey = keyData.data?.public_key;
+        const envKey = process.env.TELNYX_PUBLIC_KEY;
+        results.public_key = {
+          matches: apiKey === envKey,
+          api_key_prefix: apiKey?.substring(0, 20) + "...",
+          env_key_prefix: envKey?.substring(0, 20) + "...",
+        };
+      } catch (e: any) {
+        results.public_key = { error: e.message };
+      }
+
+      res.json(results);
+    } catch (error: any) {
+      res.status(500).json({ error: error?.message || "Diagnostic failed" });
+    }
+  });
+
   // ADMIN: Run migrations manually (post-deploy / manual trigger)
   // Requires admin auth. Uses a PostgreSQL advisory lock to prevent
   // concurrent migration runs across multiple Vercel instances.
@@ -8787,7 +9940,7 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
 
       // Acquire advisory lock to prevent concurrent migration runs.
       const LOCK_KEY = 83749201;
-      const lockResult = await pool.query("SELECT pg_try_advisory_lock()", [LOCK_KEY]);
+      const lockResult = await pool.query("SELECT pg_try_advisory_lock($1)", [LOCK_KEY]);
       const acquired = lockResult?.rows?.[0]?.pg_try_advisory_lock;
       if (!acquired) {
         res.status(409).json({ success: false, error: "Migration already in progress by another instance" });
@@ -8799,13 +9952,419 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
         await applyMigrations();
         res.json({ success: true, message: "Migrations applied successfully." });
       } finally {
-        await pool.query("SELECT pg_advisory_unlock()", [LOCK_KEY]).catch(() => {});
+        await pool.query("SELECT pg_advisory_unlock($1)", [LOCK_KEY]).catch(() => {});
       }
     } catch (e: any) {
       console.error("Admin migrate failed:", e?.message || e);
       res.status(500).json({ success: false, error: "Migration failed" });
     }
   });
+
+  // TEMPORARY: One-time webhook URL fix for Telnyx Call Control Application.
+  reg("post", "/api/admin/telnyx/fix-webhook");
+  app.post("/api/admin/telnyx/fix-webhook", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      if (!isAdminUser(user)) {
+        res.status(403).json({ success: false, error: "Admin access required" });
+        return;
+      }
+      const apiKey = process.env.TELNYX_API_KEY;
+      const connectionId = process.env.TELNYX_CONNECTION_ID;
+      const webhookUrl = process.env.TELNYX_WEBHOOK_URL || "https://crm.oceanluxe.org/api/v1/telecom/webhooks/telnyx";
+      if (!apiKey || !connectionId) {
+        return res.status(500).json({ success: false, error: "Telnyx API key or connection ID not configured" });
+      }
+      const telnyxRes = await fetch(`https://api.telnyx.com/v2/call_control_applications/${connectionId}`, {
+        method: "PATCH",
+        headers: { "Authorization": `Bearer ${apiKey}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ webhook_event_url: webhookUrl, webhook_event_failover_url: "", webhook_api_version: "2" }),
+      });
+      const data = await telnyxRes.json().catch(() => ({}));
+      if (!telnyxRes.ok) {
+        return res.status(telnyxRes.status).json({
+          success: false,
+          error: data?.errors?.[0]?.title || "Telnyx API update failed",
+          detail: data?.errors?.[0]?.detail || null,
+        });
+      }
+      return res.json({ success: true, webhookUrl, applicationId: connectionId });
+    } catch (e: any) {
+      return res.status(500).json({ success: false, error: String(e?.message || e) });
+    }
+  });
+
+  // ── Ticket 18: durable object storage ──────────────────────────────────
+  // TEMPORARY: One-time AI call test — dials a number and starts the AI assistant.
+  reg("post", "/api/admin/telnyx/test-ai-call");
+  app.post("/api/admin/telnyx/test-ai-call", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      if (!isAdminUser(user)) {
+        res.status(403).json({ success: false, error: "Admin access required" });
+        return;
+      }
+      const to = String(req.body?.to || "").trim();
+      if (!to) return res.status(400).json({ success: false, error: "to number required" });
+
+      const { getAiAssistantConfig } = await import("./services/telecom/ai-config.js");
+      const aiConfig = await getAiAssistantConfig();
+      if (!aiConfig.enabled || !aiConfig.assistantId) {
+        return res.status(400).json({ success: false, error: "AI assistant not enabled/configured" });
+      }
+
+      // Dial the number
+      const { telnyx } = await import("./services/telecom/telnyx-client.js");
+      const dialResult = await telnyx.dial({
+        to,
+        from: String(process.env.TELNYX_DEFAULT_FROM_NUMBER || "").trim(),
+        connectionId: String(process.env.TELNYX_CONNECTION_ID || ""),
+        timeoutSecs: 30,
+      });
+
+      return res.json({
+        success: true,
+        callControlId: dialResult.callControlId,
+        message: "Call placed. Answer it, then POST to /api/telephony/outbound/:callControlId/ai-assistant to start the AI.",
+      });
+    } catch (e: any) {
+      return res.status(500).json({ success: false, error: String(e?.message || e) });
+    }
+  });
+
+  // Outbound AI call: places the call and auto-starts the AI assistant when answered.
+  // No manual "start AI" step needed.
+  reg("post", "/api/telephony/ai-call"); app.post("/api/telephony/ai-call", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      const to = String(req.body?.to || "").trim();
+      if (!to) return res.status(400).json({ success: false, error: "to number required" });
+      const assistantId = String(req.body?.assistantId || "").trim() || undefined;
+      const greeting = String(req.body?.greeting || "").trim() || undefined;
+
+      const { getAiAssistantConfig } = await import("./services/telecom/ai-config.js");
+      const aiConfig = await getAiAssistantConfig();
+      if (!aiConfig.enabled) {
+        return res.status(400).json({ success: false, error: "AI assistant not enabled" });
+      }
+      const effectiveAssistantId = assistantId || aiConfig.assistantId;
+      if (!effectiveAssistantId) {
+        return res.status(400).json({ success: false, error: "No assistant ID configured" });
+      }
+
+      const { telnyx } = await import("./services/telecom/telnyx-client.js");
+
+      // Tag the dial with client_state so the webhook handler can auto-start AI
+      // on call.answered. This replaces the old setTimeout background poller,
+      // which freezes on Vercel serverless the moment the response is sent.
+      const clientState = Buffer.from(JSON.stringify({
+        kind: "ai_outbound",
+        assistantId: effectiveAssistantId,
+        greeting: greeting || "",
+      })).toString("base64");
+
+      const dialResult = await telnyx.dial({
+        to,
+        from: String(process.env.TELNYX_DEFAULT_FROM_NUMBER || "").trim(),
+        connectionId: String(process.env.TELNYX_CONNECTION_ID || ""),
+        timeoutSecs: 45,
+        clientState,
+      });
+      const callControlId = dialResult.callControlId;
+
+      console.log(`[ai-call] Dialed ${to} via ${callControlId.slice(0, 20)}..., AI will auto-start on answer via webhook`);
+
+      return res.json({ success: true, callControlId, autoStart: "webhook" });
+    } catch (e: any) {
+      return res.status(500).json({ success: false, error: String(e?.message || e) });
+    }
+  });
+  // Private-by-default file storage on S3-compatible object storage.
+  // Downloads go through expiring signed URLs only — never public.
+
+  // TEMPORARY: Full Telnyx voice diagnostics via API (no portal needed).
+  reg("get", "/api/admin/telnyx/diagnostics");
+  app.get("/api/admin/telnyx/diagnostics", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      if (!isAdminUser(user)) {
+        res.status(403).json({ success: false, error: "Admin access required" });
+        return;
+      }
+      const apiKey = process.env.TELNYX_API_KEY;
+      const connectionId = process.env.TELNYX_CONNECTION_ID;
+      if (!apiKey) return res.status(500).json({ success: false, error: "No API key" });
+
+      const headers = { "Authorization": `Bearer ${apiKey}` };
+      const result: any = { success: true };
+
+      // 1. List AI assistants
+      try {
+        const aRes = await fetch("https://api.telnyx.com/v2/ai/assistants", { headers });
+        const aData: any = await aRes.json().catch(() => ({}));
+        result.assistants = (aData?.data || []).map((a: any) => ({ id: a.id, name: a.name }));
+        result.assistantsError = aRes.ok ? null : (aData?.errors?.[0]?.title || `HTTP ${aRes.status}`);
+      } catch (e: any) {
+        result.assistantsError = String(e?.message || e);
+      }
+
+      // 2. Check Call Control App webhook URL
+      if (connectionId) {
+        try {
+          const cRes = await fetch(`https://api.telnyx.com/v2/call_control_applications/${connectionId}`, { headers });
+          const cData: any = await cRes.json().catch(() => ({}));
+          const app = cData?.data || {};
+          result.callControlApp = {
+            id: connectionId,
+            webhookUrl: app.webhook_event_url || null,
+            webhookSet: Boolean(app.webhook_event_url),
+          };
+        } catch (e: any) {
+          result.callControlAppError = String(e?.message || e);
+        }
+      }
+
+      // 3. Configured assistant ID from CRM
+      try {
+        const { getAiAssistantConfig } = await import("./services/telecom/ai-config.js");
+        const cfg = await getAiAssistantConfig();
+        result.configuredAssistantId = cfg.assistantId;
+        result.assistantEnabled = cfg.enabled;
+        // Check if configured ID exists in Telnyx
+        if (result.assistants && cfg.assistantId) {
+          result.assistantExistsInTelnyx = result.assistants.some((a: any) => a.id === cfg.assistantId);
+        }
+      } catch (e: any) {
+        result.configError = String(e?.message || e);
+      }
+
+      return res.json(result);
+    } catch (e: any) {
+      return res.status(500).json({ success: false, error: String(e?.message || e) });
+    }
+  });
+
+  // DIAGNOSTIC: List Telnyx email domains + their required DNS records.
+  reg("get", "/api/admin/telnyx/email-domains"); app.get("/api/admin/telnyx/email-domains", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      if (!isAdminUser(user)) {
+        res.status(403).json({ success: false, error: "Admin access required" });
+        return;
+      }
+      const apiKey = process.env.TELNYX_API_KEY;
+      if (!apiKey) return res.status(500).json({ success: false, error: "Telnyx API key not configured" });
+      const headers = { "Authorization": `Bearer ${apiKey}` };
+      const listRes = await fetch("https://api.telnyx.com/v2/email_domains", { headers });
+      const listData: any = await listRes.json().catch(() => ({}));
+      if (!listRes.ok) {
+        return res.status(listRes.status).json({ success: false, error: listData?.errors?.[0]?.title || "Telnyx API read failed" });
+      }
+      const domains = (listData?.data || []).map((d: any) => ({
+        id: d.id, domain: d.domain, status: d.status, createdAt: d.created_at,
+      }));
+      const withRecords = [];
+      for (const d of domains) {
+        try {
+          const r = await fetch(`https://api.telnyx.com/v2/email_domains/${d.id}/dns_records`, { headers });
+          const rd: any = await r.json().catch(() => ({}));
+          withRecords.push({
+            ...d,
+            dnsRecords: (rd?.data || []).map((rec: any) => ({
+              type: rec.record_type, host: rec.host, value: rec.value,
+              status: rec.status, actualValue: rec.actual_value || null,
+            })),
+          });
+        } catch { withRecords.push({ ...d, dnsRecords: [] }); }
+      }
+      return res.json({ success: true, domains: withRecords });
+    } catch (e: any) {
+      return res.status(500).json({ success: false, error: String(e?.message || e) });
+    }
+  });
+
+  // Create a Telnyx email domain (e.g. oceanluxe.org) via API — no portal needed.
+  reg("post", "/api/admin/telnyx/email-domains"); app.post("/api/admin/telnyx/email-domains", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      if (!isAdminUser(user)) {
+        res.status(403).json({ success: false, error: "Admin access required" });
+        return;
+      }
+      const domain = String(req.body?.domain || "").trim().toLowerCase();
+      if (!domain || !/^[a-z0-9.-]+\.[a-z]{2,}$/.test(domain)) {
+        return res.status(400).json({ success: false, error: "Valid domain required" });
+      }
+      const apiKey = process.env.TELNYX_API_KEY;
+      if (!apiKey) return res.status(500).json({ success: false, error: "Telnyx API key not configured" });
+      const createRes = await fetch("https://api.telnyx.com/v2/email_domains", {
+        method: "POST",
+        headers: { "Authorization": `Bearer ${apiKey}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ domain }),
+      });
+      const createData: any = await createRes.json().catch(() => ({}));
+      if (!createRes.ok) {
+        const title = createData?.errors?.[0]?.title || "Telnyx API create failed";
+        const detail = createData?.errors?.[0]?.detail || null;
+        return res.status(createRes.status).json({ success: false, error: title, detail });
+      }
+      const d = createData?.data || {};
+      return res.json({ success: true, id: d.id || null, domain: d.domain || domain, status: d.status || null });
+    } catch (e: any) {
+      return res.status(500).json({ success: false, error: String(e?.message || e) });
+    }
+  });
+
+  // POST /api/files/upload — upload a file to durable object storage.
+  reg("post", "/api/files/upload"); app.post("/api/files/upload", upload.single("file"), async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      const file = (req as any).file as Express.Multer.File | undefined;
+      if (!file) return res.status(400).json({ success: false, error: "file is required" });
+      const entityType = String(req.body.entityType || "misc").slice(0, 50);
+      const entityId = String(req.body.entityId || "0").slice(0, 64);
+      // Immutable flag: only managers may mark a file immutable (signed legal docs).
+      const immutable = String(req.body.immutable || "").toLowerCase() === "true" && isManagerUser(user);
+
+      const { getStorageProvider, makeStorageKey } = await import("./storage/provider.js");
+      const provider = getStorageProvider();
+      const key = makeStorageKey({ entityType, entityId, originalName: file.originalname });
+      const up = await provider.upload({
+        key,
+        body: file.buffer,
+        mimeType: file.mimetype,
+        immutable,
+      });
+
+      // Registry record (best-effort if migration 0090 not yet applied).
+      try {
+        await storage.createStoredFile({
+          originalName: file.originalname,
+          storageKey: up.key,
+          bucket: provider.bucket,
+          sizeBytes: up.sizeBytes,
+          mimeType: file.mimetype,
+          checksumSha256: up.sha256,
+          entityType,
+          entityId,
+          isImmutable: immutable,
+          sourceKind: "upload",
+          sourceRef: null,
+          uploadedBy: user.id,
+        } as any);
+      } catch { /* table may not exist yet */ }
+
+      res.json({
+        success: true,
+        key: up.key,
+        bucket: provider.bucket,
+        backend: provider.backend,
+        sizeBytes: up.sizeBytes,
+        sha256: up.sha256,
+        immutable,
+      });
+    } catch (e: any) {
+      console.error("[storage] upload failed:", e?.message || e);
+      res.status(500).json({ success: false, error: "Upload failed" });
+    }
+  });
+
+  // GET /api/files/:id/download — expiring signed URL (private by default).
+  // Also supports ?key= for local-dev fallback URLs.
+  reg("get", "/api/files/:id/download"); app.get("/api/files/:id/download", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      const { getStorageProvider } = await import("./storage/provider.js");
+      const provider = getStorageProvider();
+
+      let storageKey: string;
+      const id = String(req.params.id);
+      if (id === "by-key") {
+        storageKey = String(req.query.key || "");
+      } else {
+        const rec: any = await storage.getStoredFile(Number(id)).catch(() => null);
+        if (!rec) return res.status(404).json({ success: false, error: "File not found" });
+        storageKey = rec.storageKey;
+      }
+      if (!storageKey) return res.status(400).json({ success: false, error: "Missing key" });
+
+      // Local dev backend: stream through the API (auth enforced here).
+      if (provider.backend === "local") {
+        const buf = await provider.download(storageKey);
+        res.setHeader("Content-Type", "application/octet-stream");
+        res.setHeader("Content-Disposition", `attachment; filename="${encodeURIComponent(storageKey.split("/").pop() || "file")}"`);
+        return res.send(buf);
+      }
+
+      const url = await provider.getSignedDownloadUrl(storageKey);
+      res.json({ success: false, downloadUrl: url, expiresInSeconds: 900 });
+    } catch (e: any) {
+      console.error("[storage] download failed:", e?.message || e);
+      res.status(500).json({ success: false, error: "Download failed" });
+    }
+  });
+
+  // GET /api/storage/inventory — list stored files + backend status (admin).
+  reg("get", "/api/storage/inventory"); app.get("/api/storage/inventory", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      if (!isAdminUser(user)) {
+        res.status(403).json({ success: false, error: "Admin access required" });
+        return;
+      }
+      const { getStorageProvider, resolveStorageConfig } = await import("./storage/provider.js");
+      const { inventoryCandidates, storageUsage } = await import("./storage/migrator.js");
+      const provider = getStorageProvider();
+      const cfg = resolveStorageConfig();
+      const usage = await storageUsage();
+      const candidates = await inventoryCandidates().catch(() => []);
+      const files = await storage.listStoredFiles(100, 0).catch(() => []);
+      res.json({
+        success: true,
+        backend: provider.backend,
+        bucket: provider.bucket,
+        region: cfg.region,
+        endpoint: cfg.endpoint || null,
+        devBucketConfigured: Boolean(String(process.env.STORAGE_BUCKET_DEV || "").trim()),
+        usage,
+        pendingMigration: candidates.length,
+        recentFiles: files,
+      });
+    } catch (e: any) {
+      console.error("[storage] inventory failed:", e?.message || e);
+      res.status(500).json({ success: false, error: "Inventory failed" });
+    }
+  });
+
+  // POST /api/storage/migrate — run the storage migration (admin only).
+  // Body: { dryRun?: boolean } — dryRun defaults to TRUE. Sources are never deleted.
+  reg("post", "/api/storage/migrate"); app.post("/api/storage/migrate", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      if (!isAdminUser(user)) {
+        res.status(403).json({ success: false, error: "Admin access required" });
+        return;
+      }
+      const dryRun = req.body?.dryRun !== false;
+      const { runMigration } = await import("./storage/migrator.js");
+      const result = await runMigration({ dryRun, uploadedBy: user.id });
+      res.json({ success: true, ...result });
+    } catch (e: any) {
+      console.error("[storage] migrate failed:", e?.message || e);
+      res.status(500).json({ success: false, error: e?.message || "Migration failed" });
+    }
+  });
+
   // SYSTEM HEALTH (Aggregated diagnostics)
   // C6: route-bootstrap diagnostics — proves which API routes registered at
   // startup and when, so a partial bootstrap (C6-style outage) is detectable.
@@ -8881,7 +10440,7 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
       const telnyxReady = telnyxResult.status === "reachable";
       // Feature flag state matrix (Phase 7)
       const pf = (v: string | undefined): boolean => {
-        if (!v) return false;
+        if (!v) return true;
         const s = v.trim().toLowerCase();
         return s === '1' || s === 'true' || s === 'yes' || s === 'on';
       };
@@ -8993,6 +10552,38 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
         console.error("Lead/contact DNC check failed (non-blocking):", e);
       }
 
+      // ── Auto-create lead on first text: if no lead exists for this number,
+      // create a lightweight one so the conversation has a home. This lets
+      // agents text any number without a separate "save as lead" step. ──
+      let autoLeadId: number | null = null;
+      try {
+        const digits = String(to).replace(/\D/g, "");
+        const last10 = digits.slice(-10);
+        if (last10.length >= 7 && !(metadata as any)?.leadId) {
+          const like = `%${last10}`;
+          const existing: any = await db.execute(sql`
+            SELECT id FROM leads
+            WHERE regexp_replace(COALESCE(owner_phone, ''), '\\D', '', 'g') LIKE ${like}
+            ORDER BY id DESC LIMIT 1
+          `);
+          const hit = (existing as any).rows?.[0];
+          if (hit?.id) {
+            autoLeadId = Number(hit.id);
+          } else {
+            // No lead exists — create a lightweight one
+            const teamId = await getOrInitActiveTeamId(req, user.id).catch(() => null);
+            const newLead: any = await db.execute(sql`
+              INSERT INTO leads (owner_phone, status, source, created_by_user_id, team_id, created_at, updated_at)
+              VALUES (${String(to)}, 'new', 'sms-auto-create', ${user.id}, ${teamId}, NOW(), NOW())
+              RETURNING id
+            `);
+            autoLeadId = Number((newLead as any).rows?.[0]?.id) || null;
+          }
+        }
+      } catch (e) {
+        console.error("SMS auto-create lead failed (non-blocking):", e);
+      }
+
       // ── Media attachments: MMS when carrier-safe, secure-link otherwise ──
       const rawMediaIds = Array.isArray((req.body as any)?.mediaIds) ? (req.body as any).mediaIds : [];
       const mediaIds = rawMediaIds
@@ -9052,6 +10643,8 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
       let persistedMsgId: number | null = null;
       try {
         const metaLeadId = (metadata as any)?.leadId ? Number((metadata as any).leadId) : null;
+        // Prefer explicit leadId from metadata, fall back to auto-created lead
+        const effectiveLeadId = (metaLeadId && Number.isFinite(metaLeadId) && metaLeadId > 0 ? metaLeadId : null) || autoLeadId;
         const metaObj: Record<string, unknown> =
           metadata && typeof metadata === "object" ? { ...(metadata as any) } : {};
         if (mediaIds.length) {
@@ -9066,10 +10659,16 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
           body: finalBody,
           status: smsStatus,
           providerMessageId: sid || null,
-          leadId: metaLeadId && Number.isFinite(metaLeadId) && metaLeadId > 0 ? metaLeadId : null,
+          leadId: effectiveLeadId,
           buyerId: buyerId,
           metadata: JSON.stringify(metaObj),
         } as any);
+        if (effectiveLeadId && Number.isFinite(effectiveLeadId)) {
+          try {
+            const { recordFirstOutreach } = await import("./services/notifications/speedToLead.js");
+            await recordFirstOutreach(effectiveLeadId, user.id);
+          } catch {}
+        }
         persistedMsgId = msg?.id ?? null;
       } catch (e) {
         console.error("SMS persistence failed (non-blocking):", e);
@@ -9146,7 +10745,7 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
     try {
       const user = await requireAuth(req, res);
       if (!user) return;
-      const { toNumber, fromNumber, metadata } = req.body || {};
+      const { toNumber, fromNumber, metadata, speakOnAnswer } = req.body || {};
       if (!toNumber || !String(toNumber).trim()) {
         return res.status(400).json({ error: "toNumber is required", code: "MISSING_TO" });
       }
@@ -9237,11 +10836,28 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
 
       let callControlId: string | null = null;
       let callLog: any = null;
+      // ── ARCHITECTURE FIX (2026-10-08): The PSTN fallback dials the destination
+      // but never bridges the agent in — the lead hears silence. WebRTC is now
+      // the required path. If the browser softphone isn't connected, fail fast
+      // with a clear message instead of placing a dead call. ──
+      const webrtcConnected = (req.body as any)?.webrtcConnected === true;
+      if (!webrtcConnected) {
+        return res.status(428).json({
+          error: "Softphone not connected. Connect your microphone and WebRTC softphone before dialing.",
+          code: "WEBRTC_REQUIRED",
+          detail: "The PSTN fallback was removed because it placed calls without bridging the agent. Use the WebRTC softphone.",
+        });
+      }
       try {
-        const result = await telnyx.dial({
+        const dialInput: any = {
           to: String(toNumber),
           from: resolvedFrom,
-        });
+        };
+        const speakText = String(speakOnAnswer || "").trim().slice(0, 500);
+        if (speakText) {
+          dialInput.clientState = Buffer.from(JSON.stringify({ kind: "speak_on_answer", text: speakText })).toString("base64");
+        }
+        const result = await telnyx.dial(dialInput);
         callControlId = result.callControlId;
       } catch (error: any) {
         console.error("Telnyx outbound dispatch failed:", error);
@@ -9609,23 +11225,69 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
     const user = await requireAuth(req, res);
     if (!user) return;
     const setting = await storage.getAgentPhoneSetting(user.id).catch(() => undefined);
-    res.json({ phoneE164: setting?.phoneE164 || null, defaultCallMode: setting?.defaultCallMode || "human_first", verified: !!setting?.verified });
+    res.json({ ...agentPhoneSettingsFromRow(setting), verified: !!setting?.verified });
   });
 
   reg("put", "/api/v1/telecom/agent-phone"); app.put("/api/v1/telecom/agent-phone", async (req, res) => {
     const user = await requireAuth(req, res);
     if (!user) return;
-    const phone = String(req.body?.phoneE164 || "").trim();
-    const e164Re = /^\+[1-9]\d{1,14}$/;
-    if (!e164Re.test(phone)) {
-      return res.status(400).json({ error: "Agent phone must be E.164", code: "INVALID_PHONE" });
+    // Ticket 8: merge the payload onto the stored settings so a caller-ID-only
+    // save keeps the agent phone, and validate/normalize every number to E.164.
+    const existing = await storage.getAgentPhoneSetting(user.id).catch(() => undefined);
+    const { values, errors } = validateAgentPhoneSettings(req.body, agentPhoneSettingsFromRow(existing));
+    if (errors.length) {
+      return res.status(400).json({ error: errors[0], code: "INVALID_AGENT_PHONE", errors });
     }
-    const mode = String(req.body?.defaultCallMode || "human_first");
-    if (!["human_first", "ai_screen", "ai_screen_handoff"].includes(mode)) {
-      return res.status(400).json({ error: "Invalid default call mode", code: "INVALID_MODE" });
-    }
-    await storage.setAgentPhoneSetting({ userId: user.id, phoneE164: phone, defaultCallMode: mode, verified: false } as any);
-    res.json({ ok: true, phoneE164: phone, defaultCallMode: mode });
+    await storage.setAgentPhoneSetting({
+      userId: user.id,
+      phoneE164: values.phoneE164,
+      callerIdE164: values.callerIdE164,
+      defaultCallMode: values.defaultCallMode,
+      recordingEnabled: values.recordingEnabled,
+      verified: !!existing?.verified,
+    } as any);
+    res.json({ ok: true, ...values, verified: !!existing?.verified });
+  });
+
+  // 0082: per-user dialer widget layouts. Layouts are keyed by (user_id, page)
+  // so each agent's drag/resize arrangement is private to them.
+  reg("get", "/api/users/me/widget-layout"); app.get("/api/users/me/widget-layout", async (req, res) => {
+    const user = await requireAuth(req, res);
+    if (!user) return;
+    const page = String(req.query.page || "dialer-workspace").slice(0, 64);
+    const rows: any = await db.execute(sql`
+      SELECT layout FROM user_widget_layouts WHERE user_id = ${user.id} AND page = ${page} LIMIT 1
+    `);
+    const row = (rows.rows || [])[0];
+    res.json({ page, layout: row?.layout ?? null });
+  });
+
+  reg("put", "/api/users/me/widget-layout"); app.put("/api/users/me/widget-layout", async (req, res) => {
+    const user = await requireAuth(req, res);
+    if (!user) return;
+    const v = validateWidgetLayout(req.body?.page, req.body?.layout);
+    if (!v.ok) return res.status(400).json({ error: v.error, code: "INVALID_WIDGET_LAYOUT" });
+    await db.execute(sql`
+      INSERT INTO user_widget_layouts (user_id, page, layout, updated_at)
+      VALUES (${user.id}, ${v.page}, ${JSON.stringify(v.items)}::jsonb, now())
+      ON CONFLICT (user_id, page) DO UPDATE SET layout = EXCLUDED.layout, updated_at = now()
+    `);
+    res.json({ ok: true, page: v.page, layout: v.items });
+  });
+
+  // Buyer calling: dial a buyer through the same two-leg Telnyx state machine
+  // used for leads. DNC is enforced from the buyer record server-side.
+  reg("post", "/api/v1/telecom/buyers/:buyerId/call-sessions"); app.post("/api/v1/telecom/buyers/:buyerId/call-sessions", async (req, res) => {
+    const user = await requireAuth(req, res);
+    if (!user) return;
+    const result = await callSessions.createBuyerCallSession({
+      buyerId: Number(req.params.buyerId),
+      userId: user.id,
+      agentUserId: req.body?.agentUserId ? Number(req.body.agentUserId) : undefined,
+      record: Boolean(req.body?.record),
+    });
+    if (!result.ok) return res.status(result.status).json({ error: result.error, code: result.code });
+    res.json({ ok: true, session: result.session });
   });
 
   reg("post", "/api/v1/telecom/call-sessions"); app.post("/api/v1/telecom/call-sessions", async (req, res) => {
@@ -9636,9 +11298,58 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
     const agentUserId = req.body?.agentUserId ? Number(req.body.agentUserId) : user.id;
     const campaignId = req.body?.campaignId ? Number(req.body.campaignId) : undefined;
     if (!leadId) return res.status(400).json({ error: "leadId required", code: "MISSING_LEAD_ID" });
-    const result = await callSessions.createCallSession({ leadId, mode: mode as any, userId: user.id, agentUserId, campaignId });
+    const result = await callSessions.createCallSession({ leadId, mode: mode as any, userId: user.id, agentUserId, campaignId, record: Boolean(req.body?.record) });
     if (!result.ok) return res.status(result.status).json({ error: result.error, code: result.code });
     res.json({ ok: true, session: result.session });
+  });
+
+  // Recording master switch (Settings → System, admin-editable, default off).
+  reg("get", "/api/settings/telecom/call-recording"); app.get("/api/settings/telecom/call-recording", async (req, res) => {
+    const user = await requireAuth(req, res);
+    if (!user) return;
+    const enabled = await callSessions.isCallRecordingEnabled();
+    res.json({ enabled });
+  });
+
+  reg("put", "/api/settings/telecom/call-recording"); app.put("/api/settings/telecom/call-recording", async (req, res) => {
+    const user = await requireAuth(req, res);
+    if (!user) return;
+    if (!(user.isSuperAdmin || String(user.role || "").trim().toLowerCase() === "admin")) {
+      return res.status(403).json({ error: "Only admins can change telecom configuration", code: "ADMIN_REQUIRED" });
+    }
+    const enabledRaw = req.body?.enabled;
+    if (typeof enabledRaw !== "boolean") {
+      return res.status(400).json({ error: "enabled must be a boolean", code: "INVALID_ENABLED" });
+    }
+    await storage.setAppSetting("telnyx_call_recording_enabled", enabledRaw ? "true" : "false", user.id);
+    await storage.createGlobalActivity({
+      userId: user.id,
+      action: "call_recording_setting_updated",
+      description: enabledRaw ? "Call recording enabled (consent beep on)" : "Call recording disabled",
+      metadata: JSON.stringify({ enabled: enabledRaw }),
+    } as any);
+    res.json({ ok: true, enabled: enabledRaw });
+  });
+
+  // Streams (redirects to) a session's recording MP3. Telnyx recording URLs
+  // are short-lived signed URLs, so this re-mints a fresh one per request via
+  // GET /v2/recordings/{id}.
+  reg("get", "/api/v1/telecom/call-sessions/:id/recording"); app.get("/api/v1/telecom/call-sessions/:id/recording", async (req, res) => {
+    const user = await requireAuth(req, res);
+    if (!user) return;
+    const result = await callSessions.getSessionDetail(Number(req.params.id), user);
+    if (!result.ok) return res.status(result.status).json({ error: result.error, code: result.code });
+    const session: any = result.session;
+    const recordingId = String(session.providerRecordingId || "");
+    if (!recordingId) return res.status(404).json({ error: "No recording for this call", code: "NO_RECORDING" });
+    try {
+      const rec = await telnyx.getRecording(recordingId);
+      const url = rec.recordingUrls?.mp3 || (rec.recordingUrls ? Object.values(rec.recordingUrls)[0] : null);
+      if (!url) return res.status(404).json({ error: "Recording not yet available", code: "RECORDING_PENDING" });
+      return res.redirect(url);
+    } catch (e: any) {
+      return res.status(502).json({ error: String(e?.message || e), code: "RECORDING_FETCH_FAILED" });
+    }
   });
 
   reg("get", "/api/v1/telecom/call-sessions/:id"); app.get("/api/v1/telecom/call-sessions/:id", async (req, res) => {
@@ -9688,6 +11399,10 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
       disposition: String(req.body?.disposition || ""),
       note: req.body?.note ? String(req.body.note) : undefined,
       confidence: req.body?.confidence ? String(req.body.confidence) : undefined,
+      // Buyer-session extras: drive pipeline next actions and interest level.
+      nextAction: req.body?.nextAction ? String(req.body.nextAction) : undefined,
+      nextActionAt: req.body?.nextActionAt ? String(req.body.nextActionAt) : undefined,
+      interestLevel: req.body?.interestLevel ? String(req.body.interestLevel) : undefined,
     });
     if (!result.ok) return res.status(result.status).json({ error: result.error, code: result.code });
     res.json(result);
@@ -9707,6 +11422,27 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
     const result = await callSessions.scheduleCallback(Number(req.params.id), user.id, { dueAt: String(req.body?.dueAt || ""), note: req.body?.note ? String(req.body.note) : undefined });
     if (!result.ok) return res.status(result.status).json({ error: result.error, code: result.code });
     res.json(result);
+  });
+
+  reg("post", "/api/v1/telecom/call-sessions/:id/dtmf"); app.post("/api/v1/telecom/call-sessions/:id/dtmf", async (req, res) => {
+    const user = await requireAuth(req, res);
+    if (!user) return;
+    const result = await callSessions.sendSessionDtmf(Number(req.params.id), user.id, String(req.body?.digits || ""));
+    if (!result.ok) return res.status(result.status).json({ error: result.error, code: result.code });
+    res.json(result);
+  });
+
+  // Stale-session watchdog sweep — admin-only, also safe to call from a cron.
+  reg("post", "/api/v1/telecom/call-sessions/sweep"); app.post("/api/v1/telecom/call-sessions/sweep", async (req, res) => {
+    const user = await requireAuth(req, res);
+    if (!user) return;
+    if (!(user.isSuperAdmin || String(user.role || "").trim().toLowerCase() === "admin")) {
+      return res.status(403).json({ error: "Only admins can run the sweep", code: "ADMIN_REQUIRED" });
+    }
+    const maxAgeSecs = req.body?.maxAgeSecs ? Number(req.body.maxAgeSecs) : undefined;
+    const limit = req.body?.limit ? Number(req.body.limit) : undefined;
+    const result = await callSessions.sweepStaleCallSessions({ maxAgeSecs, limit });
+    res.json({ ok: true, ...result });
   });
 
 
@@ -9948,8 +11684,10 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
       const authCtx = await requireAuth(req, res);
       if (!authCtx) return;
       const id = parseInt(req.params.id);
-      const property = await storage.getPropertyById(id);
+      const property = await storage.getPropertyById(id) as any;
       if (!property) return res.status(404).json({ message: "Property not found" });
+      // P0 fix (audit IDOR): non-managers can only read properties they own.
+      if (!canAccessOwnedRecord(authCtx, property)) return res.status(403).json({ message: "Forbidden" });
       let lead: any = null;
       if (property.sourceLeadId) {
         try {
@@ -10089,6 +11827,134 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
       if (!authCtx) return;
       await storage.deleteLoi(parseInt(req.params.id, 10));
       res.json({ message: "LOI deleted" });
+    } catch (error: any) {
+      res.status(500).json({ message: error.message });
+    }
+  });
+
+  // ── LOI PDF Generation ─────────────────────────────────────────────
+  reg("get", "/api/lois/:id/pdf"); app.get("/api/lois/:id/pdf", async (req, res) => {
+    try {
+      const authCtx = await requireAuth(req, res);
+      if (!authCtx) return;
+      const loi = await storage.getLoiById(parseInt(req.params.id, 10));
+      if (!loi) return res.status(404).json({ message: "LOI not found" });
+
+      const { generateLoiPdf } = await import("./loi/pdf-generator.js");
+
+      // Get property address
+      let propertyAddress = `Property #${loi.propertyId}`;
+      try {
+        const prop = await storage.getPropertyById?.(loi.propertyId);
+        if (prop) propertyAddress = prop.address || propertyAddress;
+      } catch {}
+
+      const pdfBytes = await generateLoiPdf({
+        buyerName: loi.buyerName,
+        sellerName: loi.sellerName,
+        propertyAddress,
+        offerAmount: Number(loi.offerAmount),
+        earnestMoney: loi.earnestMoney ? Number(loi.earnestMoney) : null,
+        closingDate: loi.closingDate ? new Date(loi.closingDate).toISOString() : null,
+        contingencies: loi.contingencies || [],
+        specialTerms: loi.specialTerms || null,
+        expiresAt: loi.expiresAt ? new Date(loi.expiresAt).toISOString() : null,
+        createdAt: loi.createdAt ? new Date(loi.createdAt).toISOString() : null,
+      });
+
+      res.setHeader("Content-Type", "application/pdf");
+      res.setHeader("Content-Disposition", `attachment; filename="LOI-${loi.id}.pdf"`);
+      res.setHeader("Content-Length", pdfBytes.length);
+      res.send(Buffer.from(pdfBytes));
+    } catch (error: any) {
+      res.status(500).json({ message: error.message });
+    }
+  });
+
+  // ── LOI → E-sign Bridge ────────────────────────────────────────────
+  // Creates a v2 e-sign envelope from an LOI and links it back.
+  reg("post", "/api/lois/:id/send-for-signature"); app.post("/api/lois/:id/send-for-signature", async (req, res) => {
+    try {
+      const authCtx = await requireAuth(req, res);
+      if (!authCtx) return;
+      const userId = (authCtx as any).id || (authCtx as any).userId;
+
+      const loiId = parseInt(req.params.id, 10);
+      const loi = await storage.getLoiById(loiId);
+      if (!loi) return res.status(404).json({ message: "LOI not found" });
+      if ((loi as any).envelopeId) {
+        return res.status(400).json({ message: "LOI already sent for signature", envelopeId: (loi as any).envelopeId });
+      }
+
+      const { signers, signingMode, expiresInDays } = req.body || {};
+      if (!signers || !Array.isArray(signers) || signers.length === 0) {
+        return res.status(400).json({ message: "At least one signer (name + email) is required" });
+      }
+
+      // Find the LOI template
+      const { db } = await import("./db.js");
+      const { contractTemplates } = await import("./shared-schema.js");
+      const { eq } = await import("drizzle-orm");
+      const [template] = await db.select().from(contractTemplates)
+        .where(eq(contractTemplates.name, "Letter of Intent (LOI)"))
+        .limit(1);
+      if (!template) {
+        return res.status(500).json({ message: "LOI template not found. Run migration 0095." });
+      }
+
+      // Get property address
+      let propertyAddress = `Property #${loi.propertyId}`;
+      try {
+        const prop = await (storage as any).getPropertyById?.(loi.propertyId);
+        if (prop) propertyAddress = prop.address || propertyAddress;
+      } catch {}
+
+      const fmtMoney = (n: any) => n == null ? "—" :
+        new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 0 }).format(Number(n));
+      const fmtDate = (d: any) => { try { return new Date(d).toLocaleDateString("en-US", { year: "numeric", month: "long", day: "numeric" }); } catch { return "—"; } };
+
+      // Create v2 envelope from the LOI template
+      const { createEnvelopeFromTemplate } = await import("./esign/envelopes.js");
+      const envelope = await createEnvelopeFromTemplate({
+        templateId: template.id,
+        title: `LOI - ${propertyAddress}`,
+        mergeData: {
+          buyerName: loi.buyerName,
+          sellerName: loi.sellerName,
+          propertyAddress,
+          offerAmount: fmtMoney(loi.offerAmount),
+          earnestMoney: fmtMoney(loi.earnestMoney),
+          closingDate: loi.closingDate ? fmtDate(loi.closingDate) : "—",
+          expiresAt: (loi as any).expiresAt ? fmtDate((loi as any).expiresAt) : "—",
+          contingencies: (loi.contingencies || []).map((c: string) => `<li>${c}</li>`).join(""),
+          specialTerms: loi.specialTerms || "None specified.",
+          date: fmtDate(loi.createdAt),
+          propertyId: loi.propertyId,
+        },
+        signers,
+        signingMode: signingMode || "sequential",
+        expiresInDays: expiresInDays || 14,
+      }, userId);
+
+      // Link envelope back to LOI
+      await storage.updateLoi(loiId, { envelopeId: (envelope as any).id || (envelope as any).envelope?.id, status: "sent" } as any);
+
+      res.status(201).json({ envelope, loiId });
+    } catch (error: any) {
+      res.status(500).json({ message: error.message });
+    }
+  });
+
+  // ── Get LOIs for an opportunity/deal ───────────────────────────────
+  reg("get", "/api/opportunities/:id/lois"); app.get("/api/opportunities/:id/lois", async (req, res) => {
+    try {
+      const authCtx = await requireAuth(req, res);
+      if (!authCtx) return;
+      const { db } = await import("./db.js");
+      const { lois } = await import("./shared-schema.js");
+      const { eq } = await import("drizzle-orm");
+      const items = await db.select().from(lois).where(eq(lois.opportunityId, parseInt(req.params.id, 10)));
+      res.json(items);
     } catch (error: any) {
       res.status(500).json({ message: error.message });
     }
@@ -10354,6 +12220,25 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
           createdBy: user.id,
         } as any);
         documentId = doc.id;
+        // Ticket 18: register signed legal doc as immutable in durable storage registry.
+        try {
+          const { getStorageProvider } = await import("./storage/provider.js");
+          const sp = getStorageProvider();
+          await storage.createStoredFile({
+            originalName: String(file.originalname || "signed-copy"),
+            storageKey,
+            bucket: sp.bucket,
+            sizeBytes: typeof file.size === "number" ? file.size : buf.length,
+            mimeType: String(file.mimetype || "application/pdf"),
+            checksumSha256: sha,
+            entityType: "contract",
+            entityId: String(contract.id),
+            isImmutable: true,
+            sourceKind: "upload",
+            sourceRef: `contract:${contract.id}`,
+            uploadedBy: user.id,
+          } as any);
+        } catch { /* registry table may not exist yet */ }
       }
       // M51: uploading a signed copy means the contract was signed — never
       // regress an executed contract back to signed, and stamp signedAt when
@@ -10848,7 +12733,7 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
         const subject = `Signature requested: ${String(doc.title || "Document")}`;
         const text = `You have a document to sign.\n\n${signerUrl}\n\nThis link expires on ${expiresAt.toISOString()}.`;
         const html = `<p>You have a document to sign.</p><p><a href="${signerUrl}">${signerUrl}</a></p><p>This link expires on ${expiresAt.toISOString()}.</p>`;
-        await sendResendEmail({ to: payload.signerEmail, subject, text, html });
+        await sendEmail({ to: payload.signerEmail, subject, text, html });
         emailSent = true;
       } catch (e: any) {
         emailError = String(e?.message || e);
@@ -11261,6 +13146,37 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
     } catch (error: any) {
       if (mergeFieldsErrorResponse(res, error)) return;
       res.status(400).json({ message: error.message });
+    }
+  });
+  // ── Contract Template PDF ──────────────────────────────────────────
+  // Renders a contract template as a professional PDF (not raw HTML).
+  reg("post", "/api/contract-templates/:id/pdf"); app.post("/api/contract-templates/:id/pdf", async (req, res) => {
+    try {
+      const authCtx = await requireAuth(req, res);
+      if (!authCtx) return;
+      const template = await storage.getContractTemplateById(parseInt(req.params.id));
+      if (!template) return res.status(404).json({ message: "Template not found" });
+      const { propertyId, buyerId, sellerContactId, leadId, mergeData: overrideData } = req.body || {};
+      const [property, buyer, seller, lead] = await Promise.all([
+        propertyId ? storage.getPropertyById(parseInt(propertyId)) : null,
+        buyerId ? storage.getBuyerById(parseInt(buyerId)) : null,
+        sellerContactId ? storage.getContactById(parseInt(sellerContactId)) : null,
+        leadId ? storage.getLeadById(parseInt(leadId)) : null,
+      ]);
+      const mergeData = { ...buildMergeData({ property: property || undefined, buyer: buyer || undefined, seller: seller || undefined, lead: lead || undefined }), ...(overrideData || {}) };
+      const content = applyTemplateToContract({}, template, mergeData);
+
+      const { renderContractHtmlToPdf, toPrintableHtml } = await import("./esign/pdf.js");
+      const html = toPrintableHtml(template.name || "Contract", content);
+      const pdfBytes = await renderContractHtmlToPdf(html);
+
+      const safeName = String(template.name || "contract").replace(/[^a-z0-9]+/gi, "-").toLowerCase();
+      res.setHeader("Content-Type", "application/pdf");
+      res.setHeader("Content-Disposition", `attachment; filename="${safeName}.pdf"`);
+      res.setHeader("Content-Length", pdfBytes.length);
+      res.send(Buffer.from(pdfBytes));
+    } catch (error: any) {
+      res.status(500).json({ message: error.message });
     }
   });
   reg("post", "/api/contract-templates/:id/preview"); app.post("/api/contract-templates/:id/preview", async (req, res) => {
@@ -12277,9 +14193,24 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
     try {
       const actor = await requireAuth(req, res);
       if (!actor) return;
-      const validated = insertUserSchema.parse(req.body);
+      const validated = insertUserSchema.parse(req.body) as any;
+      // P0 fix: only admins/managers may set privileged fields on user creation.
+      // A non-privileged actor creating a user with role:"admin" was a privilege escalation.
+      if (!isManagerUser(actor)) {
+        delete validated.role;
+        delete validated.isSuperAdmin;
+      }
+      // Never accept a raw passwordHash from the client — hash the plaintext password.
+      if (validated.password && !validated.passwordHash) {
+        validated.passwordHash = await bcrypt.hash(String(validated.password), 12);
+        delete validated.password;
+      } else {
+        delete validated.passwordHash;
+        delete validated.password;
+      }
       const user = await storage.createUser(validated);
-      res.status(201).json(user);
+      const { passwordHash, ...safe } = user as any;
+      res.status(201).json(safe);
     } catch (error: any) {
       res.status(400).json({ message: error.message });
     }
@@ -12323,7 +14254,21 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
       if (!actor) return;
       const targetId = parseInt(req.params.id);
       if (!isSameUserOrAdmin(actor, targetId)) return res.status(403).json({ message: "Forbidden" });
-      const partial = insertUserSchema.partial().parse(req.body);
+      const partial = insertUserSchema.partial().parse(req.body) as any;
+      // P0 fix: non-privileged users may only edit their own non-privileged fields.
+      // Previously a user could PATCH themselves with role:"admin" / isSuperAdmin:true
+      // / passwordHash:"..." and escalate or hijack credentials.
+      if (!isManagerUser(actor)) {
+        delete partial.role;
+        delete partial.isSuperAdmin;
+        delete partial.passwordHash;
+        delete partial.password;
+      } else if (Number(actor.id) === targetId) {
+        // Even admins cannot change their own role/hash via this generic endpoint —
+        // use the dedicated password-change and admin-management flows.
+        delete partial.passwordHash;
+        delete partial.password;
+      }
       const user = await storage.updateUser(targetId, partial);
       // updateUser returns the full row (RETURNING *); strip password + multi-MB
       // payload columns from the response.
@@ -12553,29 +14498,11 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
       res.status(500).json({ message: error.message });
     }
   });
-  const defaultPipelineColumnsByEntityType: Record<string, Array<{ value: string; label: string }>> = {
-    lead: [
-      { value: "new", label: "New" },
-      { value: "contacted", label: "Contacted" },
-      { value: "qualified", label: "Qualified" },
-      { value: "negotiation", label: "Negotiation" },
-      { value: "under_contract", label: "Under Contract" },
-      { value: "closed", label: "Closed" },
-      { value: "lost", label: "Lost" },
-    ],
-    opportunity: [
-      { value: "lead", label: "Lead" },
-      { value: "contacted", label: "Contacted" },
-      { value: "negotiating", label: "Negotiating" },
-      { value: "under_contract", label: "Under Contract" },
-      { value: "in_disposition", label: "In Disposition" },
-      { value: "reserved", label: "Reserved" },
-      { value: "sold", label: "Sold" },
-      { value: "closed", label: "Closed" },
-      { value: "dead", label: "Dead" },
-      { value: "voided", label: "Voided" },
-    ],
-  };
+  // Ticket 7: the canonical default lives in shared/pipeline-stages.ts. Always
+  // returning a real default means a lead/opportunity board is never empty just
+  // because a user has not customized their columns ("columns not configured").
+  const defaultPipelineColumnsByEntityType: Record<string, Array<{ value: string; label: string }>> =
+    DEFAULT_PIPELINE_COLUMNS;
   // ===================== DOCUMENTATION (playbook / knowledge base) =====================
   // Read: any authenticated team member. Write: admins only. First GET on a
   // team seeds the OceanLuxe Sales Playbook once (idempotent, never overwrites).
@@ -12767,7 +14694,10 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
       let parsed: any = defaults;
       try {
         const json = JSON.parse(row.columns);
-        if (Array.isArray(json)) parsed = json;
+        // Ticket 7: normalize stored config to canonical stage ids; drop unknowns
+        // and fall back to the safe default if nothing canonical remains.
+        const { columns: canonical } = validatePipelineColumns(entityType as any, json);
+        if (canonical.length) parsed = canonical;
       } catch {}
       res.json({ entityType, columns: parsed });
     } catch (error: any) {
@@ -12783,9 +14713,17 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
       if (!defaults) return res.status(400).json({ message: "Invalid entityType" });
       const columns = req.body?.columns;
       if (!Array.isArray(columns) || !columns.length) return res.status(400).json({ message: "Invalid columns" });
-      const cleaned = columns
-        .map((c: any) => ({ value: String(c?.value || "").trim(), label: String(c?.label || "").trim() }))
-        .filter((c: any) => c.value && c.label);
+      // Ticket 7: validate against the canonical taxonomy. Known legacy aliases
+      // are normalized; genuinely unknown stages are rejected (never persisted),
+      // so the board cannot drift into a vocabulary nothing else understands.
+      const { columns: cleaned, rejected } = validatePipelineColumns(entityType as any, columns);
+      if (rejected.length) {
+        return res.status(400).json({
+          message: "Unknown pipeline stage(s)",
+          rejected,
+          allowed: defaults.map((c) => c.value),
+        });
+      }
       if (!cleaned.length) return res.status(400).json({ message: "Invalid columns" });
       const updated = await storage.upsertPipelineConfig(userId, entityType, JSON.stringify(cleaned));
       let parsed: any = cleaned;
@@ -12799,6 +14737,116 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
     }
   });
   // GLOBAL ACTIVITY ENDPOINT
+  // TEAM PULSE — simplified daily standup for the Team page (/team).
+  // Answers "who's in the mix and what got done?" with per-person digests
+  // instead of the noisy per-event feed the audit flagged. Aggregates the
+  // global activity log into buckets; quiet teammates come from the roster.
+  reg("get", "/api/team-pulse"); app.get("/api/team-pulse", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      const hoursRaw = req.query.hours ? parseInt(String(req.query.hours), 10) : 24;
+      const hours = Number.isFinite(hoursRaw) ? Math.min(Math.max(hoursRaw, 1), 24 * 30) : 24;
+      const since = new Date(Date.now() - hours * 60 * 60 * 1000);
+
+      const rows = await storage.getTeamPulseWindow(hours);
+
+      // Bucket each normalized action into the five digest categories.
+      const bucketFor = (action: string): string | null => {
+        const a = String(action || "").toLowerCase();
+        if (a.includes("lead")) return "leads";
+        if (a.includes("task") || a.includes("followup")) return "tasks";
+        if (a.includes("call") || a.includes("sms") || a.includes("telephony") || a.includes("voicemail")) return "calls";
+        if (a.includes("contract") || a.includes("offer") || a.includes("deal")) return "contracts";
+        return null;
+      };
+
+      const byUser = new Map<number, { counts: Record<string, number>; total: number; lastMs: number }>();
+      for (const row of rows) {
+        const uid = Number(row.userId);
+        if (!Number.isFinite(uid) || uid === 0) continue;
+        const entry = byUser.get(uid) || { counts: { leads: 0, tasks: 0, calls: 0, contracts: 0 }, total: 0, lastMs: 0 };
+        const count = Number(row.count) || 0;
+        const bucket = bucketFor(String(row.action || ""));
+        if (bucket) entry.counts[bucket] += count;
+        entry.total += count;
+        const lastMs = row.lastAt ? new Date(row.lastAt as any).getTime() : 0;
+        if (Number.isFinite(lastMs) && lastMs > entry.lastMs) entry.lastMs = lastMs;
+        byUser.set(uid, entry);
+      }
+
+      // Roster drives who appears — active teammates get a card (busy or quiet);
+      // anyone with activity but off the roster still shows as a ghost row.
+      const allUsers = await storage.getUsers(500);
+      const activeUsers = allUsers.filter((u: any) => u && u.isActive !== false);
+      const rosterIds = new Set(activeUsers.map((u: any) => Number(u.id)));
+
+      const toCard = (u: any, entry?: { counts: Record<string, number>; total: number; lastMs: number }) => ({
+        userId: Number(u.id),
+        firstName: u.firstName || null,
+        lastName: u.lastName || null,
+        email: u.email || null,
+        hasProfilePicture: !!u.profilePicture,
+        avatarUrl: u.avatarUrl || null,
+        isActiveTeammate: rosterIds.has(Number(u.id)),
+        counts: entry ? entry.counts : { leads: 0, tasks: 0, calls: 0, contracts: 0 },
+        total: entry ? entry.total : 0,
+        lastActiveAt: entry && entry.lastMs > 0 ? new Date(entry.lastMs).toISOString() : null,
+      });
+
+      const active = activeUsers
+        .filter((u: any) => byUser.has(Number(u.id)))
+        .map((u: any) => toCard(u, byUser.get(Number(u.id))))
+        .sort((a: any, b: any) => (b.lastActiveAt || "").localeCompare(a.lastActiveAt || ""));
+
+      const quiet = activeUsers
+        .filter((u: any) => !byUser.has(Number(u.id)))
+        .map((u: any) => toCard(u));
+
+      // Orphan activity (user off roster / removed account) kept visible so
+      // audit-flagged ghost accounts surface instead of disappearing.
+      const orphans: any[] = [];
+      for (const [uid, entry] of byUser) {
+        if (!rosterIds.has(uid)) {
+          const u = allUsers.find((x: any) => Number(x?.id) === uid);
+          orphans.push(toCard(u || { id: uid, email: null }, entry));
+        }
+      }
+
+      const highlights = await db
+        .select({
+          id: globalActivityLogs.id,
+          userId: globalActivityLogs.userId,
+          action: globalActivityLogs.action,
+          description: globalActivityLogs.description,
+          createdAt: globalActivityLogs.createdAt,
+        })
+        .from(globalActivityLogs)
+        .where(gte(globalActivityLogs.createdAt, since))
+        .orderBy(desc(globalActivityLogs.createdAt))
+        .limit(300);
+
+      // Same 15-minute dedupe window the dashboard feed uses.
+      const windowMs = 15 * 60 * 1000;
+      const grouped: any[] = [];
+      for (const h of highlights) {
+        const last = grouped[grouped.length - 1];
+        const ms = h.createdAt ? new Date(h.createdAt as any).getTime() : 0;
+        const key = `${h.userId}|${h.action}|${h.description || ""}`;
+        if (last && last.__key === key && Number.isFinite(last.__ms) && Number.isFinite(ms) && last.__ms - ms <= windowMs) {
+          last.groupCount += 1;
+          continue;
+        }
+        grouped.push({ ...h, groupCount: 1, __key: key, __ms: ms });
+      }
+      const highlightRows = grouped.slice(0, 8).map(({ __key, __ms, ...rest }: any) => rest);
+
+      res.json({ since: since.toISOString(), hours, totalActive: active.length, totalTeammates: activeUsers.length, active, quiet, orphans, highlights: highlightRows });
+    } catch (error: any) {
+      res.status(500).json({ message: error.message });
+    }
+  });
+
   reg("get", "/api/activity"); app.get("/api/activity", async (req, res) => {
     try {
       const authCtx = await requireAuth(req, res);
@@ -13522,6 +15570,178 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
       res.status(400).json({ message: error.message });
     }
   });
+
+  // ── SMS INBOX (Telnyx) ──────────────────────────────────────────────
+  // Lists SMS conversation threads grouped by phone number, most recent first.
+  reg("get", "/api/sms/conversations"); app.get("/api/sms/conversations", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      const limit = Math.min(parseInt(String(req.query.limit || "50"), 10) || 50, 200);
+      // Group by the "other party" number: for inbound it's from_number, for outbound it's to_number.
+      const result = await pool.query(
+        `WITH ranked AS (
+           SELECT *,
+             CASE WHEN direction = 'inbound' THEN from_number ELSE to_number END AS peer,
+             ROW_NUMBER() OVER (
+               PARTITION BY CASE WHEN direction = 'inbound' THEN from_number ELSE to_number END
+               ORDER BY created_at DESC
+             ) AS rn
+           FROM crm_sms_messages
+         ),
+         latest AS (SELECT * FROM ranked WHERE rn = 1),
+         counts AS (
+           SELECT CASE WHEN direction = 'inbound' THEN from_number ELSE to_number END AS peer,
+                  COUNT(*) AS total,
+                  COUNT(*) FILTER (WHERE direction = 'inbound') AS inbound_count
+           FROM crm_sms_messages GROUP BY 1
+         )
+         SELECT l.peer AS phone, l.direction, l.body AS last_body, l.created_at AS last_at,
+                l.lead_id, l.buyer_id, c.total AS message_count, c.inbound_count,
+                ld.owner_name AS lead_name
+         FROM latest l
+         LEFT JOIN counts c ON c.peer = l.peer
+         LEFT JOIN leads ld ON ld.id = l.lead_id
+         ORDER BY l.created_at DESC
+         LIMIT $1`,
+        [limit],
+      );
+      res.json(result.rows || []);
+    } catch (error: any) {
+      res.status(500).json({ message: error.message });
+    }
+  });
+
+  // Messages for one conversation (by peer phone number).
+  reg("get", "/api/sms/conversations/:phone/messages"); app.get("/api/sms/conversations/:phone/messages", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      const phone = String(req.params.phone || "").replace(/\D/g, "").slice(-10);
+      if (phone.length < 7) return res.status(400).json({ message: "Invalid phone number" });
+      const limit = Math.min(parseInt(String(req.query.limit || "100"), 10) || 100, 500);
+      const result = await pool.query(
+        `SELECT id, direction, from_number, to_number, body, status, created_at, lead_id, buyer_id
+         FROM crm_sms_messages
+         WHERE regexp_replace(from_number, '\\D', '', 'g') LIKE '%' || $1
+            OR regexp_replace(to_number, '\\D', '', 'g') LIKE '%' || $1
+         ORDER BY created_at ASC
+         LIMIT $2`,
+        [phone, limit],
+      );
+      res.json(result.rows || []);
+    } catch (error: any) {
+      res.status(500).json({ message: error.message });
+    }
+  });
+
+  // Send an SMS via Telnyx.
+  reg("post", "/api/sms/send"); app.post("/api/sms/send", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      const to = String(req.body?.to || "").trim();
+      const body = String(req.body?.body || "").trim();
+      if (!to || !body) return res.status(400).json({ message: "to and body are required" });
+      if (body.length > 1600) return res.status(400).json({ message: "Message too long" });
+
+      const fromNumber = String(process.env.TELNYX_DEFAULT_FROM_NUMBER || "").trim();
+      const result = await telnyx.sendSms({ to, body });
+      const providerMessageId = result?.messageId || null;
+
+      // Persist outbound message immediately with "sending" status, then update
+      // to "sent" once Telnyx accepts it. Delivery receipts via webhook update
+      // to "delivered"/"failed".
+      let savedId: number | null = null;
+      try {
+        // Match to lead by phone
+        let leadId: number | null = null;
+        const toDigits = to.replace(/\D/g, "");
+        if (toDigits.length >= 7) {
+          const last10 = toDigits.slice(-10);
+          const lr: any = await pool.query(
+            "SELECT id FROM leads WHERE regexp_replace(COALESCE(owner_phone, ''), '\\D', '', 'g') LIKE $1 ORDER BY id DESC LIMIT 1",
+            [`%${last10}`],
+          );
+          if (lr.rows?.[0]?.id) leadId = Number(lr.rows[0].id);
+        }
+        const ins: any = await pool.query(
+          `INSERT INTO crm_sms_messages
+             (user_id, lead_id, direction, from_number, to_number, body, status, provider_message_id, metadata, created_at)
+           VALUES ($1, $2, 'outbound', $3, $4, $5, 'sent', $6, $7, NOW())
+           RETURNING id`,
+          [
+            user.id,
+            leadId,
+            fromNumber,
+            to,
+            body,
+            providerMessageId,
+            JSON.stringify({ sentBy: user.id, sentAt: new Date().toISOString() }),
+          ],
+        );
+        savedId = ins.rows?.[0]?.id ?? null;
+      } catch (e) {
+        console.error("Failed to persist outbound SMS:", e);
+      }
+
+      res.json({ ok: true, providerMessageId, id: savedId, status: "sent" });
+    } catch (error: any) {
+      res.status(400).json({ message: error.message });
+    }
+  });
+
+  // Poll Telnyx for new inbound SMS (fallback when webhooks aren't delivering).
+  // Call periodically or via cron. Returns count of new messages ingested.
+  reg("post", "/api/sms/poll-inbound"); app.post("/api/sms/poll-inbound", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      const { telnyx } = await import("./services/telecom/telnyx-client.js");
+      // Only poll messages from the last 15 minutes to avoid duplicates
+      const since = new Date(Date.now() - 15 * 60 * 1000).toISOString();
+      const messages = await telnyx.listInboundMessages(since, 50);
+      let ingested = 0;
+      for (const m of messages) {
+        if (!m.id) continue;
+        try {
+          const existing: any = await pool.query(
+            `SELECT 1 FROM crm_sms_messages WHERE provider_message_id = $1 LIMIT 1`,
+            [m.id],
+          );
+          if (existing.rows?.length) continue;
+          // Match to lead
+          let leadId: number | null = null;
+          const fromDigits = m.from.replace(/\D/g, "");
+          if (fromDigits.length >= 7) {
+            const lr: any = await pool.query(
+              "SELECT id FROM leads WHERE regexp_replace(COALESCE(owner_phone, ''), '\\D', '', 'g') LIKE $1 ORDER BY id DESC LIMIT 1",
+              [`%${fromDigits.slice(-10)}`],
+            );
+            if (lr.rows?.[0]?.id) leadId = Number(lr.rows[0].id);
+          }
+          await pool.query(
+            `INSERT INTO crm_sms_messages
+               (user_id, lead_id, direction, from_number, to_number, body, status, provider_message_id, metadata, created_at)
+             VALUES (0, $1, 'inbound', $2, $3, $4, 'received', $5, $6, NOW())`,
+            [leadId, m.from, m.to, m.body, m.id, JSON.stringify({ polled: true, receivedAt: m.receivedAt })],
+          );
+          ingested++;
+        } catch (e) {
+          console.error("Poll ingest failed for", m.id, e);
+        }
+      }
+      // Update webhook health marker so UI reflects polling is active
+      if (ingested > 0) {
+        try {
+          await storage.setAppSetting("TELNYX_LAST_POLL_AT", new Date().toISOString());
+        } catch {}
+      }
+      res.json({ ok: true, checked: messages.length, ingested });
+    } catch (error: any) {
+      res.status(500).json({ message: error.message });
+    }
+  });
   // CALENDAR EVENTS (internal meetings)
   reg("get", "/api/calendar-events"); app.get("/api/calendar-events", async (req, res) => {
     try {
@@ -13646,6 +15866,62 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
     return Number(task?.createdBy) === Number(user?.id) || Number(task?.assignedToUserId) === Number(user?.id);
   }
   // TASKS ENDPOINTS
+  // ── Notifications + speed-to-lead (0098) ──────────────────────────────────
+  reg("get", "/api/notifications"); app.get("/api/notifications", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      const { getUnreadNotifications, getUnreadCount } = await import("./services/notifications/speedToLead.js");
+      const [items, unreadCount] = await Promise.all([
+        getUnreadNotifications(user.id, 20),
+        getUnreadCount(user.id),
+      ]);
+      res.json({ items, unreadCount });
+    } catch (error: any) {
+      res.status(500).json({ message: error.message });
+    }
+  });
+  reg("post", "/api/notifications/:id/read"); app.post("/api/notifications/:id/read", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      const { markNotificationRead } = await import("./services/notifications/speedToLead.js");
+      await markNotificationRead(user.id, parseInt(req.params.id));
+      res.json({ ok: true });
+    } catch (error: any) {
+      res.status(500).json({ message: error.message });
+    }
+  });
+  reg("post", "/api/notifications/read-all"); app.post("/api/notifications/read-all", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      const { markAllNotificationsRead } = await import("./services/notifications/speedToLead.js");
+      await markAllNotificationsRead(user.id);
+      res.json({ ok: true });
+    } catch (error: any) {
+      res.status(500).json({ message: error.message });
+    }
+  });
+  reg("get", "/api/speed-to-lead/stats"); app.get("/api/speed-to-lead/stats", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      const { getSpeedToLeadStats } = await import("./services/notifications/speedToLead.js");
+      const teamId = await getOrInitActiveTeamId(req, user.id);
+      let memberIds: number[] = [user.id];
+      try {
+        if (teamId) {
+          const members: any = await storage.getTeamMembers(teamId);
+          memberIds = (members || []).map((m: any) => Number(m.userId)).filter(Number.isFinite);
+        }
+      } catch {}
+      const stats = await getSpeedToLeadStats(memberIds);
+      res.json(stats);
+    } catch (error: any) {
+      res.status(500).json({ message: error.message });
+    }
+  });
   reg("get", "/api/tasks"); app.get("/api/tasks", async (req, res) => {
     try {
       const user = await requireAuth(req, res);
@@ -13769,6 +16045,298 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
       res.status(500).json({ message: error.message });
     }
   });
+
+  // ============ TICKET 13: Task triage + SLA enforcement ============
+  // Helper: subquery of quarantined (entityType, entityId) pairs to exclude from workload.
+  function quarantinedTaskExclusion() {
+    // Returns a SQL fragment: tasks whose (related_entity_type, related_entity_id)
+    // is NOT in the quarantined_records table (active quarantines only).
+    return sql`NOT EXISTS (
+      SELECT 1 FROM quarantined_records qr
+      WHERE qr.status = 'quarantined'
+        AND qr.entity_type = ${tasks.relatedEntityType}
+        AND qr.entity_id = ${tasks.relatedEntityId}
+        AND ${tasks.relatedEntityType} IS NOT NULL
+        AND ${tasks.relatedEntityId} IS NOT NULL
+    )`;
+  }
+
+  reg("get", "/api/tasks/overdue"); app.get("/api/tasks/overdue", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      const schema = z.object({
+        assignedToUserId: z.coerce.number().int().positive().optional(),
+        type: z.string().trim().min(1).optional(),
+        stage: z.string().trim().min(1).optional(),
+        minAgeDays: z.coerce.number().int().min(0).optional(),
+        maxAgeDays: z.coerce.number().int().min(0).optional(),
+        limit: z.coerce.number().int().min(1).max(500).optional(),
+        offset: z.coerce.number().int().min(0).optional(),
+      });
+      const q = schema.parse(req.query || {});
+      const now = new Date();
+      const whereParts: any[] = [
+        lt(tasks.dueAt, now),
+        ne(tasks.status, "completed"),
+        quarantinedTaskExclusion(),
+      ];
+      if (!isManagerUser(user)) {
+        whereParts.push(
+          or(eq(tasks.isPrivate, false), eq(tasks.createdBy, user.id), eq(tasks.assignedToUserId, user.id)),
+        );
+      }
+      if (typeof q.assignedToUserId === "number") whereParts.push(eq(tasks.assignedToUserId, q.assignedToUserId));
+      if (q.type) whereParts.push(eq(tasks.type, q.type));
+      if (q.stage) whereParts.push(eq(tasks.relatedEntityType, q.stage));
+      if (typeof q.minAgeDays === "number") {
+        whereParts.push(sql`${tasks.dueAt} < ${new Date(now.getTime() - q.minAgeDays * 86400000)}`);
+      }
+      if (typeof q.maxAgeDays === "number") {
+        whereParts.push(sql`${tasks.dueAt} >= ${new Date(now.getTime() - q.maxAgeDays * 86400000)}`);
+      }
+      const whereClause = and(...whereParts);
+      const limit = q.limit ?? 100;
+      const offset = q.offset ?? 0;
+      const items = await db.select().from(tasks).where(whereClause)
+        .orderBy(tasks.dueAt).limit(limit).offset(offset);
+      const countRows = await db.select({ count: sql<number>`count(*)::int` }).from(tasks).where(whereClause);
+      res.json({ items, total: Number((countRows as any)?.[0]?.count || 0) });
+    } catch (error: any) {
+      res.status(400).json({ message: error.message });
+    }
+  });
+
+  reg("post", "/api/tasks/bulk-triage"); app.post("/api/tasks/bulk-triage", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      const schema = z.object({
+        taskIds: z.array(z.coerce.number().int().positive()).min(1).max(200),
+        action: z.enum(["complete", "reschedule", "cancel", "merge", "archive"]),
+        reason: z.string().trim().min(3).max(2000),
+        newDueAt: z.coerce.date().optional(),
+        mergeIntoTaskId: z.coerce.number().int().positive().optional(),
+        preview: z.boolean().optional(),
+        confirm: z.boolean().optional(),
+      });
+      const body = schema.parse(req.body || {});
+
+      // Load tasks + permission check each one.
+      const targets: any[] = [];
+      for (const id of body.taskIds) {
+        const t = await storage.getTaskById(id);
+        if (!t) return res.status(404).json({ message: `Task ${id} not found` });
+        if (!canViewTask(user, t)) return res.status(404).json({ message: `Task ${id} not found` });
+        if (!canMutateTask(user, t)) return res.status(403).json({ message: `Forbidden on task ${id}` });
+        targets.push(t);
+      }
+
+      // Action-specific validation.
+      if (body.action === "reschedule" && !body.newDueAt) {
+        return res.status(400).json({ message: "newDueAt is required for reschedule" });
+      }
+      if (body.action === "merge" && !body.mergeIntoTaskId) {
+        return res.status(400).json({ message: "mergeIntoTaskId is required for merge" });
+      }
+
+      // Preview mode: return what WOULD happen without doing it.
+      if (body.preview && !body.confirm) {
+        return res.json({
+          preview: true,
+          action: body.action,
+          taskCount: targets.length,
+          tasks: targets.map((t) => ({ id: t.id, title: t.title, status: t.status, dueAt: t.dueAt })),
+          requiresReason: true,
+          requiresConfirm: true,
+        });
+      }
+      if (!body.confirm) {
+        return res.status(400).json({ message: "Confirmation required: set confirm=true after reviewing preview" });
+      }
+
+      // Execute: one audit event per task.
+      const results: any[] = [];
+      for (const t of targets) {
+        const oldStatus = t.status;
+        let newStatus = oldStatus;
+        const patch: any = { triageStatus: "triaged" };
+        if (body.action === "complete") { newStatus = "completed"; patch.status = "completed"; patch.completedAt = new Date(); }
+        else if (body.action === "cancel") { newStatus = "cancelled"; patch.status = "cancelled"; }
+        else if (body.action === "archive") { newStatus = "archived"; patch.status = "archived"; }
+        else if (body.action === "reschedule") { patch.dueAt = body.newDueAt; patch.reminderSentAt = null; patch.overdueAlertSentAt = null; }
+        else if (body.action === "merge") { newStatus = "merged"; patch.status = "merged"; }
+
+        // No conflicting open next-actions per lead: when completing/cancelling a task
+        // linked to a lead, clear stale next_action references handled by caller.
+        const updated = await storage.updateTask(t.id, patch);
+        await db.insert(taskAudit).values({
+          taskId: t.id,
+          action: `bulk_${body.action}`,
+          oldValue: oldStatus,
+          newValue: newStatus,
+          reason: body.reason,
+          performedBy: user.id,
+        });
+        results.push({ id: t.id, action: body.action, oldStatus, newStatus });
+      }
+      res.json({ ok: true, action: body.action, processed: results.length, results });
+    } catch (error: any) {
+      res.status(400).json({ message: error.message });
+    }
+  });
+
+  reg("get", "/api/tasks/sla-dashboard"); app.get("/api/tasks/sla-dashboard", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      const now = new Date();
+      const baseFilter = sql`${tasks.status} <> 'completed' AND ${tasks.dueAt} < ${now} AND ${quarantinedTaskExclusion()}`;
+      const visFilter = isManagerUser(user)
+        ? sql`TRUE`
+        : sql`(${tasks.isPrivate} = false OR ${tasks.createdBy} = ${user.id} OR ${tasks.assignedToUserId} = ${user.id})`;
+
+      const byAssignee = await db.select({
+        assignedToUserId: tasks.assignedToUserId,
+        count: sql<number>`count(*)::int`,
+      }).from(tasks).where(and(baseFilter, visFilter)).groupBy(tasks.assignedToUserId);
+
+      const byType = await db.select({
+        type: tasks.type,
+        count: sql<number>`count(*)::int`,
+      }).from(tasks).where(and(baseFilter, visFilter)).groupBy(tasks.type);
+
+      const byStage = await db.select({
+        stage: tasks.relatedEntityType,
+        count: sql<number>`count(*)::int`,
+      }).from(tasks).where(and(baseFilter, visFilter)).groupBy(tasks.relatedEntityType);
+
+      // Age buckets: 0-1d, 2-7d, 8-30d, 30d+
+      const ageBuckets = await db.select({
+        bucket: sql<string>`CASE
+          WHEN ${tasks.dueAt} >= ${new Date(now.getTime() - 86400000)} THEN '0-1d'
+          WHEN ${tasks.dueAt} >= ${new Date(now.getTime() - 7 * 86400000)} THEN '2-7d'
+          WHEN ${tasks.dueAt} >= ${new Date(now.getTime() - 30 * 86400000)} THEN '8-30d'
+          ELSE '30d+' END`,
+        count: sql<number>`count(*)::int`,
+      }).from(tasks).where(and(baseFilter, visFilter)).groupBy(sql`1`);
+
+      const totalRows = await db.select({ count: sql<number>`count(*)::int` }).from(tasks).where(and(baseFilter, visFilter));
+      res.json({
+        total: Number((totalRows as any)?.[0]?.count || 0),
+        byAssignee, byType, byStage, ageBuckets,
+        generatedAt: now.toISOString(),
+      });
+    } catch (error: any) {
+      res.status(500).json({ message: error.message });
+    }
+  });
+
+  reg("get", "/api/tasks/sla-rules"); app.get("/api/tasks/sla-rules", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      const rules = await db.select().from(taskSlaRules).orderBy(taskSlaRules.taskType);
+      res.json({ items: rules });
+    } catch (error: any) {
+      res.status(500).json({ message: error.message });
+    }
+  });
+
+  reg("post", "/api/tasks/sla-rules"); app.post("/api/tasks/sla-rules", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      if (!isManagerUser(user)) return res.status(403).json({ message: "Managers only" });
+      const parsed = insertTaskSlaRuleSchema.parse({ ...req.body, createdBy: user.id });
+      const rows = await db.insert(taskSlaRules).values(parsed as any).returning();
+      res.status(201).json(rows[0]);
+    } catch (error: any) {
+      res.status(400).json({ message: error.message });
+    }
+  });
+
+  reg("put", "/api/tasks/sla-rules/:id"); app.put("/api/tasks/sla-rules/:id", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      if (!isManagerUser(user)) return res.status(403).json({ message: "Managers only" });
+      const id = parseInt(req.params.id);
+      const patch = insertTaskSlaRuleSchema.partial().parse(req.body || {});
+      const rows = await db.update(taskSlaRules).set({ ...(patch as any), updatedAt: new Date() }).where(eq(taskSlaRules.id, id)).returning();
+      if (!rows.length) return res.status(404).json({ message: "Rule not found" });
+      res.json(rows[0]);
+    } catch (error: any) {
+      res.status(400).json({ message: error.message });
+    }
+  });
+
+  reg("delete", "/api/tasks/sla-rules/:id"); app.delete("/api/tasks/sla-rules/:id", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      if (!isManagerUser(user)) return res.status(403).json({ message: "Managers only" });
+      const id = parseInt(req.params.id);
+      await db.delete(taskSlaRules).where(eq(taskSlaRules.id, id));
+      res.json({ ok: true });
+    } catch (error: any) {
+      res.status(500).json({ message: error.message });
+    }
+  });
+
+  reg("post", "/api/tasks/check-sla"); app.post("/api/tasks/check-sla", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      if (!isManagerUser(user)) return res.status(403).json({ message: "Managers only" });
+      const now = new Date();
+      const rules = await db.select().from(taskSlaRules).where(eq(taskSlaRules.isActive, true));
+
+      let checked = 0, escalated = 0, slaSet = 0;
+      // Only tasks not already escalated and not completed, excluding quarantined.
+      const candidates = await db.select().from(tasks).where(and(
+        ne(tasks.status, "completed"),
+        isNull(tasks.escalatedAt),
+        quarantinedTaskExclusion(),
+      )).limit(500);
+
+      for (const t of candidates as any[]) {
+        checked++;
+        const rule = rules.find((r: any) => r.taskType === (t.type || "general"))
+          || rules.find((r: any) => r.taskType === "general");
+        if (!rule) continue;
+        // Compute SLA due from creation (or existing slaDueAt).
+        if (!t.slaDueAt) {
+          const slaDue = new Date(new Date(t.createdAt).getTime() + rule.slaHours * 3600000);
+          await db.update(tasks).set({ slaDueAt: slaDue }).where(eq(tasks.id, t.id));
+          slaSet++;
+          if (slaDue > now) continue;
+        } else if (new Date(t.slaDueAt) > now) {
+          continue;
+        }
+        // SLA breached and not yet escalated -> escalate once (no duplicates: escalatedAt gate).
+        const escalateTo = rule.escalationUserId || t.assignedToUserId;
+        await db.update(tasks).set({
+          escalatedAt: now,
+          escalatedToUserId: escalateTo,
+          triageStatus: "escalated",
+        }).where(eq(tasks.id, t.id));
+        await db.insert(taskAudit).values({
+          taskId: t.id,
+          action: "sla_escalated",
+          oldValue: t.status,
+          newValue: t.status,
+          reason: `SLA breached: ${rule.name} (${rule.slaHours}h)`,
+          performedBy: user.id,
+        });
+        escalated++;
+      }
+      res.json({ ok: true, checked, slaDueSet: slaSet, escalated });
+    } catch (error: any) {
+      res.status(500).json({ message: error.message });
+    }
+  });
+  // ============ END TICKET 13 ============
   async function listEntityTasks(req: any, res: any, entity: { type: string; id: number }) {
     const user = await requireAuth(req, res);
     if (!user) return null;
@@ -14305,8 +16873,13 @@ reg("post", "/api/buyer-offers/:id/counter"); app.post("/api/buyer-offers/:id/co
   // TIMESHEET ENTRIES ENDPOINTS
   reg("get", "/api/users/:userId/timesheet"); app.get("/api/users/:userId/timesheet", async (req, res) => {
     try {
+      // P0 fix: this endpoint had no auth — anyone could read any user's hours/pay.
+      const actor = await requireAuth(req, res);
+      if (!actor) return;
+      const targetUserId = parseInt(req.params.userId);
+      if (!isSameUserOrAdmin(actor, targetUserId)) return res.status(403).json({ message: "Forbidden" });
       const { limit, offset } = parseLimitOffset(req.query);
-      const entries = await storage.getTimesheetEntries(parseInt(req.params.userId), limit, offset);
+      const entries = await storage.getTimesheetEntries(targetUserId, limit, offset);
       res.json(entries);
     } catch (error: any) {
       res.status(500).json({ message: error.message });
@@ -14314,8 +16887,12 @@ reg("post", "/api/buyer-offers/:id/counter"); app.post("/api/buyer-offers/:id/co
   });
   reg("get", "/api/timesheet/:id"); app.get("/api/timesheet/:id", async (req, res) => {
     try {
-      const entry = await storage.getTimesheetEntryById(parseInt(req.params.id));
+      // P0 fix: this endpoint had no auth — anyone could read any timesheet entry.
+      const actor = await requireAuth(req, res);
+      if (!actor) return;
+      const entry = await storage.getTimesheetEntryById(parseInt(req.params.id)) as any;
       if (!entry) return res.status(404).json({ message: "Entry not found" });
+      if (!isSameUserOrAdmin(actor, Number(entry.userId))) return res.status(403).json({ message: "Forbidden" });
       res.json(entry);
     } catch (error: any) {
       res.status(500).json({ message: error.message });
@@ -14633,6 +17210,397 @@ reg("post", "/api/buyer-offers/:id/counter"); app.post("/api/buyer-offers/:id/co
       res.status(400).json({ message: error.message });
     }
   });
+  // TICKET 17 — BUYER QUALIFICATION WORKFLOW ENDPOINTS.
+  // NOTE: /api/buyers/review-queue, /api/buyers/deal-ready, and
+  // /api/buyers/qualification/dashboard MUST be registered before
+  // /api/buyers/:id so Express does not treat them as an :id.
+  const QUAL_STAGES = ["new", "contacted", "responded", "qualified", "deal_ready", "inactive"] as const;
+
+  reg("get", "/api/buyers/qualification/dashboard"); app.get("/api/buyers/qualification/dashboard", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      // Funnel counts by relationship stage (all non-test buyers).
+      const stageRows: any = await db.execute(sql`
+        SELECT q.relationship_stage AS stage, COUNT(*)::int AS count
+        FROM buyer_qualification q
+        JOIN buyers b ON b.id = q.buyer_id
+        WHERE b.is_suspected_test = false
+        GROUP BY q.relationship_stage
+      `);
+      const byStage: Record<string, number> = {};
+      for (const s of QUAL_STAGES) byStage[s] = 0;
+      for (const r of ((stageRows as any).rows ?? [])) byStage[String(r.stage)] = Number(r.count);
+      // Actionability gaps.
+      const gapRows: any = await db.execute(sql`
+        SELECT
+          COUNT(*) FILTER (WHERE q.owner_user_id IS NULL)::int AS unassigned,
+          COUNT(*) FILTER (WHERE q.next_action IS NULL OR btrim(q.next_action) = '')::int AS no_next_action,
+          COUNT(*) FILTER (WHERE q.next_action_at IS NOT NULL AND q.next_action_at < now())::int AS overdue_actions
+        FROM buyer_qualification q
+        JOIN buyers b ON b.id = q.buyer_id
+        WHERE b.is_suspected_test = false AND b.status = 'active'
+          AND q.relationship_stage NOT IN ('inactive', 'deal_ready')
+      `);
+      const gaps = ((gapRows as any).rows ?? [])[0] || { unassigned: 0, no_next_action: 0, overdue_actions: 0 };
+      // Market coverage: distinct buy-box markets vs markets with >=1 qualified/deal_ready buyer.
+      const marketRows: any = await db.execute(sql`
+        WITH markets AS (
+          SELECT DISTINCT btrim(m) AS market
+          FROM buyer_buybox bb, unnest(bb.markets) AS m
+          WHERE btrim(m) <> ''
+        ),
+        covered AS (
+          SELECT DISTINCT btrim(m) AS market
+          FROM buyer_buybox bb
+          JOIN buyer_qualification q ON q.buyer_id = bb.buyer_id
+          JOIN buyers b ON b.id = bb.buyer_id
+          CROSS JOIN unnest(bb.markets) AS m
+          WHERE b.is_suspected_test = false
+            AND q.relationship_stage IN ('qualified', 'deal_ready')
+            AND btrim(m) <> ''
+        )
+        SELECT mk.market,
+               (c.market IS NOT NULL) AS covered,
+               (SELECT COUNT(*)::int FROM buyer_qualification q2
+                 JOIN buyers b2 ON b2.id = q2.buyer_id
+                 WHERE b2.is_suspected_test = false
+                   AND q2.relationship_stage IN ('qualified', 'deal_ready')
+                   AND EXISTS (SELECT 1 FROM buyer_buybox bb2
+                               WHERE bb2.buyer_id = q2.buyer_id
+                                 AND mk.market = ANY(bb2.markets))) AS qualified_count
+        FROM markets mk
+        LEFT JOIN covered c ON c.market = mk.market
+        ORDER BY covered ASC, mk.market ASC
+      `);
+      const markets = (((marketRows as any).rows ?? [])).map((r: any) => ({
+        market: r.market,
+        covered: r.covered === true || r.covered === "t",
+        qualifiedCount: Number(r.qualified_count),
+      }));
+      // Outreach velocity: attempts in the last 7 and 30 days.
+      const velRows: any = await db.execute(sql`
+        SELECT COUNT(*) FILTER (WHERE occurred_at >= now() - interval '7 days')::int AS last7,
+               COUNT(*) FILTER (WHERE occurred_at >= now() - interval '30 days')::int AS last30
+        FROM buyer_outreach_log
+      `);
+      const velocity = ((velRows as any).rows ?? [])[0] || { last7: 0, last30: 0 };
+      res.json({ byStage, gaps, markets, velocity });
+    } catch (error: any) {
+      res.status(500).json({ message: error.message });
+    }
+  });
+
+  reg("get", "/api/buyers/review-queue"); app.get("/api/buyers/review-queue", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      const rows: any = await db.execute(sql`
+        SELECT b.id, b.name, b.company, b.email, b.phone, b.created_at,
+               b.is_suspected_test, b.duplicate_of, b.review_decision,
+               k.name AS duplicate_of_name,
+               (SELECT COUNT(*)::int FROM buyer_outreach_log o WHERE o.buyer_id = b.id) AS outreach_count
+        FROM buyers b
+        LEFT JOIN buyers k ON k.id = b.duplicate_of
+        WHERE b.is_suspected_test = true AND b.review_decision IS NULL
+        ORDER BY b.created_at DESC
+        LIMIT 200
+      `);
+      res.json((rows as any).rows ?? []);
+    } catch (error: any) {
+      res.status(500).json({ message: error.message });
+    }
+  });
+
+  reg("post", "/api/buyers/:id/review"); app.post("/api/buyers/:id/review", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      const id = parseInt(req.params.id);
+      const decision = String(req.body?.decision || "").toLowerCase();
+      if (!["approved", "rejected", "merged"].includes(decision)) {
+        return res.status(400).json({ message: "decision must be approved, rejected, or merged" });
+      }
+      // approved = legit buyer, clear the flag. rejected = confirmed test data (stays flagged).
+      // merged = duplicate folded into duplicate_of; stays flagged but out of the queue.
+      const clearFlag = decision === "approved";
+      await db.execute(sql`
+        UPDATE buyers
+        SET review_decision = ${decision},
+            reviewed_at = now(),
+            reviewed_by = ${user.id},
+            is_suspected_test = ${!clearFlag}
+        WHERE id = ${id}
+      `);
+      res.json({ id, decision });
+    } catch (error: any) {
+      res.status(500).json({ message: error.message });
+    }
+  });
+
+  // ── Buyer dedupe (disposition polish) ──────────────────────────────────
+  // Read-only duplicate/test report + non-destructive flagging. Nothing here
+  // deletes rows — deletions stay per-item approved by Benjamin.
+  reg("get", "/api/buyers/dedupe-report"); app.get("/api/buyers/dedupe-report", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      if (!isManagerUser(user)) return res.status(403).json({ message: "Manager role required" });
+      const { findDuplicateClusters, findTestBuyers } = await import("./services/buyer-dedupe.js");
+      const [duplicateClusters, testBuyers] = await Promise.all([
+        findDuplicateClusters(100),
+        findTestBuyers(200),
+      ]);
+      res.json({ duplicateClusters, testBuyers });
+    } catch (error: any) {
+      res.status(500).json({ message: error.message });
+    }
+  });
+
+  reg("post", "/api/buyers/:id/mark-duplicate"); app.post("/api/buyers/:id/mark-duplicate", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      if (!isManagerUser(user)) return res.status(403).json({ message: "Manager role required" });
+      const id = parseInt(req.params.id);
+      const duplicateOf = parseInt(req.body?.duplicateOf);
+      if (!Number.isFinite(id) || !Number.isFinite(duplicateOf) || id === duplicateOf) {
+        return res.status(400).json({ message: "valid buyer id and duplicateOf required" });
+      }
+      const [target] = await db.select({ id: buyers.id }).from(buyers).where(eq(buyers.id, duplicateOf)).limit(1);
+      if (!target) return res.status(404).json({ message: "duplicateOf buyer not found" });
+      await db.execute(sql`
+        UPDATE buyers
+        SET duplicate_of = ${duplicateOf},
+            review_decision = 'merged',
+            reviewed_at = now(),
+            reviewed_by = ${user.id},
+            updated_at = now()
+        WHERE id = ${id}
+      `);
+      res.json({ id, duplicateOf, decision: "merged" });
+    } catch (error: any) {
+      res.status(500).json({ message: error.message });
+    }
+  });
+
+  reg("post", "/api/buyers/:id/flag-test"); app.post("/api/buyers/:id/flag-test", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      if (!isManagerUser(user)) return res.status(403).json({ message: "Manager role required" });
+      const id = parseInt(req.params.id);
+      if (!Number.isFinite(id)) return res.status(400).json({ message: "valid buyer id required" });
+      await db.execute(sql`
+        UPDATE buyers
+        SET is_suspected_test = true,
+            review_decision = NULL,
+            reviewed_at = NULL,
+            reviewed_by = NULL,
+            updated_at = now()
+        WHERE id = ${id}
+      `);
+      res.json({ id, flagged: true });
+    } catch (error: any) {
+      res.status(500).json({ message: error.message });
+    }
+  });
+
+  reg("get", "/api/buyers/deal-ready"); app.get("/api/buyers/deal-ready", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      // Deal alerts target ONLY confirmed buy-box buyers. Never the full list.
+      const market = String(req.query?.market || "").trim() || null;
+      const maxPrice = req.query?.max_price ? Number(req.query.max_price) : null;
+      const rows: any = await db.execute(sql`
+        SELECT b.id, b.name, b.company, b.email, b.phone,
+               b.min_budget, b.max_budget,
+               bb.markets, bb.asset_types, bb.min_price, bb.max_price, bb.strategy,
+               bb.buybox_confirmed, bb.proof_of_funds_verified,
+               q.relationship_stage, q.owner_user_id,
+               u.first_name, u.last_name
+        FROM buyers b
+        JOIN buyer_buybox bb ON bb.buyer_id = b.id
+        LEFT JOIN buyer_qualification q ON q.buyer_id = b.id
+        LEFT JOIN users u ON u.id = q.owner_user_id
+        WHERE b.is_suspected_test = false
+          AND b.do_not_call = false
+          AND bb.buybox_confirmed = true
+          AND (${market}::text IS NULL OR ${market}::text = ANY(bb.markets))
+          AND (${maxPrice}::numeric IS NULL OR bb.max_price IS NULL OR bb.max_price >= ${maxPrice}::numeric)
+        ORDER BY bb.proof_of_funds_verified DESC, b.name ASC
+        LIMIT 500
+      `);
+      res.json((rows as any).rows ?? []);
+    } catch (error: any) {
+      res.status(500).json({ message: error.message });
+    }
+  });
+
+  reg("get", "/api/buyers/:id/qualification"); app.get("/api/buyers/:id/qualification", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      const id = parseInt(req.params.id);
+      const qRows: any = await db.execute(sql`
+        SELECT q.*, u.first_name AS owner_first_name, u.last_name AS owner_last_name, u.email AS owner_email
+        FROM buyer_qualification q
+        LEFT JOIN users u ON u.id = q.owner_user_id
+        WHERE q.buyer_id = ${id}
+        LIMIT 1
+      `);
+      let qual = ((qRows as any).rows ?? [])[0] || null;
+      if (!qual) {
+        const ins: any = await db.execute(sql`
+          INSERT INTO buyer_qualification (buyer_id, relationship_stage)
+          VALUES (${id}, 'new')
+          ON CONFLICT (buyer_id) DO NOTHING
+          RETURNING *
+        `);
+        qual = (((ins as any).rows ?? [])[0] || null);
+      }
+      const bbRows: any = await db.execute(sql`
+        SELECT * FROM buyer_buybox WHERE buyer_id = ${id} LIMIT 1
+      `);
+      const buybox = (((bbRows as any).rows ?? [])[0] || null);
+      const logRows: any = await db.execute(sql`
+        SELECT o.*, u.first_name, u.last_name
+        FROM buyer_outreach_log o
+        LEFT JOIN users u ON u.id = o.user_id
+        WHERE o.buyer_id = ${id}
+        ORDER BY o.occurred_at DESC
+        LIMIT 100
+      `);
+      res.json({ qualification: qual, buybox, outreachLog: ((logRows as any).rows ?? []) });
+    } catch (error: any) {
+      res.status(500).json({ message: error.message });
+    }
+  });
+
+  reg("post", "/api/buyers/:id/qualify"); app.post("/api/buyers/:id/qualify", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      const id = parseInt(req.params.id);
+      const { relationship_stage, next_action, next_action_at, notes, buybox } = req.body || {};
+      if (relationship_stage && !(QUAL_STAGES as readonly string[]).includes(String(relationship_stage))) {
+        return res.status(400).json({ message: `relationship_stage must be one of: ${QUAL_STAGES.join(", ")}` });
+      }
+      const up: any = await db.execute(sql`
+        INSERT INTO buyer_qualification (buyer_id, relationship_stage, next_action, next_action_at, notes, updated_at)
+        VALUES (${id},
+                ${relationship_stage || "new"},
+                ${next_action ?? null},
+                ${next_action_at ? new Date(next_action_at) : null},
+                ${notes ?? null},
+                now())
+        ON CONFLICT (buyer_id) DO UPDATE SET
+          relationship_stage = COALESCE(${relationship_stage || null}, buyer_qualification.relationship_stage),
+          next_action = COALESCE(${next_action ?? null}, buyer_qualification.next_action),
+          next_action_at = COALESCE(${next_action_at ? new Date(next_action_at) : null}, buyer_qualification.next_action_at),
+          notes = COALESCE(${notes ?? null}, buyer_qualification.notes),
+          updated_at = now()
+        RETURNING *
+      `);
+      // Optional inline buy-box update.
+      if (buybox && typeof buybox === "object") {
+        const { markets, asset_types, min_price, max_price, strategy, buybox_confirmed, proof_of_funds_verified, notes: bbNotes } = buybox;
+        // Normalize: null = "leave unchanged", value = "set".
+        const marketsParam = Array.isArray(markets) ? markets : null;
+        const assetTypesParam = Array.isArray(asset_types) ? asset_types : null;
+        const confirmedParam = buybox_confirmed === true ? true : buybox_confirmed === false ? false : null;
+        const pofParam = proof_of_funds_verified === true ? true : proof_of_funds_verified === false ? false : null;
+        await db.execute(sql`
+          INSERT INTO buyer_buybox (buyer_id, markets, asset_types, min_price, max_price, strategy, buybox_confirmed, proof_of_funds_verified, proof_of_funds_at, notes, updated_at)
+          VALUES (${id},
+                  ${marketsParam ?? []},
+                  ${assetTypesParam ?? []},
+                  ${min_price ?? null}, ${max_price ?? null},
+                  ${strategy ?? null},
+                  ${confirmedParam ?? false},
+                  ${pofParam ?? false},
+                  ${pofParam === true ? new Date() : null},
+                  ${bbNotes ?? null},
+                  now())
+          ON CONFLICT (buyer_id) DO UPDATE SET
+            markets = COALESCE(${marketsParam}, buyer_buybox.markets),
+            asset_types = COALESCE(${assetTypesParam}, buyer_buybox.asset_types),
+            min_price = COALESCE(${min_price ?? null}, buyer_buybox.min_price),
+            max_price = COALESCE(${max_price ?? null}, buyer_buybox.max_price),
+            strategy = COALESCE(${strategy ?? null}, buyer_buybox.strategy),
+            buybox_confirmed = COALESCE(${confirmedParam}, buyer_buybox.buybox_confirmed),
+            proof_of_funds_verified = COALESCE(${pofParam}, buyer_buybox.proof_of_funds_verified),
+            proof_of_funds_at = CASE WHEN ${pofParam} IS NOT NULL AND ${pofParam} = true THEN now() ELSE buyer_buybox.proof_of_funds_at END,
+            notes = COALESCE(${bbNotes ?? null}, buyer_buybox.notes),
+            updated_at = now()
+        `);
+      }
+      res.json((((up as any).rows ?? [])[0]));
+    } catch (error: any) {
+      res.status(500).json({ message: error.message });
+    }
+  });
+
+  reg("post", "/api/buyers/:id/log-outreach"); app.post("/api/buyers/:id/log-outreach", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      const id = parseInt(req.params.id);
+      const channel = String(req.body?.channel || "").toLowerCase();
+      if (!["call", "sms", "email", "meeting", "other"].includes(channel)) {
+        return res.status(400).json({ message: "channel must be call, sms, email, meeting, or other" });
+      }
+      const occurredAt = req.body?.occurred_at ? new Date(req.body.occurred_at) : new Date();
+      const ins: any = await db.execute(sql`
+        INSERT INTO buyer_outreach_log (buyer_id, user_id, channel, outcome, notes, occurred_at)
+        VALUES (${id}, ${user.id}, ${channel}, ${req.body?.outcome ?? null}, ${req.body?.notes ?? null}, ${occurredAt})
+        RETURNING *
+      `);
+      // Every attempt updates last contact; first-ever outreach advances new -> contacted.
+      await db.execute(sql`
+        INSERT INTO buyer_qualification (buyer_id, relationship_stage, last_contact_at, updated_at)
+        VALUES (${id}, 'contacted', ${occurredAt}, now())
+        ON CONFLICT (buyer_id) DO UPDATE SET
+          last_contact_at = GREATEST(buyer_qualification.last_contact_at, ${occurredAt}),
+          relationship_stage = CASE WHEN buyer_qualification.relationship_stage = 'new' THEN 'contacted' ELSE buyer_qualification.relationship_stage END,
+          updated_at = now()
+      `);
+      await db.execute(sql`
+        UPDATE buyers SET last_contact_date = GREATEST(COALESCE(last_contact_date, ${occurredAt}), ${occurredAt})
+        WHERE id = ${id}
+      `);
+      res.status(201).json((((ins as any).rows ?? [])[0]));
+    } catch (error: any) {
+      res.status(500).json({ message: error.message });
+    }
+  });
+
+  reg("post", "/api/buyers/:id/assign-owner"); app.post("/api/buyers/:id/assign-owner", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      const id = parseInt(req.params.id);
+      const ownerUserId = req.body?.owner_user_id ? parseInt(req.body.owner_user_id) : null;
+      if (ownerUserId !== null) {
+        const uRows: any = await db.execute(sql`SELECT id FROM users WHERE id = ${ownerUserId} LIMIT 1`);
+        if (((((uRows as any).rows ?? [])).length || 0) === 0) {
+          return res.status(400).json({ message: "owner_user_id does not match a user" });
+        }
+      }
+      await db.execute(sql`
+        INSERT INTO buyer_qualification (buyer_id, owner_user_id, updated_at)
+        VALUES (${id}, ${ownerUserId}, now())
+        ON CONFLICT (buyer_id) DO UPDATE SET owner_user_id = ${ownerUserId}, updated_at = now()
+      `);
+      // Keep the legacy buyers.owner_user_id column in sync for existing UI.
+      await db.execute(sql`UPDATE buyers SET owner_user_id = ${ownerUserId} WHERE id = ${id}`);
+      res.json({ id, owner_user_id: ownerUserId });
+    } catch (error: any) {
+      res.status(500).json({ message: error.message });
+    }
+  });
+
   // BUYERS ENDPOINTS
   reg("get", "/api/buyers"); app.get("/api/buyers", async (req, res) => {
     try {
@@ -14658,8 +17626,10 @@ reg("post", "/api/buyer-offers/:id/counter"); app.post("/api/buyer-offers/:id/co
     try {
       const user = await requireAuth(req, res);
       if (!user) return;
-      const buyer = await storage.getBuyerById(parseInt(req.params.id));
+      const buyer = await storage.getBuyerById(parseInt(req.params.id)) as any;
       if (!buyer) return res.status(404).json({ message: "Buyer not found" });
+      // P0 fix (audit IDOR): non-managers can only read buyers they own.
+      if (!canAccessOwnedRecord(user, buyer)) return res.status(403).json({ message: "Forbidden" });
       res.json(buyer);
     } catch (error: any) {
       res.status(500).json({ message: error.message });
@@ -14753,6 +17723,125 @@ reg("post", "/api/buyer-offers/:id/counter"); app.post("/api/buyer-offers/:id/co
       res.status(500).json({ message: error.message });
     }
   });
+  // ── BUYER PIPELINE STATUS ───────────────────────────────────────────
+  // Validated pipeline transitions (BUYER_PIPELINE) with an audit trail.
+  // DNC lock: do_not_contact cannot be lifted by a bare PATCH — use the
+  // dedicated opt-in endpoint (manager-only), mirroring lead DNC policy.
+  const VALID_BUYER_STATUSES = new Set<string>([
+    "new", "attempting_contact", "contacted", "qualified", "active_buyer",
+    "offer_submitted", "under_contract", "closed", "nurture", "do_not_contact",
+  ]);
+  const BUYER_STATUS_LABELS: Record<string, string> = {
+    new: "New", attempting_contact: "Attempting Contact", contacted: "Contacted",
+    qualified: "Qualified", active_buyer: "Active Buyer", offer_submitted: "Offer Submitted",
+    under_contract: "Under Contract", closed: "Closed", nurture: "Nurture",
+    do_not_contact: "Do Not Contact",
+  };
+
+  app.post("/api/buyers/:id/status", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      const buyerId = parseInt(req.params.id);
+      const to = String(req.body?.status || "").trim();
+      if (!VALID_BUYER_STATUSES.has(to)) {
+        return res.status(400).json({ message: `status must be one of: ${[...VALID_BUYER_STATUSES].join(", ")}` });
+      }
+      const buyer = await storage.getBuyerById(buyerId);
+      if (!buyer) return res.status(404).json({ message: "Buyer not found" });
+      const from = buyer.buyerStatus || "new";
+      if (from !== "do_not_contact" && to === "do_not_contact") {
+        // Entering DNC goes through the same lock as the disposition path.
+        await storage.setBuyerDnc(buyerId, true);
+      }
+      if (from === "do_not_contact" && to !== "do_not_contact") {
+        return res.status(403).json({ message: "Buyer is marked Do Not Contact — use the opt-in endpoint with a manager reason to re-enable contact.", code: "DNC_LOCKED" });
+      }
+      const updated = await storage.updateBuyer(buyerId, {
+        buyerStatus: to,
+        doNotCall: to === "do_not_contact" ? true : buyer.doNotCall,
+        dncUpdatedAt: to === "do_not_contact" ? new Date() : buyer.dncUpdatedAt,
+        updatedAt: new Date(),
+      } as any);
+      await storage.createGlobalActivity({
+        userId: user.id,
+        action: "buyer_status_changed",
+        description: `Buyer ${buyer.name}: ${BUYER_STATUS_LABELS[from] || from} → ${BUYER_STATUS_LABELS[to] || to}`,
+        metadata: JSON.stringify({ buyerId, from, to }),
+      } as any);
+      res.json(updated);
+    } catch (error: any) {
+      res.status(400).json({ message: error.message });
+    }
+  });
+
+  // Manager-only DNC opt-in: the only path out of do_not_contact, requires a
+  // written reason which is stored in the audit log.
+  app.post("/api/buyers/:id/dnc-opt-in", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      const isAdmin = Boolean(user.isSuperAdmin) || String(user.role || "").trim().toLowerCase() === "admin";
+      if (!isAdmin) {
+        return res.status(403).json({ message: "Only admins can re-enable contact for a Do-Not-Contact buyer.", code: "ADMIN_REQUIRED" });
+      }
+      const reason = String(req.body?.reason || "").trim();
+      if (!reason) return res.status(400).json({ message: "A reason is required to opt a buyer back in." });
+      const buyerId = parseInt(req.params.id);
+      const buyer = await storage.getBuyerById(buyerId);
+      if (!buyer) return res.status(404).json({ message: "Buyer not found" });
+      await storage.setBuyerDnc(buyerId, false);
+      const updated = await storage.updateBuyer(buyerId, { buyerStatus: "nurture", updatedAt: new Date() } as any);
+      await storage.createGlobalActivity({
+        userId: user.id,
+        action: "buyer_dnc_opt_in",
+        description: `Buyer ${buyer.name} opted back in by manager. Reason: ${reason}`,
+        metadata: JSON.stringify({ buyerId, reason }),
+      } as any);
+      res.json(updated);
+    } catch (error: any) {
+      res.status(400).json({ message: error.message });
+    }
+  });
+
+  // ── QUICK LOG CALL (manual, provider-tagged — e.g. company Google Voice) ──
+  reg("post", "/api/buyers/:id/call-logs"); app.post("/api/buyers/:id/call-logs", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      const result = await callSessions.logManualBuyerCall({
+        buyerId: Number(req.params.id),
+        userId: user.id,
+        direction: String(req.body?.direction || "outbound") as "inbound" | "outbound",
+        occurredAt: req.body?.occurredAt ? String(req.body.occurredAt) : undefined,
+        durationSeconds: req.body?.durationSeconds != null ? Number(req.body.durationSeconds) : undefined,
+        sessionProvider: req.body?.sessionProvider ? String(req.body.sessionProvider) : undefined,
+        disposition: String(req.body?.disposition || ""),
+        note: req.body?.note ? String(req.body.note) : undefined,
+        interestLevel: req.body?.interestLevel ? String(req.body.interestLevel) : undefined,
+        nextAction: req.body?.nextAction ? String(req.body.nextAction) : undefined,
+        nextActionAt: req.body?.nextActionAt ? String(req.body.nextActionAt) : undefined,
+        propertyId: req.body?.propertyId ? Number(req.body.propertyId) : undefined,
+      });
+      if (!result.ok) return res.status(result.status).json({ error: result.error, code: result.code });
+      res.status(201).json({ ok: true, session: result.session });
+    } catch (error: any) {
+      res.status(500).json({ message: error.message });
+    }
+  });
+
+  reg("get", "/api/buyers/:id/call-logs"); app.get("/api/buyers/:id/call-logs", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      const buyerId = parseInt(req.params.id);
+      const rows = await storage.listCallSessionsByBuyer(buyerId);
+      res.json(rows);
+    } catch (error: any) {
+      res.status(500).json({ message: error.message });
+    }
+  });
+
   reg("get", "/api/reports/source"); app.get("/api/reports/source", async (req, res) => {
     try {
       const user = await requireAuth(req, res);
@@ -15043,6 +18132,993 @@ reg("post", "/api/buyer-offers/:id/counter"); app.post("/api/buyer-offers/:id/co
     if (listing.status !== "published") return res.status(404).json({ message: "Not found" });
     res.json({ listingId: listing.id, slug: listing.slug });
   });
+  // TICKET-09: Background job queue API.
+  reg("get", "/api/jobs"); app.get("/api/jobs", async (req, res) => {
+    const user = await requireAuth(req, res);
+    if (!user) return;
+    try {
+      const { listJobs } = await import("./jobs/queue.js");
+      const result = await listJobs({
+        status: typeof req.query.status === "string" ? req.query.status : undefined,
+        type: typeof req.query.type === "string" ? req.query.type : undefined,
+        limit: typeof req.query.limit === "string" ? parseInt(req.query.limit, 10) : undefined,
+        offset: typeof req.query.offset === "string" ? parseInt(req.query.offset, 10) : undefined,
+      });
+      return res.json(result);
+    } catch (e: any) {
+      return res.status(500).json({ message: e?.message || "Failed to list jobs" });
+    }
+  });
+  reg("get", "/api/jobs/health"); app.get("/api/jobs/health", async (req, res) => {
+    const user = await requireAuth(req, res);
+    if (!user) return;
+    try {
+      const { getJobCounts, getQueueVitals, getRepeatedFailureCount } = await import("./jobs/queue.js");
+      const [counts, vitals, repeatedFailures] = await Promise.all([
+        getJobCounts(),
+        getQueueVitals(),
+        getRepeatedFailureCount(),
+      ]);
+      const backlogThresholdMs = 15 * 60 * 1000;
+      const alerts: Array<{ kind: string; message: string }> = [];
+      if (vitals.lastSuccessAt == null && (counts.succeeded > 0 || counts.failed > 0 || counts.dead_lettered > 0)) {
+        alerts.push({ kind: "worker_stopped", message: "No successful job completion recorded — the worker may be stopped." });
+      }
+      if (vitals.oldestQueuedAgeMs != null && vitals.oldestQueuedAgeMs > backlogThresholdMs) {
+        alerts.push({ kind: "backlog", message: `Oldest queued job is waiting ${Math.round(vitals.oldestQueuedAgeMs / 60000)} minutes — backlog building up.` });
+      }
+      if (repeatedFailures > 0) {
+        alerts.push({ kind: "repeated_failures", message: `${repeatedFailures} job(s) failed 3+ times in the last 24 hours.` });
+      }
+      if (counts.dead_lettered > 0) {
+        alerts.push({ kind: "dead_letter", message: `${counts.dead_lettered} job(s) in the dead-letter queue need attention.` });
+      }
+      return res.json({ counts, vitals, alerts });
+    } catch (e: any) {
+      return res.status(500).json({ message: e?.message || "Failed to load job health" });
+    }
+  });
+  reg("get", "/api/jobs/dead-letters"); app.get("/api/jobs/dead-letters", async (req, res) => {
+    const user = await requireAuth(req, res);
+    if (!user) return;
+    try {
+      const { listDeadLetters } = await import("./jobs/dead-letter.js");
+      const result = await listDeadLetters(
+        typeof req.query.limit === "string" ? parseInt(req.query.limit, 10) : 50,
+        typeof req.query.offset === "string" ? parseInt(req.query.offset, 10) : 0,
+      );
+      return res.json(result);
+    } catch (e: any) {
+      return res.status(500).json({ message: e?.message || "Failed to list dead letters" });
+    }
+  });
+  reg("post", "/api/jobs"); app.post("/api/jobs", async (req, res) => {
+    const user = await requireAuth(req, res);
+    if (!user) return;
+    try {
+      const { enqueueJob } = await import("./jobs/queue.js");
+      const job = await enqueueJob({
+        type: String(req.body?.type || ""),
+        payload: (req.body?.payload as Record<string, unknown>) || {},
+        priority: typeof req.body?.priority === "number" ? req.body.priority : 0,
+        scheduledAt: req.body?.scheduledAt ? new Date(String(req.body.scheduledAt)) : undefined,
+        maxAttempts: typeof req.body?.maxAttempts === "number" ? req.body.maxAttempts : 5,
+        idempotencyKey: typeof req.body?.idempotencyKey === "string" ? req.body.idempotencyKey : undefined,
+      });
+      return res.status(201).json({ job });
+    } catch (e: any) {
+      return res.status(400).json({ message: e?.message || "Failed to enqueue job" });
+    }
+  });
+  reg("post", "/api/jobs/:id/retry"); app.post("/api/jobs/:id/retry", async (req, res) => {
+    const user = await requireAuth(req, res);
+    if (!user) return;
+    try {
+      const { retryJob } = await import("./jobs/queue.js");
+      const job = await retryJob(parseInt(String(req.params.id), 10));
+      return res.json({ job });
+    } catch (e: any) {
+      return res.status(400).json({ message: e?.message || "Failed to retry job" });
+    }
+  });
+  reg("post", "/api/jobs/:id/cancel"); app.post("/api/jobs/:id/cancel", async (req, res) => {
+    const user = await requireAuth(req, res);
+    if (!user) return;
+    try {
+      const { cancelJob } = await import("./jobs/queue.js");
+      const job = await cancelJob(parseInt(String(req.params.id), 10));
+      return res.json({ job });
+    } catch (e: any) {
+      return res.status(400).json({ message: e?.message || "Failed to cancel job" });
+    }
+  });
+  reg("post", "/api/jobs/dead-letters/:id/retry"); app.post("/api/jobs/dead-letters/:id/retry", async (req, res) => {
+    const user = await requireAuth(req, res);
+    if (!user) return;
+    try {
+      const { retryDeadLetter } = await import("./jobs/dead-letter.js");
+      const job = await retryDeadLetter(parseInt(String(req.params.id), 10));
+      return res.json({ job });
+    } catch (e: any) {
+      return res.status(400).json({ message: e?.message || "Failed to retry dead-letter job" });
+    }
+  });
+  reg("delete", "/api/jobs/dead-letters/:id"); app.delete("/api/jobs/dead-letters/:id", async (req, res) => {
+    const user = await requireAuth(req, res);
+    if (!user) return;
+    try {
+      const { purgeDeadLetter } = await import("./jobs/dead-letter.js");
+      await purgeDeadLetter(parseInt(String(req.params.id), 10));
+      return res.json({ ok: true });
+    } catch (e: any) {
+      return res.status(400).json({ message: e?.message || "Failed to purge dead letter" });
+    }
+  });
+  // ── Ticket 10: Business email delivery ──────────────────────────────
+  // Provider readiness (no secrets exposed — config state only).
+  reg("get", "/api/email/readiness"); app.get("/api/email/readiness", async (req, res) => {
+    const user = await requireAuth(req, res);
+    if (!user) return;
+    res.json(emailProviderReadiness());
+  });
+
+  // List sending identities for the current user (admins see all).
+  reg("get", "/api/email/identities"); app.get("/api/email/identities", async (req, res) => {
+    const user = await requireAuth(req, res);
+    if (!user) return;
+    const admin = isAdminUser(user);
+    const rows = await db.execute(sql`
+      SELECT id, user_id, email, name, is_default, spf_pass, dkim_pass, dmarc_status, verified_at, created_at
+      FROM email_identities
+      ${admin ? sql`` : sql`WHERE user_id = ${user.id}`}
+      ORDER BY is_default DESC, created_at ASC
+    `);
+    const items: any[] = (rows as any)?.rows ?? (rows as any) ?? [];
+    res.json({ items });
+  });
+
+  // Add a sending identity (from-address) for the current user.
+  reg("post", "/api/email/identities"); app.post("/api/email/identities", async (req, res) => {
+    const user = await requireAuth(req, res);
+    if (!user) return;
+    const email = String(req.body?.email || "").trim().toLowerCase();
+    const name = String(req.body?.name || "").trim() || null;
+    const isDefault = req.body?.is_default === true;
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      return res.status(400).json({ message: "A valid email address is required." });
+    }
+    if (isDefault) {
+      await db.execute(sql`UPDATE email_identities SET is_default = false WHERE user_id = ${user.id}`);
+    }
+    const rows = await db.execute(sql`
+      INSERT INTO email_identities (user_id, email, name, is_default)
+      VALUES (${user.id}, ${email}, ${name}, ${isDefault})
+      ON CONFLICT (user_id, email) DO UPDATE SET name = EXCLUDED.name, is_default = EXCLUDED.is_default
+      RETURNING id, user_id, email, name, is_default, spf_pass, dkim_pass, dmarc_status, verified_at, created_at
+    `);
+    const r: any = (rows as any)?.rows?.[0] ?? (rows as any)?.[0];
+    res.status(201).json({ identity: r });
+  });
+
+  // Delete a sending identity.
+  reg("delete", "/api/email/identities/:id"); app.delete("/api/email/identities/:id", async (req, res) => {
+    const user = await requireAuth(req, res);
+    if (!user) return;
+    const id = parseInt(req.params.id, 10);
+    if (!Number.isFinite(id)) return res.status(400).json({ message: "Invalid identity id." });
+    const admin = isAdminUser(user);
+    await db.execute(sql`
+      DELETE FROM email_identities WHERE id = ${id} ${admin ? sql`` : sql`AND user_id = ${user.id}`}
+    `);
+    res.json({ ok: true });
+  });
+
+  // Send an email (suppression-checked, idempotent, dev-guarded).
+  reg("post", "/api/email/send"); app.post("/api/email/send", async (req, res) => {
+    const user = await requireAuth(req, res);
+    if (!user) return;
+    const outcome = await sendCrmEmail({
+      to: String(req.body?.to || ""),
+      subject: String(req.body?.subject || ""),
+      text: req.body?.text ?? null,
+      html: req.body?.html ?? null,
+      from: req.body?.from ?? null,
+      leadId: req.body?.leadId != null ? Number(req.body.leadId) : null,
+      userId: user.id,
+      idempotencyKey: req.body?.idempotencyKey ?? null,
+    });
+    if (!outcome.ok) return res.status(422).json({ ok: false, code: outcome.code, message: outcome.message, outboxId: outcome.outboxId });
+    res.json({ ok: true, outboxId: outcome.outboxId, replayed: outcome.replayed, provider: outcome.provider, providerMessageId: outcome.providerMessageId });
+  });
+
+  // Delivery event webhook (idempotent; secret-protected when configured).
+  reg("post", "/api/email/webhook"); app.post("/api/email/webhook", async (req, res) => {
+    if (!verifyWebhookSecret(req)) return res.status(401).json({ message: "Invalid webhook secret." });
+    try {
+      const result = await ingestWebhookBatch(req.body);
+      res.json({ ok: true, ...result });
+    } catch (e: any) {
+      res.status(500).json({ ok: false, message: String(e?.message || "Webhook processing failed") });
+    }
+  });
+
+  // Suppression list (admin only for writes; reads for authenticated users).
+  reg("get", "/api/email/suppressions"); app.get("/api/email/suppressions", async (req, res) => {
+    const user = await requireAuth(req, res);
+    if (!user) return;
+    const limit = parseInt(String(req.query?.limit || "100"), 10);
+    const offset = parseInt(String(req.query?.offset || "0"), 10);
+    res.json(await listSuppressions(limit, offset));
+  });
+  reg("post", "/api/email/suppressions"); app.post("/api/email/suppressions", async (req, res) => {
+    const user = await requireAuth(req, res);
+    if (!user) return;
+    if (!isAdminUser(user)) return res.status(403).json({ message: "Forbidden" });
+    const email = String(req.body?.email || "").trim();
+    const reason = String(req.body?.reason || "optout");
+    if (!["bounce", "complaint", "optout"].includes(reason)) return res.status(400).json({ message: "Invalid reason." });
+    res.status(201).json({ suppression: await addSuppression(email, reason as any) });
+  });
+  reg("delete", "/api/email/suppressions"); app.delete("/api/email/suppressions", async (req, res) => {
+    const user = await requireAuth(req, res);
+    if (!user) return;
+    if (!isAdminUser(user)) return res.status(403).json({ message: "Forbidden" });
+    const email = String(req.query?.email || req.body?.email || "").trim();
+    res.json({ removed: await removeSuppression(email) });
+  });
+
+  // Delivery stats for the Settings → Email dashboard.
+  reg("get", "/api/email/stats"); app.get("/api/email/stats", async (req, res) => {
+    const user = await requireAuth(req, res);
+    if (!user) return;
+    const { emailDeliveryStats } = await import("./email/sender.js");
+    res.json(await emailDeliveryStats());
+  });
+
+  // ------------------------------------------------------------------
+  // Business email auto-provisioning + onboarding checklist
+  // ------------------------------------------------------------------
+  // Forward workflow info. IONOS has no email API — forwards are created
+  // manually in the IONOS Control Panel and tracked here. This endpoint
+  // describes the workflow (no secrets involved).
+  reg("get", "/api/onboarding/forward-info"); app.get("/api/onboarding/forward-info", async (req, res) => {
+    const user = await requireAuth(req, res);
+    if (!user) return;
+    const { IONOS_FORWARD_STEPS, BUSINESS_DOMAIN } = await import("./email-provisioning/forwards.js");
+    res.json({
+      workflow: "manual",
+      domain: BUSINESS_DOMAIN,
+      steps: IONOS_FORWARD_STEPS,
+      note: "IONOS has no email API. Create each forward in the IONOS Control Panel (Email → new address → Forward), then mark it active here.",
+    });
+  });
+
+  // Cross-system email dedup check. Used by both the CRM and the
+  // onboarding site before requesting a forward: "does this person
+  // already have an @oceanluxe.org address?" Checks the email_forwards
+  // table and the legacy provisioned_emails table (by address and by
+  // name). Never creates anything — read-only.
+  //
+  // Body: { email?: string, firstName?: string, lastName?: string }
+  // Response: { exists, email, source: "forwards"|"legacy"|null, checked: [...] }
+  reg("post", "/api/onboarding/check-email"); app.post("/api/onboarding/check-email", async (req, res) => {
+    const user = await requireAuth(req, res);
+    if (!user) return;
+    if (!isManagerUser(user)) return res.status(403).json({ message: "Forbidden" });
+    const email = String(req.body?.email || "").trim().toLowerCase();
+    const firstName = String(req.body?.firstName || "").trim();
+    const lastName = String(req.body?.lastName || "").trim();
+    if (!email && !(firstName && lastName)) {
+      return res.status(400).json({ message: "Provide email, or firstName + lastName." });
+    }
+    const { candidateForwardAddresses } = await import("./email-provisioning/forwards.js");
+    const store = await import("./email-provisioning/store.js");
+
+    const checkOne = async (addr: string) => {
+      const fwd = await store.getForwardByAddress(addr);
+      if (fwd) return { exists: true, email: fwd.forward_address, source: "forwards" };
+      const leg = await store.getProvisionByEmail(addr);
+      if (leg) return { exists: true, email: leg.email_address, source: "legacy" };
+      return null;
+    };
+
+    // 1. Direct address lookup.
+    if (email) {
+      const hit = await checkOne(email);
+      if (hit) return res.json({ ...hit, checked: ["forwards", "legacy"] });
+    }
+
+    // 2. Name-based lookup: legacy table first, then probe candidate
+    //    addresses (base, base-2, ...) in both tables.
+    if (firstName && lastName) {
+      try {
+        const byName = await store.findProvisionByName(firstName, lastName);
+        if (byName) {
+          return res.json({
+            exists: true,
+            email: byName.email_address,
+            source: "legacy",
+            matchedUserId: byName.matched_user_id,
+            checked: ["forwards", "legacy"],
+          });
+        }
+      } catch {
+        // Name lookup is best-effort — fall through to candidate probing.
+      }
+      for (const candidate of candidateForwardAddresses(firstName, lastName)) {
+        const hit = await checkOne(candidate);
+        if (hit) return res.json({ ...hit, checked: ["forwards", "legacy"] });
+      }
+    }
+
+    return res.json({ exists: false, email: null, source: null, checked: ["forwards", "legacy"] });
+  });
+
+  // Request an email forward for a user (manager/admin only).
+  // Generates a unique firstname.lastname@oceanluxe.org address and records
+  // the request. A manager then creates the forward manually in the IONOS
+  // Control Panel and marks it active. Idempotent per user.
+  reg("post", "/api/onboarding/request-forward"); app.post("/api/onboarding/request-forward", async (req, res) => {
+    const user = await requireAuth(req, res);
+    if (!user) return;
+    if (!isManagerUser(user)) return res.status(403).json({ message: "Forbidden" });
+    const targetUserId = Number(req.body?.userId);
+    if (!targetUserId) return res.status(400).json({ message: "userId is required" });
+    const target = await storage.getUserById(targetUserId);
+    if (!target) return res.status(404).json({ message: "User not found" });
+    const targetEmail = String(req.body?.targetEmail || (target as any).email || "").trim().toLowerCase();
+    if (!targetEmail) return res.status(400).json({ message: "targetEmail is required (the personal email the forward should target)." });
+    const { requestEmailForward } = await import("./email-provisioning/provisioner.js");
+    const store = await import("./email-provisioning/store.js");
+    const outcome = await requestEmailForward(
+      {
+        userId: targetUserId,
+        firstName: String((target as any).firstName || (target as any).first_name || ""),
+        lastName: String((target as any).lastName || (target as any).last_name || ""),
+        targetEmail,
+        source: "manual",
+      },
+      {
+        addressTaken: store.forwardAddressTaken,
+        getForwardByUser: store.getForwardByUser,
+        getForwardByAddress: store.getForwardByAddress,
+        createForwardRequest: (row) =>
+          store.createForwardRequest({ ...row, requestedBy: Number((user as any).id) }),
+        markChecklistEmailProvisioned: store.markChecklistEmailProvisioned,
+      }
+    );
+    if (!outcome.ok) {
+      return res.status(outcome.code === "INVALID_INPUT" ? 400 : 500).json({
+        ok: false, code: outcome.code, message: outcome.message,
+      });
+    }
+    res.json({ ok: true, forwardId: outcome.forwardId, address: outcome.address, alreadyExisted: outcome.alreadyExisted });
+  });
+
+  // Forward status for a user.
+  reg("get", "/api/onboarding/forward/status/:userId"); app.get("/api/onboarding/forward/status/:userId", async (req, res) => {
+    const user = await requireAuth(req, res);
+    if (!user) return;
+    const targetUserId = Number(req.params.userId);
+    if (!isSameUserOrAdmin(user, targetUserId)) return res.status(403).json({ message: "Forbidden" });
+    const store = await import("./email-provisioning/store.js");
+    const forward = await store.getForwardByUser(targetUserId);
+    res.json({ forward });
+  });
+
+  // All forwards (manager/admin only).
+  reg("get", "/api/onboarding/forwards"); app.get("/api/onboarding/forwards", async (req, res) => {
+    const user = await requireAuth(req, res);
+    if (!user) return;
+    if (!isManagerUser(user)) return res.status(403).json({ message: "Forbidden" });
+    const store = await import("./email-provisioning/store.js");
+    const status = typeof req.query?.status === "string" ? req.query.status : undefined;
+    res.json({ items: await store.listForwards(status) });
+  });
+
+  // Forward creation queue — forwards needing manual IONOS creation (manager/admin only).
+  reg("get", "/api/onboarding/forward-queue"); app.get("/api/onboarding/forward-queue", async (req, res) => {
+    const user = await requireAuth(req, res);
+    if (!user) return;
+    if (!isManagerUser(user)) return res.status(403).json({ message: "Forbidden" });
+    const store = await import("./email-provisioning/store.js");
+    res.json({
+      queue: await store.forwardCreationQueue(),
+      needing: await store.usersNeedingForward(),
+    });
+  });
+
+  // Mark a forward active — the manager created it in the IONOS panel.
+  // Flips the onboarding checklist's email_provisioned flag.
+  reg("post", "/api/onboarding/forwards/:id/mark-active"); app.post("/api/onboarding/forwards/:id/mark-active", async (req, res) => {
+    const user = await requireAuth(req, res);
+    if (!user) return;
+    if (!isManagerUser(user)) return res.status(403).json({ message: "Forbidden" });
+    const id = Number(req.params.id);
+    const notes = typeof req.body?.notes === "string" ? req.body.notes.slice(0, 500) : null;
+    const store = await import("./email-provisioning/store.js");
+    const row = await store.markForwardActive(id, Number((user as any).id), notes);
+    if (!row) return res.status(404).json({ message: "Forward not found or not in a markable state." });
+    res.json({ ok: true, forward: row });
+  });
+
+  // Mark a forward pending_creation — manager acknowledged the request.
+  reg("post", "/api/onboarding/forwards/:id/mark-pending"); app.post("/api/onboarding/forwards/:id/mark-pending", async (req, res) => {
+    const user = await requireAuth(req, res);
+    if (!user) return;
+    if (!isManagerUser(user)) return res.status(403).json({ message: "Forbidden" });
+    const id = Number(req.params.id);
+    const store = await import("./email-provisioning/store.js");
+    const row = await store.markForwardPendingCreation(id);
+    if (!row) return res.status(404).json({ message: "Forward not found or not in requested state." });
+    res.json({ ok: true, forward: row });
+  });
+
+  // Mark a forward failed with a reason (manager/admin only).
+  reg("post", "/api/onboarding/forwards/:id/mark-failed"); app.post("/api/onboarding/forwards/:id/mark-failed", async (req, res) => {
+    const user = await requireAuth(req, res);
+    if (!user) return;
+    if (!isManagerUser(user)) return res.status(403).json({ message: "Forbidden" });
+    const id = Number(req.params.id);
+    const reason = String(req.body?.reason || "").trim().slice(0, 500) || "No reason given";
+    const store = await import("./email-provisioning/store.js");
+    const row = await store.markForwardFailed(id, reason);
+    if (!row) return res.status(404).json({ message: "Forward not found." });
+    res.json({ ok: true, forward: row });
+  });
+
+  // Legacy: provisioned emails list (mailbox-era records, kept for dedup reference).
+  reg("get", "/api/onboarding/provisioned-emails"); app.get("/api/onboarding/provisioned-emails", async (req, res) => {
+    const user = await requireAuth(req, res);
+    if (!user) return;
+    if (!isManagerUser(user)) return res.status(403).json({ message: "Forbidden" });
+    const store = await import("./email-provisioning/store.js");
+    const status = typeof req.query?.status === "string" ? req.query.status : undefined;
+    res.json({ items: await store.listProvisions(status) });
+  });
+
+  // Get onboarding checklist for a user.
+  reg("get", "/api/onboarding/checklist/:userId"); app.get("/api/onboarding/checklist/:userId", async (req, res) => {
+    const user = await requireAuth(req, res);
+    if (!user) return;
+    const targetUserId = Number(req.params.userId);
+    if (!isSameUserOrAdmin(user, targetUserId)) return res.status(403).json({ message: "Forbidden" });
+    const store = await import("./email-provisioning/store.js");
+    const checklist = await store.ensureChecklist(targetUserId);
+    const { checklistComplete } = await import("./email-provisioning/provisioner.js");
+    const { complete, missing } = checklistComplete(checklist as any);
+    res.json({ checklist, complete, missing });
+  });
+
+  // Update a checklist item (manager/admin only).
+  reg("put", "/api/onboarding/checklist/:userId"); app.put("/api/onboarding/checklist/:userId", async (req, res) => {
+    const user = await requireAuth(req, res);
+    if (!user) return;
+    if (!isManagerUser(user)) return res.status(403).json({ message: "Forbidden" });
+    const targetUserId = Number(req.params.userId);
+    const item = String(req.body?.item || "");
+    const value = Boolean(req.body?.value);
+    const store = await import("./email-provisioning/store.js");
+    const updated = await store.updateChecklistItem(targetUserId, item, value);
+    if (!updated) return res.status(400).json({ message: "Invalid checklist item." });
+    res.json({ checklist: updated });
+  });
+
+  // Grant live-lead access — only when every checklist item is complete.
+  reg("post", "/api/onboarding/grant-lead-access/:userId"); app.post("/api/onboarding/grant-lead-access/:userId", async (req, res) => {
+    const user = await requireAuth(req, res);
+    if (!user) return;
+    if (!isManagerUser(user)) return res.status(403).json({ message: "Forbidden" });
+    const targetUserId = Number(req.params.userId);
+    const store = await import("./email-provisioning/store.js");
+    const result = await store.grantLiveLeadAccess(targetUserId, Number((user as any).id));
+    if (!result.ok) {
+      return res.status(422).json({
+        ok: false,
+        message: `Cannot grant live-lead access — ${result.missing!.length} checklist item(s) incomplete.`,
+        missing: result.missing,
+      });
+    }
+    res.json({ ok: true });
+  });
+
+  // Revoke live-lead access (manager/admin only).
+  reg("post", "/api/onboarding/revoke-lead-access/:userId"); app.post("/api/onboarding/revoke-lead-access/:userId", async (req, res) => {
+    const user = await requireAuth(req, res);
+    if (!user) return;
+    if (!isManagerUser(user)) return res.status(403).json({ message: "Forbidden" });
+    const targetUserId = Number(req.params.userId);
+    const store = await import("./email-provisioning/store.js");
+    await store.revokeLiveLeadAccess(targetUserId);
+    res.json({ ok: true });
+  });
+  // ------------------------------------------------------------------
+  // Onboarding documents: Offer Letter, ICA, W-9
+  // ------------------------------------------------------------------
+  // List available templates (offer letter + ICA from contract_templates; W-9 is a form).
+  reg("get", "/api/onboarding/docs/templates"); app.get("/api/onboarding/docs/templates", async (req, res) => {
+    const user = await requireAuth(req, res);
+    if (!user) return;
+    try {
+      const t = await import("./onboarding-docs/templates.js");
+      const [offerLetter, ica] = await Promise.all([
+        t.getOnboardingTemplate("offer_letter"),
+        t.getOnboardingTemplate("ica"),
+      ]);
+      res.json({
+        templates: [
+          { docType: "offer_letter", label: t.DOC_LABELS.offer_letter, sender: "company", signer: "agent", template: offerLetter },
+          { docType: "ica", label: t.DOC_LABELS.ica, sender: "company", signer: "agent", template: ica },
+          { docType: "w9", label: t.DOC_LABELS.w9, sender: "agent", signer: "agent", template: null, formFields: t.W9_FIELDS },
+        ],
+      });
+    } catch (e: any) { res.status(500).json({ message: e?.message || "Failed to load templates" }); }
+  });
+
+  // Send a document to an agent (manager/admin). Offer letter + ICA render from template.
+  reg("post", "/api/onboarding/docs/send/:userId"); app.post("/api/onboarding/docs/send/:userId", async (req, res) => {
+    const user = await requireAuth(req, res);
+    if (!user) return;
+    if (!isManagerUser(user)) return res.status(403).json({ message: "Forbidden" });
+    try {
+      const targetUserId = Number(req.params.userId);
+      const { docType, mergeData } = req.body as { docType: string; mergeData?: Record<string, any> };
+      if (!["offer_letter", "ica"].includes(docType)) {
+        return res.status(400).json({ message: "docType must be offer_letter or ica (W-9 is agent-filled)" });
+      }
+      const target = await storage.getUserById(targetUserId);
+      if (!target) return res.status(404).json({ message: "User not found" });
+      const t = await import("./onboarding-docs/templates.js");
+      const store = await import("./onboarding-docs/store.js");
+      // Idempotency: don't double-send an active document.
+      const existing = await store.getActiveDocument(targetUserId, docType as any);
+      if (existing) return res.status(409).json({ message: "An active document of this type already exists", document: existing });
+      const template = await t.getOnboardingTemplate(docType as "offer_letter" | "ica");
+      if (!template) return res.status(404).json({ message: "Template not found — run migration 0092" });
+      const body = await t.getTemplateBody(template.id);
+      const { mergeTemplate } = await import("./services/esign/merge.js");
+      const defaults = t.defaultMergeData(
+        docType as "offer_letter" | "ica",
+        { firstName: (target as any).firstName || "", lastName: (target as any).lastName || "", email: (target as any).email || "", phone: (target as any).phone },
+        { name: `${(user as any).firstName || ""} ${(user as any).lastName || ""}`.trim() || "OceanLuxe", title: (user as any).role || "Manager" },
+      );
+      const merged = mergeTemplate(String(body || ""), { ...defaults, ...(mergeData || {}) });
+      const doc = await store.createDocument({
+        userId: targetUserId,
+        docType: docType as any,
+        templateId: template.id,
+        templateVersion: template.version,
+        mergeData: { ...defaults, ...(mergeData || {}) },
+        renderedBody: merged,
+        sentBy: (user as any).id,
+      });
+      res.json({ ok: true, document: doc });
+    } catch (e: any) { res.status(500).json({ message: e?.message || "Failed to send document" }); }
+  });
+
+  // List documents for a user (agent sees own; managers see anyone's).
+  reg("get", "/api/onboarding/docs/:userId"); app.get("/api/onboarding/docs/:userId", async (req, res) => {
+    const user = await requireAuth(req, res);
+    if (!user) return;
+    const targetUserId = Number(req.params.userId);
+    if (targetUserId !== (user as any).id && !isManagerUser(user)) return res.status(403).json({ message: "Forbidden" });
+    try {
+      const store = await import("./onboarding-docs/store.js");
+      const docs = await store.listDocumentsForUser(targetUserId);
+      // Never expose full TIN to non-managers; mask for the agent view too after submit.
+      const safe = docs.map((d: any) => {
+        if (d.doc_type === "w9" && d.form_data?.tin && !isManagerUser(user)) {
+          return { ...d, form_data: { ...d.form_data, tin: "***-**-" + String(d.form_data.tin).slice(-4) } };
+        }
+        return d;
+      });
+      res.json({ documents: safe });
+    } catch (e: any) { res.status(500).json({ message: e?.message || "Failed to list documents" }); }
+  });
+
+  // Agent: get a single document to view/sign (marks viewed).
+  reg("get", "/api/onboarding/docs/view/:docId"); app.get("/api/onboarding/docs/view/:docId", async (req, res) => {
+    const user = await requireAuth(req, res);
+    if (!user) return;
+    try {
+      const store = await import("./onboarding-docs/store.js");
+      const doc = await store.getDocument(Number(req.params.docId));
+      if (!doc) return res.status(404).json({ message: "Not found" });
+      if (doc.user_id !== (user as any).id && !isManagerUser(user)) return res.status(403).json({ message: "Forbidden" });
+      if (doc.user_id === (user as any).id && ["sent", "viewed"].includes(doc.status)) {
+        await store.markViewed(doc.id);
+        doc.status = "viewed" as any;
+      }
+      res.json({ document: doc });
+    } catch (e: any) { res.status(500).json({ message: e?.message || "Failed to load document" }); }
+  });
+
+  // Agent: sign a document (offer letter / ICA) or submit W-9.
+  reg("post", "/api/onboarding/docs/:docId/sign"); app.post("/api/onboarding/docs/:docId/sign", async (req, res) => {
+    const user = await requireAuth(req, res);
+    if (!user) return;
+    try {
+      const store = await import("./onboarding-docs/store.js");
+      const t = await import("./onboarding-docs/templates.js");
+      const doc = await store.getDocument(Number(req.params.docId));
+      if (!doc) return res.status(404).json({ message: "Not found" });
+      if (doc.user_id !== (user as any).id) return res.status(403).json({ message: "Only the assigned agent can sign" });
+      if (!["sent", "viewed"].includes(doc.status)) return res.status(409).json({ message: `Document is ${doc.status}, cannot sign` });
+      const { signatureType, signatureData, formData } = req.body as { signatureType: string; signatureData: string; formData?: Record<string, any> };
+      if (!["typed", "drawn", "uploaded"].includes(signatureType)) return res.status(400).json({ message: "signatureType must be typed, drawn, or uploaded" });
+      if (!signatureData || String(signatureData).trim().length < 2) return res.status(400).json({ message: "Signature is required" });
+      if (doc.doc_type === "w9") {
+        const v = t.validateW9FormData(formData || {});
+        if (!v.ok) return res.status(422).json({ message: "W-9 is incomplete", missing: v.missing });
+        if (v && (formData as any)?.certification !== true) return res.status(422).json({ message: "You must certify under penalties of perjury" });
+      }
+      const signed = await store.markSigned({
+        id: doc.id,
+        signatureType: signatureType as any,
+        signatureData: String(signatureData).slice(0, 20000),
+        formData: doc.doc_type === "w9" ? formData : undefined,
+        ip: (req.headers["x-forwarded-for"] as string)?.split(",")[0]?.trim() || (req as any).ip || null,
+        userAgent: req.headers["user-agent"] || null,
+      });
+      res.json({ ok: true, document: signed });
+    } catch (e: any) { res.status(500).json({ message: e?.message || "Failed to sign document" }); }
+  });
+
+  // Manager: mark a signed document as completed (updates checklist automatically).
+  reg("post", "/api/onboarding/docs/:docId/complete"); app.post("/api/onboarding/docs/:docId/complete", async (req, res) => {
+    const user = await requireAuth(req, res);
+    if (!user) return;
+    if (!isManagerUser(user)) return res.status(403).json({ message: "Forbidden" });
+    try {
+      const store = await import("./onboarding-docs/store.js");
+      const doc = await store.getDocument(Number(req.params.docId));
+      if (!doc) return res.status(404).json({ message: "Not found" });
+      if (doc.status !== "signed") return res.status(409).json({ message: `Document is ${doc.status}; must be signed first` });
+      const completed = await store.markCompleted(doc.id, (user as any).id);
+      res.json({ ok: true, document: completed });
+    } catch (e: any) { res.status(500).json({ message: e?.message || "Failed to complete document" }); }
+  });
+
+  // Agent: pending documents needing action (for the dashboard banner).
+  reg("get", "/api/onboarding/docs/pending/mine"); app.get("/api/onboarding/docs/pending/mine", async (req, res) => {
+    const user = await requireAuth(req, res);
+    if (!user) return;
+    try {
+      const store = await import("./onboarding-docs/store.js");
+      const docs = await store.getPendingForUser((user as any).id);
+      res.json({ pending: docs.map((d: any) => ({ id: d.id, doc_type: d.doc_type, status: d.status, sent_at: d.sent_at })) });
+    } catch (e: any) { res.status(500).json({ message: e?.message || "Failed to load pending documents" }); }
+  });
+  // ------------------------------------------------------------------
+  // Ticket 12 — Lead assignment & routing rules
+  // ------------------------------------------------------------------
+  reg("get", "/api/assignment/rules"); app.get("/api/assignment/rules", async (req, res) => {
+    const user = await requireAuth(req, res);
+    if (!user) return;
+    try {
+      const { assignmentRules } = await import("./shared-schema.js");
+      const { asc } = await import("drizzle-orm");
+      const rows = await db.select().from(assignmentRules)
+        .orderBy(asc(assignmentRules.priorityOrder), asc(assignmentRules.id));
+      res.json({ rules: rows });
+    } catch (e: any) { res.status(500).json({ message: e.message }); }
+  });
+
+  reg("post", "/api/assignment/rules"); app.post("/api/assignment/rules", async (req, res) => {
+    const user = await requireAuth(req, res);
+    if (!user) return;
+    if (!isManagerUser(user)) return res.status(403).json({ message: "Managers only" });
+    try {
+      const { assignmentRules } = await import("./shared-schema.js");
+      const { validateRuleConfig, ASSIGNMENT_RULE_TYPES } = await import("./assignment/rules.js");
+      const { name, ruleType, config, priorityOrder } = req.body || {};
+      if (!name || !ruleType) return res.status(400).json({ message: "name and ruleType are required" });
+      if (!ASSIGNMENT_RULE_TYPES.includes(ruleType)) {
+        return res.status(400).json({ message: `Invalid ruleType. Must be one of: ${ASSIGNMENT_RULE_TYPES.join(", ")}` });
+      }
+      const v = validateRuleConfig(ruleType, config || {});
+      if (!v.ok) return res.status(400).json({ message: v.error });
+      const [row] = await db.insert(assignmentRules).values({
+        name: String(name).slice(0, 255),
+        ruleType,
+        config: config || {},
+        priorityOrder: Number.isInteger(priorityOrder) ? priorityOrder : 0,
+        createdBy: user.id,
+      }).returning();
+      res.status(201).json({ rule: row });
+    } catch (e: any) { res.status(500).json({ message: e.message }); }
+  });
+
+  reg("put", "/api/assignment/rules/:id"); app.put("/api/assignment/rules/:id", async (req, res) => {
+    const user = await requireAuth(req, res);
+    if (!user) return;
+    if (!isManagerUser(user)) return res.status(403).json({ message: "Managers only" });
+    try {
+      const { assignmentRules } = await import("./shared-schema.js");
+      const { validateRuleConfig, ASSIGNMENT_RULE_TYPES } = await import("./assignment/rules.js");
+      const { eq, sql } = await import("drizzle-orm");
+      const id = Number(req.params.id);
+      const { name, ruleType, config, priorityOrder, isActive } = req.body || {};
+      const existing = await db.select().from(assignmentRules).where(eq(assignmentRules.id, id)).limit(1);
+      if (!existing.length) return res.status(404).json({ message: "Rule not found" });
+      const nextType = ruleType || existing[0].ruleType;
+      if (!ASSIGNMENT_RULE_TYPES.includes(nextType)) {
+        return res.status(400).json({ message: `Invalid ruleType. Must be one of: ${ASSIGNMENT_RULE_TYPES.join(", ")}` });
+      }
+      const v = validateRuleConfig(nextType, config !== undefined ? config : existing[0].config);
+      if (!v.ok) return res.status(400).json({ message: v.error });
+      const [row] = await db.update(assignmentRules).set({
+        name: name !== undefined ? String(name).slice(0, 255) : existing[0].name,
+        ruleType: nextType,
+        config: config !== undefined ? config : existing[0].config,
+        priorityOrder: Number.isInteger(priorityOrder) ? priorityOrder : existing[0].priorityOrder,
+        isActive: typeof isActive === "boolean" ? isActive : existing[0].isActive,
+        // Versioned: every edit bumps the version so audits can pin which version fired.
+        version: sql`${assignmentRules.version} + 1`,
+        updatedAt: new Date(),
+      }).where(eq(assignmentRules.id, id)).returning();
+      res.json({ rule: row });
+    } catch (e: any) { res.status(500).json({ message: e.message }); }
+  });
+
+  reg("delete", "/api/assignment/rules/:id"); app.delete("/api/assignment/rules/:id", async (req, res) => {
+    const user = await requireAuth(req, res);
+    if (!user) return;
+    if (!isManagerUser(user)) return res.status(403).json({ message: "Managers only" });
+    try {
+      const { assignmentRules } = await import("./shared-schema.js");
+      const { eq } = await import("drizzle-orm");
+      const id = Number(req.params.id);
+      await db.delete(assignmentRules).where(eq(assignmentRules.id, id));
+      res.json({ ok: true });
+    } catch (e: any) { res.status(500).json({ message: e.message }); }
+  });
+
+  // Manual assignment — always logged, history preserved on reassign.
+  reg("post", "/api/leads/:id/assign"); app.post("/api/leads/:id/assign", async (req, res) => {
+    const user = await requireAuth(req, res);
+    if (!user) return;
+    try {
+      const { leads, users, userCapacity, assignmentLog } = await import("./shared-schema.js");
+      const { eq } = await import("drizzle-orm");
+      const leadId = Number(req.params.id);
+      const { userId, reason } = req.body || {};
+      if (!Number.isInteger(userId) || userId <= 0) {
+        return res.status(400).json({ message: "userId is required" });
+      }
+      const leadRows = await db.select().from(leads).where(eq(leads.id, leadId)).limit(1);
+      if (!leadRows.length) return res.status(404).json({ message: "Lead not found" });
+      const target = await db.select().from(users).where(eq(users.id, userId)).limit(1);
+      if (!target.length || !target[0].isActive) {
+        return res.status(400).json({ message: "Cannot assign to an inactive or missing user" });
+      }
+      await db.update(leads).set({ assignedTo: userId }).where(eq(leads.id, leadId));
+      await db.insert(assignmentLog).values({
+        leadId,
+        assignedToUserId: userId,
+        ruleId: null,
+        ruleName: "manual",
+        reason: `Manual assignment by ${user.email}${reason ? `: ${String(reason).slice(0, 500)}` : ""}`,
+        assignedBy: user.id,
+      });
+      res.json({ ok: true, leadId, assignedTo: userId });
+    } catch (e: any) { res.status(500).json({ message: e.message }); }
+  });
+
+  // Unassign (kept in history as an assignment_log row with null user).
+  reg("post", "/api/leads/:id/unassign"); app.post("/api/leads/:id/unassign", async (req, res) => {
+    const user = await requireAuth(req, res);
+    if (!user) return;
+    try {
+      const { leads, assignmentLog } = await import("./shared-schema.js");
+      const { eq } = await import("drizzle-orm");
+      const leadId = Number(req.params.id);
+      const { reason } = req.body || {};
+      await db.update(leads).set({ assignedTo: null }).where(eq(leads.id, leadId));
+      await db.insert(assignmentLog).values({
+        leadId,
+        assignedToUserId: null,
+        ruleId: null,
+        ruleName: "manual-unassign",
+        reason: `Unassigned by ${user.email}${reason ? `: ${String(reason).slice(0, 500)}` : ""}`,
+        assignedBy: user.id,
+      });
+      res.json({ ok: true, leadId, assignedTo: null });
+    } catch (e: any) { res.status(500).json({ message: e.message }); }
+  });
+
+  // Bulk assign (Intake workspace): assign many leads to one agent in a
+  // single call. Mirrors the single-assign rules (active user, assignment_log
+  // row per lead). Body: { leadIds: number[], userId: number, reason?: string }
+  reg("post", "/api/leads/bulk-assign"); app.post("/api/leads/bulk-assign", async (req, res) => {
+    const user = await requireAuth(req, res);
+    if (!user) return;
+    try {
+      const { leads, users, assignmentLog } = await import("./shared-schema.js");
+      const { eq, inArray } = await import("drizzle-orm");
+      const rawIds: unknown[] = Array.isArray((req.body as any)?.leadIds) ? (req.body as any).leadIds : [];
+      const leadIds: number[] = [...new Set<number>(
+        rawIds.map((n) => Number(n)).filter((n) => Number.isInteger(n) && n > 0)
+      )].slice(0, 500);
+      const userId = Number((req.body as any)?.userId);
+      const reason = typeof (req.body as any)?.reason === "string" ? (req.body as any).reason.slice(0, 500) : "";
+      if (!leadIds.length) return res.status(400).json({ message: "leadIds[] is required" });
+      if (!Number.isInteger(userId) || userId <= 0) return res.status(400).json({ message: "userId is required" });
+      const target = await db.select().from(users).where(eq(users.id, userId)).limit(1);
+      if (!target.length || !target[0].isActive) {
+        return res.status(400).json({ message: "Cannot assign to an inactive or missing user" });
+      }
+      await db.update(leads).set({ assignedTo: userId }).where(inArray(leads.id, leadIds));
+      await db.insert(assignmentLog).values(
+        leadIds.map((leadId) => ({
+          leadId,
+          assignedToUserId: userId,
+          ruleId: null,
+          ruleName: "manual-bulk",
+          reason: `Bulk assignment by ${user.email}${reason ? `: ${reason}` : ""}`,
+          assignedBy: user.id,
+        }))
+      );
+      res.json({ ok: true, assigned: leadIds.length, assignedTo: userId });
+    } catch (e: any) { res.status(500).json({ message: e.message }); }
+  });
+
+  reg("get", "/api/leads/:id/assignment-history"); app.get("/api/leads/:id/assignment-history", async (req, res) => {
+    const user = await requireAuth(req, res);
+    if (!user) return;
+    try {
+      const { assignmentLog } = await import("./shared-schema.js");
+      const { eq, desc } = await import("drizzle-orm");
+      const leadId = Number(req.params.id);
+      const rows = await db.select().from(assignmentLog)
+        .where(eq(assignmentLog.leadId, leadId))
+        .orderBy(desc(assignmentLog.assignedAt))
+        .limit(50);
+      res.json({ history: rows });
+    } catch (e: any) { res.status(500).json({ message: e.message }); }
+  });
+
+  // Dry-run: which rule WOULD fire for a lead, without persisting.
+  reg("post", "/api/assignment/dry-run"); app.post("/api/assignment/dry-run", async (req, res) => {
+    const user = await requireAuth(req, res);
+    if (!user) return;
+    try {
+      const { leads } = await import("./shared-schema.js");
+      const { eq } = await import("drizzle-orm");
+      const { evaluateAssignment } = await import("./assignment/engine.js");
+      const leadId = Number(req.body?.leadId);
+      if (!leadId) return res.status(400).json({ message: "leadId is required" });
+      const rows = await db.select({ id: leads.id, state: leads.state, assignedTo: leads.assignedTo })
+        .from(leads).where(eq(leads.id, leadId)).limit(1);
+      if (!rows.length) return res.status(404).json({ message: "Lead not found" });
+      const decision = await evaluateAssignment({ id: rows[0].id, state: rows[0].state, assignedTo: rows[0].assignedTo });
+      // Resolve winner email for display.
+      let winnerEmail: string | null = null;
+      if (decision.assignedToUserId) {
+        const { users } = await import("./shared-schema.js");
+        const u = await db.select({ email: users.email }).from(users)
+          .where(eq(users.id, decision.assignedToUserId)).limit(1);
+        winnerEmail = u[0]?.email || null;
+      }
+      res.json({ leadId, decision: { ...decision, winnerEmail }, persisted: false });
+    } catch (e: any) { res.status(500).json({ message: e.message }); }
+  });
+
+  // Auto-assign: run the engine over unassigned leads.
+  reg("post", "/api/assignment/auto-assign"); app.post("/api/assignment/auto-assign", async (req, res) => {
+    const user = await requireAuth(req, res);
+    if (!user) return;
+    if (!isManagerUser(user)) return res.status(403).json({ message: "Managers only" });
+    try {
+      const { evaluateAssignment, persistAssignment, getUnassignedLeads } = await import("./assignment/engine.js");
+      const limit = Math.min(Math.max(Number(req.body?.limit) || 100, 1), 1000);
+      const unassigned = await getUnassignedLeads(limit);
+      let assigned = 0;
+      let skipped = 0;
+      const results: Array<{ leadId: number; assignedTo: number | null; ruleName: string | null }> = [];
+      for (const lead of unassigned) {
+        const decision = await evaluateAssignment(lead);
+        if (decision.assignedToUserId != null) {
+          await persistAssignment(lead.id, decision, null);
+          assigned++;
+        } else {
+          skipped++;
+        }
+        results.push({ leadId: lead.id, assignedTo: decision.assignedToUserId, ruleName: decision.ruleName });
+      }
+      res.json({ ok: true, scanned: unassigned.length, assigned, skipped, results: results.slice(0, 100) });
+    } catch (e: any) { res.status(500).json({ message: e.message }); }
+  });
+
+  // Unassigned leads + alert count for the dashboard/settings panel.
+  reg("get", "/api/assignment/unassigned"); app.get("/api/assignment/unassigned", async (req, res) => {
+    const user = await requireAuth(req, res);
+    if (!user) return;
+    try {
+      const { leads } = await import("./shared-schema.js");
+      const { eq, isNull, and, sql, asc } = await import("drizzle-orm");
+      const limit = Math.min(Math.max(Number(req.query.limit) || 50, 1), 200);
+      const rows = await db.select({
+        id: leads.id, address: leads.address, city: leads.city, state: leads.state,
+        ownerName: leads.ownerName, status: leads.status, createdAt: leads.createdAt,
+      }).from(leads)
+        .where(and(isNull(leads.assignedTo), isNull(leads.archivedAt)))
+        .orderBy(asc(leads.id))
+        .limit(limit);
+      const [{ count }] = await db.select({ count: sql<number>`count(*)::int` }).from(leads)
+        .where(and(isNull(leads.assignedTo), isNull(leads.archivedAt)));
+      res.json({ count: Number(count) || 0, leads: rows });
+    } catch (e: any) { res.status(500).json({ message: e.message }); }
+  });
+
+  // Per-agent capacity / availability / markets.
+  reg("get", "/api/assignment/capacity"); app.get("/api/assignment/capacity", async (req, res) => {
+    const user = await requireAuth(req, res);
+    if (!user) return;
+    if (!isManagerUser(user)) return res.status(403).json({ message: "Managers only" });
+    try {
+      const { users, userCapacity, leads } = await import("./shared-schema.js");
+      const { eq, sql } = await import("drizzle-orm");
+      const agents = await db.select({
+        id: users.id, email: users.email, firstName: users.firstName,
+        lastName: users.lastName, isActive: users.isActive, role: users.role,
+      }).from(users).where(eq(users.isActive, true));
+      const caps = await db.select().from(userCapacity);
+      const capByUser = new Map(caps.map((c) => [c.userId, c]));
+      const counts = await db.select({
+        userId: leads.assignedTo, count: sql<number>`count(*)::int`,
+      }).from(leads)
+        .where(sql`${leads.assignedTo} IS NOT NULL AND ${leads.archivedAt} IS NULL`)
+        .groupBy(leads.assignedTo);
+      const countByUser = new Map<number, number>();
+      for (const r of counts) if (r.userId != null) countByUser.set(r.userId, Number(r.count) || 0);
+      res.json({
+        agents: agents.map((a) => {
+          const cap = capByUser.get(a.id);
+          return {
+            ...a,
+            maxLeads: cap?.maxLeads ?? 50,
+            isAvailable: cap?.isAvailable ?? true,
+            markets: cap?.markets ?? [],
+            currentLeads: countByUser.get(a.id) ?? 0,
+          };
+        }),
+      });
+    } catch (e: any) { res.status(500).json({ message: e.message }); }
+  });
+
+  reg("put", "/api/assignment/capacity/:userId"); app.put("/api/assignment/capacity/:userId", async (req, res) => {
+    const user = await requireAuth(req, res);
+    if (!user) return;
+    if (!isManagerUser(user)) return res.status(403).json({ message: "Managers only" });
+    try {
+      const { userCapacity } = await import("./shared-schema.js");
+      const targetId = Number(req.params.userId);
+      if (!targetId) return res.status(400).json({ message: "Invalid user id" });
+      const { maxLeads, isAvailable, markets } = req.body || {};
+      const values: Record<string, unknown> = { userId: targetId, updatedAt: new Date() };
+      if (maxLeads !== undefined) {
+        const m = Number(maxLeads);
+        if (!Number.isInteger(m) || m < 0 || m > 10000) return res.status(400).json({ message: "maxLeads must be 0–10000" });
+        values.maxLeads = m;
+      }
+      if (isAvailable !== undefined) {
+        if (typeof isAvailable !== "boolean") return res.status(400).json({ message: "isAvailable must be boolean" });
+        values.isAvailable = isAvailable;
+      }
+      if (markets !== undefined) {
+        if (!Array.isArray(markets) || !markets.every((m) => typeof m === "string")) {
+          return res.status(400).json({ message: "markets must be an array of state codes" });
+        }
+        values.markets = markets.map((m: string) => m.trim().toUpperCase()).filter(Boolean);
+      }
+      const { userId: _uid, ...setValues } = values;
+      await db.insert(userCapacity).values(values as any)
+        .onConflictDoUpdate({ target: userCapacity.userId, set: setValues as any });
+      res.json({ ok: true });
+    } catch (e: any) { res.status(500).json({ message: e.message }); }
+  });
+
   await registerMediaRoutes(app, { requireAuth, requireActiveTeam });
 
   if (mode === "serverless") return null;

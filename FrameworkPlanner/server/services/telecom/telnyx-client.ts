@@ -24,6 +24,12 @@ export type TelnyxDialInput = {
   answeringMachineDetection?: { advanced?: boolean } | false;
   /** Timeout in seconds —Telnyx hangs up if unanswered. */
   timeoutSecs?: number;
+  /** Hard cap on total call duration in seconds (default 0 = unlimited). */
+  timeLimitSecs?: number;
+  /** Auto-bridge the answered call to the call referenced by linkTo. */
+  bridgeOnAnswer?: boolean;
+  /** Telnyx call_session_id of the first leg — required when bridgeOnAnswer is true. */
+  linkTo?: string;
 };
 
 export type TelnyxSmsInput = {
@@ -83,7 +89,7 @@ export class TelnyxClient {
     };
   }
 
-  async dial(input: TelnyxDialInput): Promise<{ callControlId: string }> {
+  async dial(input: TelnyxDialInput): Promise<{ callControlId: string; callSessionId: string | null }> {
     this.requireReady();
     const from = input.from || this.defaultFrom;
     if (!from) throw new Error("Missing from number for outbound call");
@@ -95,6 +101,9 @@ export class TelnyxClient {
     };
     if (input.clientState) body.client_state = input.clientState;
     if (input.timeoutSecs) body.timeout_secs = input.timeoutSecs;
+    if (input.timeLimitSecs) body.time_limit_secs = input.timeLimitSecs;
+    if (input.bridgeOnAnswer) body.bridge_on_answer = true;
+    if (input.linkTo) body.link_to = input.linkTo;
     if (input.answeringMachineDetection) {
       body.answering_machine_detection = input.answeringMachineDetection.advanced ? "advanced" : "disabled";
       body.answering_machine_detection_config = {
@@ -129,9 +138,12 @@ export class TelnyxClient {
       throw err;
     }
 
-    const callControlId = data?.data?.id || data?.call_control_id;
+    // Telnyx POST /v2/calls returns { data: { call_control_id, call_leg_id,
+    // call_session_id, ... } } — some older payloads used data.id.
+    const callControlId = data?.data?.call_control_id || data?.data?.id || data?.call_control_id;
     if (!callControlId) throw new Error("Telnyx dial response missing call id");
-    return { callControlId: String(callControlId) };
+    const callSessionId = data?.data?.call_session_id || data?.call_session_id || null;
+    return { callControlId: String(callControlId), callSessionId: callSessionId ? String(callSessionId) : null };
   }
 
   // RVM: play the voicemail audio into the answered call (voicemail box).
@@ -213,6 +225,27 @@ export class TelnyxClient {
     }
   }
 
+  async speak(callControlId: string, text: string, voice: string = "female"): Promise<void> {
+    this.requireReady();
+    const payload = String(text || "").trim().slice(0, 500);
+    if (!payload) throw new Error("Speak text cannot be empty");
+    const res = await fetch(`${this.baseUrl}/calls/${encodeURIComponent(callControlId)}/actions/speak`, {
+      method: "POST",
+      headers: this.headers(),
+      body: JSON.stringify({ payload, voice, language: "en-US" }),
+      signal: AbortSignal.timeout(10000),
+    });
+
+    if (!res.ok) {
+      const data: any = await res.json().catch(() => ({}));
+      const title = data?.errors?.[0]?.title || data?.error || data?.message || `Telnyx speak failed (${res.status})`;
+      const err = new Error(title) as any;
+      err.status = res.status;
+      err.code = data?.errors?.[0]?.code || data?.code || null;
+      throw err;
+    }
+  }
+
   async sendSms(input: TelnyxSmsInput): Promise<{ messageId: string }> {
     this.requireReady();
     const from = input.from || this.defaultFrom;
@@ -250,6 +283,44 @@ export class TelnyxClient {
     const messageId = data?.data?.id || data?.id;
     if (!messageId) throw new Error("Telnyx SMS response missing message id");
     return { messageId: String(messageId) };
+  }
+
+  /**
+   * Poll Telnyx for inbound SMS messages. Fallback when webhooks aren't delivering.
+   * Returns messages received since the given ISO timestamp.
+   */
+  async listInboundMessages(sinceIso?: string, limit = 50): Promise<Array<{
+    id: string;
+    from: string;
+    to: string;
+    body: string;
+    receivedAt: string;
+    direction: string;
+  }>> {
+    this.requireReady();
+    const params = new URLSearchParams();
+    params.set("filter[direction]", "inbound");
+    params.set("page[size]", String(Math.min(limit, 100)));
+    params.set("sort", "-created_at");
+    if (sinceIso) params.set("filter[created_at][gte]", sinceIso);
+    const res = await fetch(`${this.baseUrl}/messages?${params.toString()}`, {
+      headers: this.headers(),
+      signal: AbortSignal.timeout(15000),
+    });
+    const data: any = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      const title = data?.errors?.[0]?.title || `Telnyx list messages failed (${res.status})`;
+      throw new Error(title);
+    }
+    const items = data?.data || [];
+    return items.map((m: any) => ({
+      id: String(m.id || ""),
+      from: String(m.from?.phone_number || m.from || ""),
+      to: String(m.to?.[0]?.phone_number || m.to || ""),
+      body: String(m.text || m.body || ""),
+      receivedAt: String(m.created_at || m.received_at || ""),
+      direction: "inbound",
+    }));
   }
 
   async healthCheck(): Promise<{
@@ -488,6 +559,31 @@ export class TelnyxClient {
     }
   }
 
+  // Send DTMF digits from this leg (POST /v2/calls/{id}/actions/send_dtmf).
+  // Digits are heard by the other end — used for IVR navigation on bridged calls.
+  async sendDtmf(callControlId: string, digits: string, opts: { durationMillis?: number; commandId?: string } = {}): Promise<void> {
+    this.requireReady();
+    const body: Record<string, unknown> = { digits };
+    if (opts.durationMillis) body.duration_millis = opts.durationMillis;
+    if (opts.commandId) body.command_id = opts.commandId;
+    const res = await fetch(
+      `${this.baseUrl}/calls/${encodeURIComponent(callControlId)}/actions/send_dtmf`,
+      {
+        method: "POST",
+        headers: this.headers(),
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(10000),
+      },
+    );
+    if (!res.ok) {
+      const data: any = await res.json().catch(() => ({}));
+      const title = data?.errors?.[0]?.title || data?.message || `Telnyx send_dtmf failed (${res.status})`;
+      const err = new Error(title) as any;
+      err.status = res.status;
+      throw err;
+    }
+  }
+
   async transfer(callControlId: string, to: string): Promise<void> {
     this.requireReady();
     const res = await fetch(
@@ -541,6 +637,77 @@ export class TelnyxClient {
     }
   }
 
+  // Start recording a controlled call. POST /v2/calls/{call_control_id}/
+  // actions/record_start. For bridged two-leg sessions, issuing this on one
+  // leg with channels "both" captures the full bridge audio. Returns the
+  // provider recording_id for later retrieval.
+  async recordStart(
+    callControlId: string,
+    opts: { playBeep?: boolean; channels?: "single" | "both"; format?: "wav" | "mp3" } = {},
+  ): Promise<{ recordingId: string | null }> {
+    this.requireReady();
+    const res = await fetch(
+      `${this.baseUrl}/calls/${encodeURIComponent(callControlId)}/actions/record_start`,
+      {
+        method: "POST",
+        headers: this.headers(),
+        body: JSON.stringify({
+          play_beep: opts.playBeep ?? true,
+          channels: opts.channels ?? "both",
+          format: opts.format ?? "mp3",
+        }),
+        signal: AbortSignal.timeout(15000),
+      },
+    );
+    const data: any = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      const title = data?.errors?.[0]?.title || data?.message || `Telnyx record_start failed (${res.status})`;
+      const err = new Error(title) as any;
+      err.status = res.status;
+      throw err;
+    }
+    return { recordingId: data?.data?.recording_id ?? null };
+  }
+
+  // Stop an in-progress recording. POST .../actions/record_stop.
+  async recordStop(callControlId: string): Promise<void> {
+    this.requireReady();
+    const res = await fetch(
+      `${this.baseUrl}/calls/${encodeURIComponent(callControlId)}/actions/record_stop`,
+      { method: "POST", headers: this.headers(), body: JSON.stringify({}), signal: AbortSignal.timeout(15000) },
+    );
+    if (!res.ok) {
+      const data: any = await res.json().catch(() => ({}));
+      const title = data?.errors?.[0]?.title || data?.message || `Telnyx record_stop failed (${res.status})`;
+      const err = new Error(title) as any;
+      err.status = res.status;
+      throw err;
+    }
+  }
+
+  // Fetch recording metadata + fresh signed download URLs (the URLs from
+  // call.recording.saved expire). GET /v2/recordings/{recording_id}.
+  async getRecording(recordingId: string): Promise<{ recordingUrls: Record<string, string> | null; status: string | null; durationSeconds: number | null }> {
+    this.requireReady();
+    const res = await fetch(`${this.baseUrl}/recordings/${encodeURIComponent(recordingId)}`, {
+      headers: this.headers(),
+      signal: AbortSignal.timeout(15000),
+    });
+    const data: any = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      const title = data?.errors?.[0]?.title || data?.message || `Telnyx recording fetch failed (${res.status})`;
+      const err = new Error(title) as any;
+      err.status = res.status;
+      throw err;
+    }
+    const rec = data?.data || {};
+    return {
+      recordingUrls: rec.recording_urls ?? null,
+      status: rec.status ?? null,
+      durationSeconds: rec.duration_secs ?? rec.duration_seconds ?? null,
+    };
+  }
+
   // ── Webhook Signature Verification ────────────────────────────────────
   // Telnyx signs webhooks with Ed25519 using TELNYX_PUBLIC_KEY (the account
   // public key from Mission Control). Header name: Telnyx-Signature-Ed25519,
@@ -550,6 +717,7 @@ export class TelnyxClient {
   verifyWebhookSignature(
     payload: string | Buffer,
     signatureHeader: string,
+    timestampHeader?: string,
     toleranceSeconds?: number,
   ): boolean {
     const publicKey = process.env.TELNYX_PUBLIC_KEY;
@@ -559,36 +727,109 @@ export class TelnyxClient {
     try {
       const tolerance = toleranceSeconds ?? Number(process.env.TELNYX_WEBHOOK_SIGNING_TOLERANCE_SECONDS || "300");
 
-      // Parse header: t=<timestamp>,v1=<base64_signature>
-      const parts = String(signatureHeader).split(",").map((p) => p.trim());
-      const timestampStr = parts.find((p) => p.startsWith("t="));
-      const v1Sig = parts.find((p) => p.startsWith("v1="));
+      let timestamp: number;
+      let signatureB64: string;
 
-      if (!timestampStr || !v1Sig) return false;
+      // New format: separate telnyx-timestamp header + raw base64 signature
+      // Signed content: {timestamp}|{raw_body} (pipe, not dot)
+      if (timestampHeader) {
+        timestamp = parseInt(String(timestampHeader).trim(), 10);
+        if (Number.isNaN(timestamp)) return false;
+        signatureB64 = String(signatureHeader).trim();
+      } else {
+        // Old format: t=<timestamp>,v1=<base64_signature> in single header
+        const parts = String(signatureHeader).split(",").map((p) => p.trim());
+        const timestampStr = parts.find((p) => p.startsWith("t="));
+        const v1Sig = parts.find((p) => p.startsWith("v1="));
 
-      const timestamp = parseInt(timestampStr.slice(2), 10);
-      if (Number.isNaN(timestamp)) return false;
+        if (!timestampStr || !v1Sig) return false;
+
+        timestamp = parseInt(timestampStr.slice(2), 10);
+        if (Number.isNaN(timestamp)) return false;
+        signatureB64 = v1Sig.slice(3);
+      }
 
       // Check timestamp tolerance
       const now = Math.floor(Date.now() / 1000);
       if (Math.abs(now - timestamp) > tolerance) return false;
 
-      const signature = Buffer.from(v1Sig.slice(3), "base64");
+      const signature = Buffer.from(signatureB64, "base64");
       const body = Buffer.isBuffer(payload) ? payload : Buffer.from(String(payload));
-      const signedContent = Buffer.concat([Buffer.from(`${timestamp}.`), body]);
+      // Telnyx signs: {timestamp}|{raw_body} — pipe separator, not dot
+      const signedContent = Buffer.concat([Buffer.from(`${timestamp}|`), body]);
 
-      // TELNYX_PUBLIC_KEY is the base64-encoded DER SPKI key from the portal.
+      // TELNYX_PUBLIC_KEY from the portal is the RAW 32-byte Ed25519 public
+      // key (base64). Wrap it in the fixed RFC 8410 SPKI prefix so crypto can
+      // use it; a full DER SPKI (44+ bytes, 0x30 header) is used as-is.
       try {
+        const raw = Buffer.from(publicKey, "base64");
+        const der =
+          raw.length === 32
+            ? Buffer.concat([Buffer.from("302a300506032b6570032100", "hex"), raw])
+            : raw;
         const key = crypto.createPublicKey({
-          key: Buffer.from(publicKey, "base64"),
+          key: der,
           format: "der",
           type: "spki",
         });
         return crypto.verify(null, signedContent, key, signature);
       } catch {
-        // Fallback: accept a PEM/raw string key.
-        return crypto.verify(null, signedContent, publicKey, signature);
+        return false;
       }
+    } catch {
+      return false;
+    }
+  }
+
+  // Standard Webhooks signing scheme (svix-style): headers webhook-id,
+  // webhook-timestamp, webhook-signature. Signed content is
+  // `{id}.{timestamp}.{body}`; the signature is base64url Ed25519 and the
+  // header is `v1,<signature>` (v0 = HMAC, ignored here). Telnyx has been
+  // observed delivering this scheme alongside/instead of its own header.
+  verifyStandardWebhookSignature(
+    payload: string | Buffer,
+    webhookId: string,
+    timestampStr: string,
+    signatureHeader: string,
+    toleranceSeconds?: number,
+  ): boolean {
+    const publicKey = process.env.TELNYX_PUBLIC_KEY;
+    if (!publicKey || !webhookId || !timestampStr || !signatureHeader) return false;
+    if (!payload) return false;
+
+    try {
+      const timestamp = parseInt(String(timestampStr), 10);
+      if (Number.isNaN(timestamp)) return false;
+      const tolerance = toleranceSeconds ?? Number(process.env.TELNYX_WEBHOOK_SIGNING_TOLERANCE_SECONDS || "300");
+      const now = Math.floor(Date.now() / 1000);
+      if (Math.abs(now - timestamp) > tolerance) return false;
+
+      const body = Buffer.isBuffer(payload) ? payload : Buffer.from(String(payload));
+      const sigs = String(signatureHeader)
+        .split(" ")
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const signedContent = Buffer.concat([
+        Buffer.from(`${webhookId}.${timestamp}.`),
+        body,
+      ]);
+
+      const raw = Buffer.from(publicKey, "base64");
+      const der =
+        raw.length === 32
+          ? Buffer.concat([Buffer.from("302a300506032b6570032100", "hex"), raw])
+          : raw;
+      const key = crypto.createPublicKey({ key: der, format: "der", type: "spki" });
+
+      for (const sig of sigs) {
+        const value = sig.startsWith("v1,") || sig.startsWith("v1=") ? sig.slice(3) : sig;
+        const sigBuf = Buffer.from(value, "base64url");
+        if (sigBuf.length !== 64) continue;
+        try {
+          if (crypto.verify(null, signedContent, key, sigBuf)) return true;
+        } catch { /* try next */ }
+      }
+      return false;
     } catch {
       return false;
     }
@@ -598,14 +839,16 @@ export class TelnyxClient {
   // Starts an AI assistant on an active call. The assistant must exist in the
   // Telnyx account; transcripts arrive as ai_assistant.* webhook events.
 
-  async startAiAssistant(callControlId: string, assistantId: string): Promise<void> {
+  async startAiAssistant(callControlId: string, assistantId: string, greeting?: string): Promise<void> {
     this.requireReady();
+    const body: Record<string, unknown> = { assistant: { id: assistantId } };
+    if (greeting) body.greeting = greeting;
     const res = await fetch(
       `${this.baseUrl}/calls/${encodeURIComponent(callControlId)}/actions/ai_assistant_start`,
       {
         method: "POST",
         headers: this.headers(),
-        body: JSON.stringify({ assistant_id: assistantId }),
+        body: JSON.stringify(body),
         signal: AbortSignal.timeout(10000),
       },
     );

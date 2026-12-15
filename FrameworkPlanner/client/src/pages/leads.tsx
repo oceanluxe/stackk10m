@@ -1,3 +1,4 @@
+import { LEAD_PIPELINE_COLUMNS } from "@shared/pipeline-stages";
 import { Layout } from "@/components/layout/Layout";
 import { useActiveProgram } from "@/lib/activeProgram";
 import { useActiveProgramConfig } from "@/lib/programConfig";
@@ -53,10 +54,10 @@ import { Textarea } from "@/components/ui/textarea";
 import { Label } from "@/components/ui/label";
 import { Badge } from "@/components/ui/badge";
 import { Checkbox } from "@/components/ui/checkbox";
-import { Filter, Plus, Search, Building2, MoreHorizontal, Pencil, Trash2, Lightbulb, ListFilter, Columns2, Mic } from "lucide-react";
+import { Filter, Plus, Search, Building2, MoreHorizontal, Pencil, Trash2, Lightbulb, ListFilter, Columns2, Mic, UserPlus, Phone } from "lucide-react";
 import { useLocation } from "wouter";
 import { useInfiniteQuery, useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useMemo, useState, type MouseEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 import { useToast } from "@/hooks/use-toast";
 import { PipelineBoard } from "@/components/pipeline/PipelineBoard";
 import { useTruthfulCounts } from "@/hooks/useTruthfulCounts";
@@ -64,21 +65,16 @@ import { LeadPipelineCard } from "@/components/pipeline/LeadPipelineCard";
 import { EntityActivity } from "@/components/activity/EntityActivity";
 import { EntityTasksWidget } from "@/components/tasks/EntityTasksWidget";
 import { LeadNotesList } from "@/components/leads/LeadNotesList";
+import { LeadMatchedBuyers } from "@/components/leads/LeadMatchedBuyers";
 import { CrmImportExportDialog } from "@/components/crm/CrmImportExportDialog";
 import { SkipTraceJobPanel } from "@/components/skipTrace/SkipTraceJobPanel";
 import { VoiceActionDialog } from "@/components/leads/VoiceActionDialog";
 import { apiRequest } from "@/lib/queryClient";
 import { calendarUrl, dialerUrl, opportunityUrl, playgroundUrl, tasksUrl } from "@/lib/deepLinks";
 
-const statusOptions = [
-  { value: "new", label: "New" },
-  { value: "contacted", label: "Contacted" },
-  { value: "qualified", label: "Qualified" },
-  { value: "negotiation", label: "Negotiation" },
-  { value: "under_contract", label: "Under Contract" },
-  { value: "closed", label: "Closed" },
-  { value: "lost", label: "Lost" },
-];
+// Ticket 7: canonical lead stages (shared/pipeline-stages.ts) — the single
+// source of truth shared with the server and the opportunity board.
+const statusOptions = LEAD_PIPELINE_COLUMNS;
 
 const CUSTOM_SOURCE_VALUE = "__custom__";
 
@@ -194,6 +190,12 @@ export default function Leads() {
   const [filterOpen, setFilterOpen] = useState(false);
   const [filters, setFilters] = useState(() => parseFiltersFromUrl());
   const [appliedFilters, setAppliedFilters] = useState(filters);
+  // Local search input state — decoupled from filters so typing never
+  // triggers re-renders/remounts that steal input focus. Debounced into
+  // filters after the user pauses.
+  const [searchInput, setSearchInput] = useState(() => parseFiltersFromUrl().query || "");
+  // "Load all" progress — paced loading with a cap to avoid mobile browser meltdowns.
+  const [loadAllState, setLoadAllState] = useState<{ active: boolean; loaded: number; total: number } | null>(null);
   const [density, setDensity] = useState<"luxury" | "dense">("luxury");
   const [visibleColumns, setVisibleColumns] = useState<Record<string, boolean>>({
     address: true,
@@ -230,6 +232,28 @@ export default function Leads() {
   const activeProgram = useActiveProgram();
   const { program: activeProgramConfig } = useActiveProgramConfig();
   const leadsQueryKey = useMemo(() => ["leads", appliedFilters, activeProgram], [appliedFilters, activeProgram]);
+  // Debounce the search input into filters — typing stays in local state,
+  // filters (and the URL + data refetch) only update after a pause.
+  const searchFromTypingRef = useRef(false);
+  useEffect(() => {
+    const id = setTimeout(() => {
+      searchFromTypingRef.current = true;
+      setFilters(prev => prev.query === searchInput ? prev : { ...prev, query: searchInput });
+    }, 400);
+    return () => clearTimeout(id);
+  }, [searchInput]);
+  // Keep the input in sync when filters.query changes from elsewhere
+  // (view selection, clear-all, URL navigation) — but not when the change
+  // came from typing in this input.
+  useEffect(() => {
+    if (searchFromTypingRef.current) {
+      searchFromTypingRef.current = false;
+      return;
+    }
+    if (filters.query !== searchInput) {
+      setSearchInput(filters.query || "");
+    }
+  }, [filters.query]);
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
@@ -247,6 +271,9 @@ export default function Leads() {
     setExcludedIds(new Set());
   }, [selectionSignature]);
   const [selectedLeadId, setSelectedLeadId] = useState<number | null>(null);
+  const [isAssignOpen, setIsAssignOpen] = useState(false);
+  const [assignUserId, setAssignUserId] = useState("");
+  const [assignReason, setAssignReason] = useState("");
   const [isLeadSheetOpen, setIsLeadSheetOpen] = useState(false);
   // DEV-007: in-app delete confirmation. Native confirm() proved unreliable
   // (blocked/suppressed dialogs left the delete button looking inert), so the
@@ -1051,7 +1078,8 @@ export default function Leads() {
   };
 
   const filteredLeads = useMemo(() => {
-    return leads || [];
+    // Defensive: API may return null entries; filter them to prevent render crashes
+    return (leads || []).filter((l: any) => l != null && typeof l === "object");
   }, [leads]);
 
   // Gap 1: pipeline column headers count the full dataset, not the loaded
@@ -1073,6 +1101,43 @@ export default function Leads() {
     if (!selectedLeadId) return null;
     return (leads || []).find((l: any) => l.id === selectedLeadId) || null;
   }, [leads, selectedLeadId]);
+
+  // Ticket 12 — manual lead assignment
+  const { data: assignUsersData } = useQuery({
+    queryKey: ["/api/users"],
+    queryFn: async () => (await apiRequest("GET", "/api/users")).json(),
+    enabled: isAssignOpen,
+  });
+  const assignUsers: any[] = (assignUsersData?.users || []).filter((u: any) => u.isActive !== false);
+
+  const assignLeadMutation = useMutation({
+    mutationFn: async ({ leadId, userId, reason }: { leadId: number; userId: number; reason: string }) =>
+      (await apiRequest("POST", `/api/leads/${leadId}/assign`, { userId, reason })).json(),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["leads"] });
+      queryClient.invalidateQueries({ queryKey: ["/api/assignment/unassigned"] });
+      setIsAssignOpen(false); setAssignUserId(""); setAssignReason("");
+      toast({ title: "Lead assigned" });
+    },
+    onError: (e: any) => toast({ title: "Assignment failed", description: e.message, variant: "destructive" }),
+  });
+
+  const autoAssignLeadMutation = useMutation({
+    mutationFn: async (leadId: number) => {
+      const dr = await (await apiRequest("POST", "/api/assignment/dry-run", { leadId })).json();
+      if (!dr.decision?.assignedToUserId) throw new Error(dr.decision?.reason || "No rule fired for this lead");
+      return (await apiRequest("POST", `/api/leads/${leadId}/assign`, {
+        userId: dr.decision.assignedToUserId,
+        reason: `Auto-assigned via rule "${dr.decision.ruleName}"`,
+      })).json();
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["leads"] });
+      queryClient.invalidateQueries({ queryKey: ["/api/assignment/unassigned"] });
+      toast({ title: "Lead auto-assigned by routing rules" });
+    },
+    onError: (e: any) => toast({ title: "Auto-assign failed", description: e.message, variant: "destructive" }),
+  });
 
   const selectedCount = useMemo(() => {
     if (selectionMode === "all_filtered") return Math.max(0, leadsTotal - excludedIds.size);
@@ -1228,7 +1293,7 @@ export default function Leads() {
 
   return (
     <Layout>
-      <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+      <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 min-w-0">
         <div className="space-y-1">
           <h1 className="text-3xl font-bold tracking-tight">Leads Pipeline</h1>
           <p className="text-muted-foreground">Manage and track your active property leads.</p>
@@ -1259,13 +1324,13 @@ export default function Leads() {
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <CrmImportExportDialog entityType="lead" />
-          <div className="relative hidden md:block">
+          <div className="relative">
             <Search className="absolute left-2.5 top-2.5 h-4 w-4 text-muted-foreground" />
             <Input
               placeholder="Search leads..."
               className="w-[160px] pl-9 lg:w-[200px]"
-              value={filters.query}
-              onChange={(e) => setFilters(prev => ({ ...prev, query: e.target.value }))}
+              value={searchInput}
+              onChange={(e) => setSearchInput(e.target.value)}
               data-testid="input-leads-search"
             />
           </div>
@@ -1404,6 +1469,21 @@ export default function Leads() {
 
           <Button variant="outline" size="sm" onClick={() => setDensity((d) => (d === "dense" ? "luxury" : "dense"))}>
             {density === "dense" ? "Dense" : "Luxury"}
+          </Button>
+
+          {/* Quick filter: only leads with a phone number — one tap, no sheet digging. */}
+          <Button
+            variant={filters.contactPresence === "phone_only" ? "default" : "outline"}
+            size="sm"
+            onClick={() => {
+              const next = filters.contactPresence === "phone_only" ? "" : "phone_only";
+              setFilters((prev: any) => ({ ...prev, contactPresence: next }));
+            }}
+            title="Show only leads with a phone number"
+            data-testid="button-leads-has-phone"
+          >
+            <Phone className="mr-2 h-4 w-4" />
+            Has phone
           </Button>
 
           <Sheet open={filterOpen} onOpenChange={setFilterOpen}>
@@ -1563,7 +1643,7 @@ export default function Leads() {
                   </div>
                 </div>
 
-                <div className="grid grid-cols-2 gap-3">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div className="space-y-2">
                     <Label>Created From</Label>
                     <Input type="date" value={filters.createdFrom} onChange={(e) => setFilters((prev: any) => ({ ...prev, createdFrom: e.target.value }))} />
@@ -1574,7 +1654,7 @@ export default function Leads() {
                   </div>
                 </div>
 
-                <div className="grid grid-cols-2 gap-3">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div className="space-y-2">
                     <Label>Last Touch From</Label>
                     <Input type="date" value={filters.lastTouchFrom} onChange={(e) => setFilters((prev: any) => ({ ...prev, lastTouchFrom: e.target.value }))} />
@@ -1585,7 +1665,7 @@ export default function Leads() {
                   </div>
                 </div>
 
-                <div className="grid grid-cols-2 gap-3">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div className="space-y-2">
                     <Label>Next Follow-up From</Label>
                     <Input type="date" value={filters.nextFollowUpFrom} onChange={(e) => setFilters((prev: any) => ({ ...prev, nextFollowUpFrom: e.target.value }))} />
@@ -1617,21 +1697,40 @@ export default function Leads() {
                 variant="outline"
                 size="sm"
                 onClick={async () => {
-                  let guard = 0;
-                  while (guard < 50) {
-                    guard += 1;
-                    const res = await fetchNextPage();
-                    const pages = (res as any)?.data?.pages || [];
-                    const last = pages[pages.length - 1];
-                    const total = Number(last?.total || 0);
-                    const loaded = pages.reduce((acc: number, p: any) => acc + (Array.isArray(p?.items) ? p.items.length : 0), 0);
-                    if (!total || loaded >= total) break;
+                  // Paced "load all": fetch page-by-page with a short breather
+                  // between pages so the UI can paint and mobile browsers don't
+                  // choke. Capped at 2,000 items — beyond that, use filters to
+                  // narrow down instead of loading everything into memory.
+                  const MAX_LOAD_ALL = 2000;
+                  setLoadAllState({ active: true, loaded: 0, total: 0 });
+                  try {
+                    let guard = 0;
+                    while (guard < 50) {
+                      guard += 1;
+                      const res = await fetchNextPage();
+                      const pages = (res as any)?.data?.pages || [];
+                      const last = pages[pages.length - 1];
+                      const total = Number(last?.total || 0);
+                      const loaded = pages.reduce((acc: number, p: any) => acc + (Array.isArray(p?.items) ? p.items.length : 0), 0);
+                      setLoadAllState({ active: true, loaded, total });
+                      if (!total || loaded >= total) break;
+                      if (loaded >= MAX_LOAD_ALL) {
+                        toast({ title: `Loaded ${loaded.toLocaleString()} leads`, description: `Capped at ${MAX_LOAD_ALL.toLocaleString()} for performance — use filters to narrow down.` });
+                        break;
+                      }
+                      // Let the UI breathe between pages (paint + GC).
+                      await new Promise((r) => setTimeout(r, 120));
+                    }
+                  } finally {
+                    setLoadAllState(null);
                   }
                 }}
-                disabled={isFetchingNextPage}
+                disabled={isFetchingNextPage || !!loadAllState?.active}
                 data-testid="button-leads-load-all"
               >
-                Load all
+                {loadAllState?.active
+                  ? `Loading… ${loadAllState.loaded.toLocaleString()}${loadAllState.total ? ` / ${loadAllState.total.toLocaleString()}` : ""}`
+                  : "Load all"}
               </Button>
             </>
           ) : null}
@@ -1819,7 +1918,7 @@ export default function Leads() {
 
           <Dialog open={isAddDialogOpen} onOpenChange={setIsAddDialogOpen}>
             <DialogTrigger asChild>
-              <Button size="sm" className="bg-primary hover:bg-primary/90" data-testid="button-add-lead">
+              <Button size="default" className="bg-[#D4AF37] hover:bg-[#D4AF37]/90 text-black font-semibold shadow-lg" data-testid="button-add-lead">
                 <Plus className="mr-2 h-4 w-4" />
                 Add Lead
               </Button>
@@ -2114,7 +2213,8 @@ export default function Leads() {
         </TabsList>
 
         <TabsContent value="list" className="mt-4">
-          <div className="rounded-md border bg-card shadow-sm overflow-x-auto">
+          {/* Desktop table — hidden on mobile in favor of the card list below */}
+          <div className="hidden md:block rounded-md border bg-card shadow-sm overflow-x-auto">
             <Table className="min-w-[800px]">
               <TableHeader>
                 <TableRow>
@@ -2136,7 +2236,7 @@ export default function Leads() {
                   {visibleColumns.value ? <TableHead>Value</TableHead> : null}
                   {visibleColumns.contact ? <TableHead>Contact</TableHead> : null}
                   {visibleColumns.notes ? <TableHead>Notes</TableHead> : null}
-                  <TableHead className="text-right">Actions</TableHead>
+                  <TableHead className="text-right sticky right-0 bg-card shadow-[-1px_0_0_rgba(0,0,0,0.05)] z-10">Actions</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -2188,7 +2288,7 @@ export default function Leads() {
                         {lead.lastNotePreview ? <div className="text-xs text-muted-foreground truncate max-w-[240px]" title={String(lead.lastNotePreview)}>{String(lead.lastNotePreview)}</div> : null}
                       </TableCell>
                     ) : null}
-                    <TableCell className="text-right">
+                    <TableCell className="text-right sticky right-0 bg-card z-10">
                       <div className="flex items-center justify-end gap-2">
                         {lead.linkedPropertyId ? (
                           <Button
@@ -2295,6 +2395,67 @@ export default function Leads() {
               <div className="text-center py-8 text-muted-foreground">No leads yet. Create one to get started!</div>
             )}
           </div>
+          {/* Mobile card list — agents work leads on phones; the 800px table
+              is unreachable without horizontal scrolling. Cards show the
+              essentials: address, owner, status, score, tap-to-call. */}
+          <div className="md:hidden space-y-2">
+            {filteredLeads.map((lead: any) => (
+              <div
+                key={lead.id}
+                className="rounded-lg border bg-card p-3 flex gap-3 cursor-pointer active:bg-muted/40"
+                onClick={() => openLead(lead.id)}
+                data-testid={`card-lead-${lead.id}`}
+              >
+                <div onClick={(e) => e.stopPropagation()} className="pt-0.5 shrink-0">
+                  <Checkbox
+                    checked={isSelected(Number(lead.id))}
+                    onCheckedChange={(v) => toggleRow(Number(lead.id), !!v)}
+                    aria-label={`Select lead ${lead.address}`}
+                  />
+                </div>
+                <div className="flex-1 min-w-0">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <p className="font-medium text-sm truncate" title={`${lead.address || ""}, ${lead.city || ""}`}>
+                        {lead.address}, {lead.city}
+                      </p>
+                      <p className="text-xs text-muted-foreground truncate" title={String(lead.ownerName || "")}>
+                        {lead.ownerName || "Unknown owner"}
+                      </p>
+                    </div>
+                    {visibleColumns.score ? (
+                      <span className="shrink-0 rounded-md bg-muted px-2 py-1 text-xs font-semibold" title="Lead score">
+                        {lead.relasScore || "—"}
+                      </span>
+                    ) : null}
+                  </div>
+                  <div className="mt-2 flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      {visibleColumns.status ? (
+                        <Badge variant="outline" className={getStatusBadgeColor(lead.status)}>
+                          {pipelineColumnsWithMissing.find((s) => s.value === lead.status)?.label || lead.status}
+                        </Badge>
+                      ) : null}
+                    </div>
+                    {lead.ownerPhone ? (
+                      <a
+                        href={`tel:${lead.ownerPhone}`}
+                        onClick={(e) => e.stopPropagation()}
+                        className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-primary text-primary-foreground shadow-sm active:scale-95"
+                        aria-label={`Call ${lead.ownerName || lead.address}`}
+                        data-testid={`button-call-lead-${lead.id}`}
+                      >
+                        <Phone className="h-4 w-4" />
+                      </a>
+                    ) : null}
+                  </div>
+                </div>
+              </div>
+            ))}
+            {filteredLeads.length === 0 && (
+              <div className="text-center py-8 text-muted-foreground text-sm">No leads yet. Create one to get started!</div>
+            )}
+          </div>
         </TabsContent>
 
         <TabsContent value="pipeline" className="mt-4">
@@ -2359,6 +2520,10 @@ export default function Leads() {
                   {pipelineColumnsWithMissing.find((s) => s.value === selectedLead.status)?.label || selectedLead.status}
                 </Badge>
                 <div className="flex items-center gap-2">
+                  <Button variant="outline" size="sm" onClick={() => { setAssignUserId(""); setAssignReason(""); setIsAssignOpen(true); }}>
+                    <UserPlus className="mr-2 h-4 w-4" />
+                    {selectedLead.assignedTo ? "Reassign" : "Assign"}
+                  </Button>
                   <Button variant="outline" size="sm" onClick={() => openVoiceForLeadId(selectedLead.id)}>
                     <Mic className="mr-2 h-4 w-4" />
                     Voice
@@ -2369,7 +2534,7 @@ export default function Leads() {
 
               <CustomFields defs={activeProgramConfig.customFields} entity="lead" values={(selectedLead as any).customFields} />
               <div className="grid grid-cols-2 gap-3 text-sm">
-                <div>
+                <div className="min-w-0">
                   <div className="text-xs text-muted-foreground">Phone</div>
                   <div className="font-medium">
                     {selectedLead.ownerPhone ? (
@@ -2381,11 +2546,11 @@ export default function Leads() {
                     )}
                   </div>
                 </div>
-                <div>
+                <div className="min-w-0">
                   <div className="text-xs text-muted-foreground">Email</div>
                   <div className="font-medium">
                     {selectedLead.ownerEmail ? (
-                      <a className="underline underline-offset-2" href={`mailto:${selectedLead.ownerEmail}`}>
+                      <a className="underline underline-offset-2 break-all" href={`mailto:${selectedLead.ownerEmail}`}>
                         {selectedLead.ownerEmail}
                       </a>
                     ) : (
@@ -2410,6 +2575,10 @@ export default function Leads() {
               <SkipTraceJobPanel entityType="lead" entityId={selectedLead.id} />
 
               <EntityTasksWidget entityType="lead" entityId={selectedLead.id} />
+
+              <div>
+                <LeadMatchedBuyers leadId={selectedLead.id} />
+              </div>
 
               <div>
                 <LeadNotesList leadId={selectedLead.id} />
@@ -2466,6 +2635,53 @@ export default function Leads() {
         </SheetContent>
       </Sheet>
 
+      {/* Ticket 12 — manual lead assignment */}
+      <Dialog open={isAssignOpen} onOpenChange={setIsAssignOpen}>
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle>{selectedLead?.assignedTo ? "Reassign lead" : "Assign lead"}</DialogTitle>
+            <DialogDescription>
+              {selectedLead ? `${selectedLead.address}, ${selectedLead.city}, ${selectedLead.state}` : ""} — reassignment is logged and preserves history.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-4 py-2">
+            <div className="space-y-2">
+              <Label>Agent</Label>
+              <Select value={assignUserId} onValueChange={setAssignUserId}>
+                <SelectTrigger><SelectValue placeholder="Select an agent…" /></SelectTrigger>
+                <SelectContent>
+                  {assignUsers.map((u: any) => (
+                    <SelectItem key={u.id} value={String(u.id)}>
+                      {[u.firstName, u.lastName].filter(Boolean).join(" ") || u.email} ({u.email})
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+            <div className="space-y-2">
+              <Label>Reason (optional)</Label>
+              <Textarea value={assignReason} onChange={(e) => setAssignReason(e.target.value)}
+                placeholder="Why is this lead going to this agent?" rows={2} />
+            </div>
+          </div>
+          <DialogFooter className="flex-wrap gap-2">
+            <Button variant="outline" onClick={() => selectedLead && autoAssignLeadMutation.mutate(selectedLead.id)}
+              disabled={autoAssignLeadMutation.isPending}>
+              Auto (rules)
+            </Button>
+            <div className="flex-1" />
+            <Button variant="outline" onClick={() => setIsAssignOpen(false)}>Cancel</Button>
+            <Button
+              disabled={!assignUserId || assignLeadMutation.isPending}
+              onClick={() => selectedLead && assignLeadMutation.mutate({
+                leadId: selectedLead.id, userId: Number(assignUserId), reason: assignReason.trim(),
+              })}>
+              {assignLeadMutation.isPending ? "Assigning…" : "Assign"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
       <Dialog
         open={!!editingLead}
         onOpenChange={(open) => {
@@ -2483,28 +2699,28 @@ export default function Leads() {
             <div className="grid gap-4 py-4">
               <div className="grid grid-cols-4 items-center gap-4">
                 <Label htmlFor="edit-address" className="text-right">Address</Label>
-                <Input id="edit-address" className="col-span-3" value={editingLead.address} onChange={(e) => setEditingLead({...editingLead, address: e.target.value})} data-testid="input-edit-address" />
+                <Input id="edit-address" className="col-span-3" value={editingLead?.address || ""} onChange={(e) => setEditingLead({...editingLead, address: e.target.value})} data-testid="input-edit-address" />
               </div>
               <div className="grid grid-cols-4 items-center gap-4">
                 <Label htmlFor="edit-city" className="text-right">City</Label>
-                <Input id="edit-city" className="col-span-3" value={editingLead.city} onChange={(e) => setEditingLead({...editingLead, city: e.target.value})} data-testid="input-edit-city" />
+                <Input id="edit-city" className="col-span-3" value={editingLead?.city || ""} onChange={(e) => setEditingLead({...editingLead, city: e.target.value})} data-testid="input-edit-city" />
               </div>
               <div className="grid grid-cols-4 items-center gap-4">
                 <Label htmlFor="edit-zip" className="text-right">Zip Code</Label>
-                <Input id="edit-zip" className="col-span-3" value={editingLead.zipCode} onChange={(e) => setEditingLead({...editingLead, zipCode: e.target.value})} data-testid="input-edit-zip" />
+                <Input id="edit-zip" className="col-span-3" value={editingLead?.zipCode || ""} onChange={(e) => setEditingLead({...editingLead, zipCode: e.target.value})} data-testid="input-edit-zip" />
               </div>
               <div className="grid grid-cols-4 items-center gap-4">
                 <Label htmlFor="edit-owner" className="text-right">Owner</Label>
-                <Input id="edit-owner" className="col-span-3" value={editingLead.ownerName} onChange={(e) => setEditingLead({...editingLead, ownerName: e.target.value})} data-testid="input-edit-owner" />
+                <Input id="edit-owner" className="col-span-3" value={editingLead?.ownerName || ""} onChange={(e) => setEditingLead({...editingLead, ownerName: e.target.value})} data-testid="input-edit-owner" />
               </div>
               <div className="grid grid-cols-4 items-center gap-4">
                 <Label htmlFor="edit-phone" className="text-right">Phone</Label>
-                <Input id="edit-phone" className="col-span-3" value={editingLead.ownerPhone || ""} onChange={(e) => setEditingLead({...editingLead, ownerPhone: e.target.value})} data-testid="input-edit-phone" />
+                <Input id="edit-phone" className="col-span-3" value={editingLead?.ownerPhone || ""} onChange={(e) => setEditingLead({...editingLead, ownerPhone: e.target.value})} data-testid="input-edit-phone" />
               </div>
               <div className="grid grid-cols-4 items-center gap-4">
                 <Label htmlFor="edit-source" className="text-right">Lead Source</Label>
                 <Select
-                  value={String(editingLead.source || "")}
+                  value={String(editingLead?.source || "")}
                   onValueChange={(value) => {
                     if (value !== CUSTOM_SOURCE_VALUE) setEditLeadOtherSource("");
                     setEditingLead({ ...editingLead, source: value });
@@ -2523,7 +2739,7 @@ export default function Leads() {
                   </SelectContent>
                 </Select>
               </div>
-              {String(editingLead.source || "") === CUSTOM_SOURCE_VALUE && (
+              {String(editingLead?.source || "") === CUSTOM_SOURCE_VALUE && (
                 <div className="grid grid-cols-4 items-center gap-4">
                   <Label htmlFor="edit-source-other" className="text-right">Other</Label>
                   <Input
@@ -2538,11 +2754,11 @@ export default function Leads() {
               )}
               <div className="grid grid-cols-4 items-center gap-4">
                 <Label htmlFor="edit-estimatedValue" className="text-right">Est. Value</Label>
-                <Input id="edit-estimatedValue" type="number" min="0" step="1000" placeholder="250000" className="col-span-3" value={editingLead.estimatedValue || ""} onChange={(e) => setEditingLead({...editingLead, estimatedValue: e.target.value})} data-testid="input-edit-value" />
+                <Input id="edit-estimatedValue" type="number" min="0" step="1000" placeholder="250000" className="col-span-3" value={editingLead?.estimatedValue || ""} onChange={(e) => setEditingLead({...editingLead, estimatedValue: e.target.value})} data-testid="input-edit-value" />
               </div>
               <div className="grid grid-cols-4 items-center gap-4">
                 <Label htmlFor="edit-status" className="text-right">Status</Label>
-                <Select value={editingLead.status} onValueChange={(value) => setEditingLead({...editingLead, status: value})}>
+                <Select value={editingLead?.status || ""} onValueChange={(value) => setEditingLead({...editingLead, status: value})}>
                   <SelectTrigger className="col-span-3" data-testid="select-edit-status">
                     <SelectValue placeholder="Select status" />
                   </SelectTrigger>
@@ -2555,7 +2771,7 @@ export default function Leads() {
               </div>
               <div className="grid grid-cols-4 items-center gap-4">
                 <Label htmlFor="edit-assignedTo" className="text-right">Assigned To</Label>
-                <Select value={String(editingLead.assignedTo || "")} onValueChange={(value) => setEditingLead({ ...editingLead, assignedTo: value })}>
+                <Select value={String(editingLead?.assignedTo || "")} onValueChange={(value) => setEditingLead({ ...editingLead, assignedTo: value })}>
                   <SelectTrigger className="col-span-3" data-testid="select-edit-assigned-to">
                     <SelectValue placeholder="Unassigned" />
                   </SelectTrigger>
@@ -2571,6 +2787,32 @@ export default function Leads() {
               </div>
             </div>
           )}
+              <div className="border-t pt-4">
+                <div className="text-sm font-medium mb-2">Consent & Do Not Contact</div>
+                <p className="text-xs text-muted-foreground mb-3">Campaigns only send to opted-in recipients. Do Not Call hard-suppresses every channel.</p>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <label className="flex items-center gap-2 text-sm">
+                    <Checkbox checked={!!editingLead?.smsConsent} onCheckedChange={(v) => setEditingLead({ ...editingLead, smsConsent: !!v })} data-testid="checkbox-sms-consent" />
+                    SMS consent
+                  </label>
+                  <label className="flex items-center gap-2 text-sm">
+                    <Checkbox checked={!!editingLead?.emailConsent} onCheckedChange={(v) => setEditingLead({ ...editingLead, emailConsent: !!v })} data-testid="checkbox-email-consent" />
+                    Email consent
+                  </label>
+                  <label className="flex items-center gap-2 text-sm">
+                    <Checkbox checked={!!editingLead?.doNotCall} onCheckedChange={(v) => setEditingLead({ ...editingLead, doNotCall: !!v })} data-testid="checkbox-dnc" />
+                    Do Not Call
+                  </label>
+                  <label className="flex items-center gap-2 text-sm">
+                    <Checkbox checked={!!editingLead?.doNotText} onCheckedChange={(v) => setEditingLead({ ...editingLead, doNotText: !!v })} data-testid="checkbox-dnt" />
+                    Do Not Text
+                  </label>
+                  <label className="flex items-center gap-2 text-sm">
+                    <Checkbox checked={!!editingLead?.doNotEmail} onCheckedChange={(v) => setEditingLead({ ...editingLead, doNotEmail: !!v })} data-testid="checkbox-dne" />
+                    Do Not Email
+                  </label>
+                </div>
+              </div>
           <DialogFooter>
             <Button
               variant="outline"

@@ -5,6 +5,7 @@ import { Area, AreaChart, ResponsiveContainer, Tooltip, XAxis, YAxis, CartesianG
 import { useQuery } from "@tanstack/react-query";
 import { useMemo } from "react";
 import { MotivationalBanner } from "@/components/dashboard/MotivationalBanner";
+import { PendingDocsBanner } from "@/components/onboarding/PendingDocsBanner";
 import { PipelineBar } from "@/components/dashboard/PipelineBar";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { ScrollArea } from "@/components/ui/scroll-area";
@@ -91,6 +92,11 @@ export default function Dashboard() {
   // Gap 1: headline counts from the full dataset (TEST/archived excluded);
   // locally loaded rows are only the loading/error fallback.
   const { counts: truthful } = useTruthfulCounts();
+  // Single-call dashboard summary — replaces 9 separate queries for KPIs
+  const { data: summary } = useQuery<any>({
+    queryKey: ['/api/dashboard/summary'],
+    staleTime: 60000, // Cache for 1 minute
+  });
 
   const tasksKey = useMemo(() => {
     const now = new Date();
@@ -241,6 +247,9 @@ export default function Dashboard() {
   }, [leads, tasks, contractDocuments, contracts, stats, truthful]);
 
   const kpiData = useMemo(() => {
+    // Use summary endpoint when available (1 query vs 9) — fall back to client calc
+    const useSummary = !!summary?.leads;
+
     // N1: revenue comes from the shared metrics helper (same rule as Analytics)
     // so the two pages can't disagree on dollars.
     // DEV-002: the deal ledger feeds the helper too, so pipeline closes count.
@@ -250,17 +259,48 @@ export default function Dashboard() {
     // opportunities rows the pipeline board counts (stage === 'closed') —
     // the KPI and /opportunities can no longer disagree. Revenue stays
     // ledger-derived above.
-    const closedDeals = serverOr(truthful?.opportunitiesByStage?.closed, properties.filter((p: any) => String(p.stage || "") === "closed").length);
+    // Truthful full-dataset counts first, then main's summary endpoint,
+    // then locally loaded rows.
+    const closedDeals = serverOr(
+      truthful?.opportunitiesByStage?.closed,
+      useSummary ? Number(summary.properties.closed || 0) : properties.filter((p: any) => String(p.stage || "") === "closed").length,
+    );
 
-    const activeLeads = serverOr(truthful?.leadsActive, typeof stats?.activeLeads === "number"
-      ? stats.activeLeads
-      : leads.filter((lead: any) =>
-          lead.status === 'new' || lead.status === 'contacted' || lead.status === 'qualified'
-        ).length);
+    const activeLeads = serverOr(
+      truthful?.leadsActive,
+      useSummary
+        ? Number(summary.leads.active || 0)
+        : typeof stats?.activeLeads === "number"
+          ? stats.activeLeads
+          : leads.filter((lead: any) =>
+              lead.status === 'new' || lead.status === 'contacted' || lead.status === 'qualified'
+            ).length,
+    );
 
     const dealsInPipeline = serverOr(truthful?.contractDocumentsInFlight, contractDocuments.filter(doc =>
       doc.status === 'draft' || doc.status === 'sent' || doc.status === 'executed'
     ).length);
+    const dealsInPipelineCount = dealsInPipeline;
+
+    // Pipeline value: use summary when available, else client-side calc
+    // over the in-flight contract documents.
+    const pipelineValue = useSummary
+      ? Number(summary.contracts.pipelineValue || 0)
+      : contractDocuments
+          .filter(doc => doc.status === 'draft' || doc.status === 'sent' || doc.status === 'executed')
+          .reduce((sum: number, doc: any) => {
+            try {
+              const md = doc.mergeData
+                ? typeof doc.mergeData === "string"
+                  ? JSON.parse(doc.mergeData)
+                  : doc.mergeData
+                : {};
+              const fee = parseFloat(String(md?.closingData?.assignmentFee ?? md?.assignmentFee ?? doc.assignmentFee ?? "0"));
+              return sum + (Number.isFinite(fee) ? fee : 0);
+            } catch {
+              return sum;
+            }
+          }, 0);
 
     const totalLeads = serverOr(truthful?.leadsTotal, typeof stats?.activeLeads === "number" ? stats.activeLeads : leads.length);
     const conversionRate = totalLeads > 0 
@@ -291,10 +331,19 @@ export default function Dashboard() {
       },
       {
         title: "Deals in Pipeline",
-        value: dealsInPipeline.toString(),
-        change: `${serverOr(truthful?.contractDocumentsTotal, contractDocuments.length)} total contracts`,
+        value: dealsInPipelineCount.toString(),
+        change: pipelineValue > 0 ? `$${pipelineValue.toLocaleString()} potential` : `${serverOr(truthful?.contractDocumentsTotal, contractDocuments.length)} total contracts`,
         trend: "neutral",
         icon: Briefcase,
+        description: "",
+        href: "/contracts?tab=list&statusIn=draft,sent,executed",
+      },
+      {
+        title: "Pipeline Value",
+        value: pipelineValue > 0 ? `$${pipelineValue.toLocaleString()}` : "$0",
+        change: dealsInPipelineCount > 0 ? `${dealsInPipelineCount} active deals` : "No active deals",
+        trend: "up",
+        icon: DollarSign,
         description: "",
         href: "/contracts?tab=list&statusIn=draft,sent,executed",
       },
@@ -308,7 +357,7 @@ export default function Dashboard() {
         href: "/analytics",
       }
     ];
-  }, [leads, properties, contracts, contractDocuments, stats, dealLedger, truthful]);
+  }, [leads, properties, contracts, contractDocuments, stats, dealLedger, truthful, summary]);
 
   const groupedActivityLogs = useMemo((): ActivityLog[] => {
     const windowMs = 15 * 60 * 1000;
@@ -411,6 +460,7 @@ export default function Dashboard() {
   return (
     <Layout>
       <MotivationalBanner />
+      <PendingDocsBanner />
       <PipelineBar />
       <div className="flex flex-col gap-2">
         <h1 className="text-3xl font-bold tracking-tight text-foreground" data-testid="page-title">{garden ? "All Programs (Garden)" : programLabel(program, "dashboard")}</h1>
@@ -507,8 +557,8 @@ export default function Dashboard() {
                         )
                       }
                     >
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="text-sm font-medium truncate">{l.address || "Lead"}</div>
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="text-sm font-medium line-clamp-2">{l.address || "Lead"}</div>
                         <div className="text-xs text-muted-foreground">{formatTimeAgo(l.lastTouchAt || null)}</div>
                       </div>
                       <div className="text-xs text-muted-foreground truncate">{[l.city, l.state].filter(Boolean).join(", ")}</div>
@@ -537,8 +587,8 @@ export default function Dashboard() {
                       className="w-full rounded-md border border-border px-2 py-2 text-left hover:bg-muted/50"
                       onClick={() => setLocation(`/today`)}
                     >
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="text-sm font-medium truncate">{t.title || "Task"}</div>
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="text-sm font-medium line-clamp-2">{t.title || "Task"}</div>
                         <div className="text-xs text-muted-foreground">{t.dueAt ? new Date(t.dueAt).toLocaleDateString() : ""}</div>
                       </div>
                       <div className="text-xs text-muted-foreground truncate">Overdue</div>
@@ -567,8 +617,8 @@ export default function Dashboard() {
                       className="w-full rounded-md border border-border px-2 py-2 text-left hover:bg-muted/50"
                       onClick={() => setLocation(`/today`)}
                     >
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="text-sm font-medium truncate">{t.title || "Follow-up"}</div>
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="text-sm font-medium line-clamp-2">{t.title || "Follow-up"}</div>
                         <div className="text-xs text-muted-foreground">{t.dueAt ? formatTimeAgo(t.dueAt) : ""}</div>
                       </div>
                       <div className="text-xs text-muted-foreground truncate">{String(t.type || "").replaceAll("_", " ")}</div>
@@ -603,8 +653,8 @@ export default function Dashboard() {
                         className="w-full rounded-md border border-border px-2 py-2 text-left hover:bg-muted/50"
                         onClick={() => setLocation(`/contracts/${c.id}`)}
                       >
-                        <div className="flex items-center justify-between gap-2">
-                          <div className="text-sm font-medium truncate">{c.title || "Contract"}</div>
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="text-sm font-medium line-clamp-2">{c.title || "Contract"}</div>
                           <Badge variant="outline" className="shrink-0">{days === 0 ? "Today" : `${days}d left`}</Badge>
                         </div>
                         <div className="text-xs text-muted-foreground truncate">Expires {new Date(c.expiresAt).toLocaleDateString()}</div>
@@ -638,8 +688,8 @@ export default function Dashboard() {
                       className="w-full rounded-md border border-border px-2 py-2 text-left hover:bg-muted/50"
                       onClick={() => setLocation(`/contracts/${c.id}`)}
                     >
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="text-sm font-medium truncate">{c.title || "Contract"}</div>
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="text-sm font-medium line-clamp-2">{c.title || "Contract"}</div>
                         <Badge variant="destructive" className="shrink-0 capitalize">{String(c.status || "expired")}</Badge>
                       </div>
                       <div className="text-xs text-muted-foreground truncate">Expired {new Date(c.expiresAt).toLocaleDateString()}</div>
@@ -672,8 +722,8 @@ export default function Dashboard() {
                       className="w-full rounded-md border border-border px-2 py-2 text-left hover:bg-muted/50"
                       onClick={() => setLocation(`/contracts?tab=list&statusIn=draft,sent,executed`)}
                     >
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="text-sm font-medium truncate">{c.title || "Contract"}</div>
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="text-sm font-medium line-clamp-2">{c.title || "Contract"}</div>
                         <Badge variant="outline" className="capitalize">{String(c.status || "")}</Badge>
                       </div>
                       <div className="text-xs text-muted-foreground truncate">{c.documentType || "contract"}</div>
@@ -758,11 +808,15 @@ export default function Dashboard() {
         </Card>
 
         <Card className="col-span-3 hover-elevate">
-          <CardHeader>
+          <CardHeader className="flex-row items-start justify-between space-y-0">
             <CardTitle className="flex items-center gap-2">
               <Activity className="h-5 w-5" />
               Team Activity Feed
             </CardTitle>
+            <Button variant="ghost" size="sm" className="h-7 gap-1 px-2 text-xs text-muted-foreground" onClick={() => setLocation("/team")} data-testid="team-pulse-link">
+              View all
+              <ArrowUpRight className="h-3.5 w-3.5" />
+            </Button>
           </CardHeader>
           <CardContent>
             <ScrollArea className="h-[300px] pr-4">
@@ -873,25 +927,25 @@ export default function Dashboard() {
             </CardTitle>
           </CardHeader>
           <CardContent>
-            <div className="grid grid-cols-2 gap-4">
-              <div className="text-center p-4 bg-muted/30 rounded-lg">
-                <p className="text-3xl font-bold">{serverOr(truthful?.opportunitiesTotal, properties.length)}</p>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div className="text-center p-4 bg-muted/30 rounded-lg min-w-0">
+                <p className="text-3xl font-bold break-words">{serverOr(truthful?.opportunitiesTotal, properties.length)}</p>
                 <p className="text-sm text-muted-foreground">Total Properties</p>
               </div>
-              <div className="text-center p-4 bg-green-500/10 rounded-lg">
-                <p className="text-3xl font-bold text-green-600">
+              <div className="text-center p-4 bg-green-500/10 rounded-lg min-w-0">
+                <p className="text-3xl font-bold text-green-600 break-words">
                   {serverOr(truthful?.opportunitiesByStatus?.active, properties.filter((p: any) => p.status === 'active').length)}
                 </p>
                 <p className="text-sm text-muted-foreground">Active</p>
               </div>
-              <div className="text-center p-4 bg-blue-500/10 rounded-lg">
-                <p className="text-3xl font-bold text-blue-600">
+              <div className="text-center p-4 bg-blue-500/10 rounded-lg min-w-0">
+                <p className="text-3xl font-bold text-blue-600 break-words">
                   {serverOr(truthful?.opportunitiesByStage?.under_contract, properties.filter((p: any) => p.status === 'under_contract').length)}
                 </p>
                 <p className="text-sm text-muted-foreground">Under Contract</p>
               </div>
-              <div className="text-center p-4 bg-purple-500/10 rounded-lg">
-                <p className="text-3xl font-bold text-purple-600">
+              <div className="text-center p-4 bg-purple-500/10 rounded-lg min-w-0">
+                <p className="text-3xl font-bold text-purple-600 break-words">
                   {serverOr(truthful?.opportunitiesByStage?.sold, properties.filter((p: any) => p.status === 'sold').length)}
                 </p>
                 <p className="text-sm text-muted-foreground">Sold</p>

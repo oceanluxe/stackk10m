@@ -17,13 +17,38 @@ import { useAuth } from "@/contexts/AuthContext";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { useLocation } from "wouter";
+import { ThemeToggle } from "@/components/system/ThemeToggle";
 
 interface NotificationItem {
   id: number;
+  type: string;
   title: string;
-  description: string | null;
-  read: boolean;
-  createdAt: string;
+  body: string | null;
+  description?: string | null;
+  entity_type?: string | null;
+  entityType?: string | null;
+  entity_id?: number | null;
+  entityId?: number | null;
+  read?: boolean;
+  is_read?: boolean;
+  created_at?: string;
+  createdAt?: string;
+}
+
+function notifRead(n: NotificationItem): boolean {
+  return n.read ?? n.is_read ?? false;
+}
+function notifBody(n: NotificationItem): string | null {
+  return n.body ?? n.description ?? null;
+}
+function notifTime(n: NotificationItem): string {
+  return n.createdAt ?? n.created_at ?? new Date().toISOString();
+}
+function notifEntity(n: NotificationItem): { type: string | null; id: number | null } {
+  return {
+    type: n.entityType ?? n.entity_type ?? null,
+    id: n.entityId ?? n.entity_id ?? null,
+  };
 }
 
 function useCurrentDateTime() {
@@ -68,10 +93,23 @@ export function Header() {
   const [query, setQuery] = React.useState("");
   const [debounced, setDebounced] = React.useState("");
   const [open, setOpen] = React.useState(false);
+  // Track whether the popover was opened by typing (vs. programmatic close).
+  // This decouples the open state from keystrokes so Radix focus management
+  // doesn't steal input focus on every character.
+  const userTypingRef = React.useRef(false);
   React.useEffect(() => {
     const t = setTimeout(() => setDebounced(query.trim()), 250);
     return () => clearTimeout(t);
   }, [query]);
+  // Open the popover when the debounced query is searchable, but never
+  // toggle it closed on keystrokes — only explicit dismiss closes it.
+  React.useEffect(() => {
+    if (userTypingRef.current && debounced.length >= 2) {
+      setOpen(true);
+    } else if (debounced.length < 2) {
+      setOpen(false);
+    }
+  }, [debounced]);
   const { data: searchData, isFetching: searching } = useQuery<any>({
     queryKey: ["/api/search", debounced],
     queryFn: async () => {
@@ -89,29 +127,46 @@ export function Header() {
     requestAnimationFrame(() => searchInputRef.current?.focus());
   };
 
-  const { data: notifications = [] } = useQuery<NotificationItem[]>({
-    queryKey: [`/api/users/${user?.id}/notifications?limit=10`],
+  const { data: notifData } = useQuery<{ items: NotificationItem[]; unreadCount: number }>({
+    queryKey: ["/api/notifications"],
     enabled: !!user?.id,
+    refetchInterval: 30000,
   });
-
-  const unreadCount = notifications.filter(n => !n.read).length;
+  const notifications = notifData?.items || [];
+  const unreadCount = notifData?.unreadCount ?? notifications.filter(n => !n.read).length;
 
   const markAllAsRead = useMutation({
     mutationFn: async () => {
-      const res = await fetch(`/api/users/${user?.id}/notifications/read-all`, {
-        method: "PATCH",
+      const res = await fetch(`/api/notifications/read-all`, {
+        method: "POST",
         credentials: "include",
       });
       if (!res.ok) throw new Error(await res.text());
       return res.json();
     },
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: [`/api/users/${user?.id}/notifications?limit=10`] });
-      queryClient.invalidateQueries({ queryKey: [`/api/users/${user?.id}/notifications`] });
+      queryClient.invalidateQueries({ queryKey: ["/api/notifications"] });
     },
   });
 
+  const markOneRead = useMutation({
+    mutationFn: async (id: number) => {
+      const res = await fetch(`/api/notifications/${id}/read`, { method: "POST", credentials: "include" });
+      if (!res.ok) throw new Error(await res.text());
+      return res.json();
+    },
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["/api/notifications"] }),
+  });
+
+  const openNotification = (n: NotificationItem) => {
+    markOneRead.mutate(n.id);
+    const { type, id } = notifEntity(n);
+    if (type === "lead" && id) setLocation(`/leads?highlight=${id}`);
+    else setLocation("/notifications");
+  };
+
   const formatTime = (dateString: string) => {
+    if (!dateString) return "";
     const date = new Date(dateString);
     const now = new Date();
     const diffMs = now.getTime() - date.getTime();
@@ -128,7 +183,7 @@ export function Header() {
   const dateString = now.toLocaleDateString([], { weekday: "short", month: "short", day: "numeric" });
 
   return (
-    <header className="sticky top-0 z-30 flex h-16 w-full min-w-0 items-center border-b bg-background px-4 md:px-6 shadow-sm gap-4">
+    <header className="sticky top-0 z-30 flex h-16 w-full min-w-0 items-center border-b bg-background px-4 md:px-6 shadow-sm gap-4 lg-header">
       <TooltipProvider>
         <Tooltip>
           <TooltipTrigger asChild>
@@ -178,14 +233,40 @@ export function Header() {
             value={query}
             onChange={(e) => {
               const v = e.target.value;
+              userTypingRef.current = true;
               setQuery(v);
-              setOpen(v.trim().length >= 2);
             }}
-            onFocus={() => setOpen(query.trim().length >= 2)}
+            onFocus={() => {
+              userTypingRef.current = true;
+              if (query.trim().length >= 2) setOpen(true);
+            }}
+            onBlur={() => {
+              // Delay so click selection still works; only close if not selecting
+              setTimeout(() => {
+                userTypingRef.current = false;
+              }, 200);
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") {
+                setOpen(false);
+                userTypingRef.current = false;
+                searchInputRef.current?.blur();
+              }
+            }}
             data-testid="input-global-search"
           />
-          {/* Popover anchored to a hidden span — does NOT wrap the Input */}
-          <Popover open={open} onOpenChange={setOpen}>
+          {/* Popover anchored to a hidden span — does NOT wrap the Input.
+              modal={false} prevents Radix from stealing input focus. */}
+          <Popover open={open} onOpenChange={(v) => {
+            // Only allow closing via explicit dismiss (selection, Escape, outside click).
+            // Never auto-close on keystrokes while the user is typing.
+            if (!v) {
+              userTypingRef.current = false;
+              setOpen(false);
+            } else {
+              setOpen(true);
+            }
+          }} modal={false}>
             <PopoverTrigger asChild>
               <span className="absolute inset-0 -z-10" tabIndex={-1} aria-hidden="true" />
             </PopoverTrigger>
@@ -234,6 +315,7 @@ export function Header() {
       </div>
       
       <div className="flex items-center gap-4">
+        <ThemeToggle className="text-muted-foreground hover:text-foreground shrink-0" />
         <Popover>
           <PopoverTrigger asChild>
             <Button 
@@ -272,16 +354,16 @@ export function Header() {
                 notifications.slice(0, 10).map((n) => (
                   <button
                     key={n.id}
-                    className={`w-full text-left px-4 py-3 border-b hover:bg-muted/40 ${n.read ? "" : "bg-primary/5"}`}
-                    onClick={() => setLocation("/notifications")}
+                    className={`w-full text-left px-4 py-3 border-b hover:bg-muted/40 ${notifRead(n) ? "" : "bg-primary/5"}`}
+                    onClick={() => openNotification(n)}
                   >
                     <div className="flex items-start justify-between gap-3">
                       <div className="min-w-0">
                         <div className="text-sm font-medium truncate">{n.title}</div>
-                        {n.description && <div className="text-xs text-muted-foreground truncate mt-0.5">{n.description}</div>}
-                        <div className="text-xs text-muted-foreground mt-1">{formatTime(n.createdAt)}</div>
+                        {notifBody(n) && <div className="text-xs text-muted-foreground truncate mt-0.5">{notifBody(n)}</div>}
+                        <div className="text-xs text-muted-foreground mt-1">{formatTime(notifTime(n))}</div>
                       </div>
-                      {!n.read && <div className="mt-1 h-2 w-2 rounded-full bg-primary" />}
+                      {!notifRead(n) && <div className="mt-1 h-2 w-2 rounded-full bg-primary" />}
                     </div>
                   </button>
                 ))

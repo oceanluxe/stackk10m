@@ -5,8 +5,27 @@ import { telnyx } from "./telnyx-client.js";
 import { storage } from "../../storage.js";
 import { createTask } from "../tasks/task-service.js";
 import { emitTelephonyEventToAll } from "../../telephony/ws.js";
-import { handleWebhookEvent as handleSessionCallEvent, handleAiSessionEvent as handleSessionAiEvent } from "./call-sessions.js";
+import { handleWebhookEvent as handleSessionCallEvent, handleAiSessionEvent as handleSessionAiEvent, handleInsightResultEvent } from "./call-sessions.js";
 import { getRvmAudioUrl } from "../rvm/provider.js";
+
+/**
+ * Post a notification to Discord via webhook URL from env.
+ * Non-blocking: failures are logged but never break webhook processing.
+ */
+async function notifyDiscord(content: string): Promise<void> {
+  const webhookUrl = process.env.DISCORD_TELNYX_WEBHOOK_URL;
+  if (!webhookUrl) return;
+  try {
+    await fetch(webhookUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ content: content.slice(0, 1900) }),
+      signal: AbortSignal.timeout(5000),
+    });
+  } catch (e) {
+    console.error("Discord notification failed:", (e as Error).message);
+  }
+}
 
 export function createTelnyxWebhookRouter() {
   const router = Router();
@@ -16,14 +35,33 @@ export function createTelnyxWebhookRouter() {
       const signatureHeader = String(
         req.headers["telnyx-signature-ed25519"] || req.headers["telnyx-signature"] || "",
       );
+      // New Telnyx format uses separate telnyx-timestamp header
+      const timestampHeader = String(req.headers["telnyx-timestamp"] || "");
       const rawBody: Buffer = Buffer.isBuffer((req as any).rawBody)
         ? (req as any).rawBody
         : Buffer.from(JSON.stringify(req.body || {}));
 
       // When a public key is configured, reject unsigned/invalid webhooks so
-      // forged events never mutate call logs or leads.
+      // forged events never mutate call logs or leads. Two schemes are
+      // accepted: Telnyx's own header and the Standard Webhooks headers.
       if (process.env.TELNYX_PUBLIC_KEY) {
-        if (!signatureHeader || !telnyx.verifyWebhookSignature(rawBody, signatureHeader)) {
+        const whId = String(req.headers["webhook-id"] || "");
+        const whTs = String(req.headers["webhook-timestamp"] || "");
+        const whSig = String(req.headers["webhook-signature"] || "");
+        const okStandard = Boolean(whId && whTs && whSig) && telnyx.verifyStandardWebhookSignature(rawBody, whId, whTs, whSig);
+        const okTelnyx = Boolean(signatureHeader) && telnyx.verifyWebhookSignature(rawBody, signatureHeader, timestampHeader || undefined);
+        if (!okStandard && !okTelnyx) {
+          // DEBUG: Detailed logging to diagnose signature failures
+          console.error("Telnyx webhook signature rejected - DEBUG", {
+            hasTelnyxHeader: Boolean(signatureHeader),
+            telnyxHeaderPrefix: signatureHeader.substring(0, 30),
+            hasStandardHeaders: Boolean(whId && whTs && whSig),
+            bodyLength: rawBody.length,
+            bodyPrefix: rawBody.toString().substring(0, 100),
+            hasRawBody: Buffer.isBuffer((req as any).rawBody),
+            publicKeyPrefix: process.env.TELNYX_PUBLIC_KEY?.substring(0, 20),
+            publicKeyLength: process.env.TELNYX_PUBLIC_KEY?.length,
+          });
           return res.status(401).json({ error: "Invalid webhook signature" });
         }
       }
@@ -32,13 +70,32 @@ export function createTelnyxWebhookRouter() {
       const eventType = String(event?.data?.event_type || event?.event_type || "unknown");
       const eventId = String(event?.data?.id || event?.id || event?.data?.event_id || "");
 
+      // Track webhook receipt: this is the heartbeat that proves Telnyx is
+      // actually delivering events to us. If this timestamp goes stale, the
+      // webhook URL is likely not configured in the Telnyx portal.
+      try {
+        await storage.setAppSetting("TELNYX_LAST_WEBHOOK_AT", new Date().toISOString());
+      } catch (e) {
+        // Non-blocking: don't fail the webhook if settings write fails.
+        console.error("Failed to update TELNYX_LAST_WEBHOOK_AT:", e);
+      }
+
       // Process inline: on serverless (Vercel) the function is frozen as soon
       // as the response is sent, so setImmediate/setTimeout background work
       // never runs. Await the (idempotent) processing before responding so the
       // call state machine actually advances in production.
-      if (!(await claimEvent(eventId, eventType))) {
+      //
+      // 2-SECOND RULE (Telnyx): Telnyx requires a 2xx within 2000ms or it
+      // times out and retries once, then gives up. To stay inside the budget:
+      // respond 200 immediately after the lightweight claim, then continue
+      // heavy processing. The claim makes retries idempotent.
+      const claimed = await claimEvent(eventId, eventType);
+      if (!claimed) {
         return res.status(200).json({ received: true, eventType, duplicate: true });
       }
+      // Respond NOW — inside Telnyx's 2s budget. Heavy work continues below;
+      // Vercel drains the event loop after response, so this still completes.
+      res.status(200).json({ received: true, eventType });
       try {
         if (eventType.startsWith("call.")) {
           await handleCallEvent(event);
@@ -49,6 +106,8 @@ export function createTelnyxWebhookRouter() {
         } else if (eventType.startsWith("ai_assistant.")) {
           await handleAiAssistantEvent(event);
           await handleSessionAiEvent(event);
+        } else if (eventType === "conversation_insight_result") {
+          await handleInsightResultEvent(event);
         }
       } catch (err) {
         console.error("Telnyx webhook processing error:", err);
@@ -59,7 +118,6 @@ export function createTelnyxWebhookRouter() {
           }
         } catch { /* ignore */ }
       }
-      res.status(200).json({ received: true, eventType });
     } catch (error: any) {
       console.error("Telnyx webhook error:", error);
       // Always acknowledge to prevent Telnyx retries
@@ -83,6 +141,38 @@ function decodeRvmClientState(raw: unknown): { audioAssetId: number | null } {
     return { audioAssetId: Number.isFinite(id) ? id : null };
   } catch {
     return { audioAssetId: null };
+  }
+}
+
+// client_state on agent-less dials carries { kind: "speak_on_answer", text } (base64).
+function decodeSpeakClientState(raw: unknown): { text: string | null } {
+  try {
+    const b64 = String(raw || "");
+    if (!b64) return { text: null };
+    const json = JSON.parse(Buffer.from(b64, "base64").toString("utf8"));
+    if (json?.kind !== "speak_on_answer") return { text: null };
+    const text = String(json.text || "").trim().slice(0, 500);
+    return { text: text || null };
+  } catch {
+    return { text: null };
+  }
+}
+
+// client_state on AI outbound dials carries { kind: "ai_outbound", assistantId, greeting } (base64).
+function decodeAiOutboundClientState(raw: unknown): { assistantId: string | null; greeting: string | null } {
+  try {
+    const b64 = String(raw || "");
+    if (!b64) return { assistantId: null, greeting: null };
+    const json = JSON.parse(Buffer.from(b64, "base64").toString("utf8"));
+    if (json?.kind !== "ai_outbound") return { assistantId: null, greeting: null };
+    const assistantId = String(json.assistantId || "").trim();
+    const greeting = String(json.greeting || "").trim();
+    return {
+      assistantId: assistantId || null,
+      greeting: greeting || null,
+    };
+  } catch {
+    return { assistantId: null, greeting: null };
   }
 }
 
@@ -241,9 +331,138 @@ async function findInboundByAgentLeg(agentLegCc: string): Promise<any | null> {
     return null;
   }
 }
+// ── Parked-outbound WebRTC dialer (WebRTC browser leg → PSTN leg) ─────────
+
+// The browser softphone attaches this client_state to newCall(); the SIP
+// credential connection must have "Park Outbound Calls" enabled so the parked
+// leg arrives here with the same client_state, and we dial + bridge the PSTN
+// leg (https://developers.telnyx.com/docs/voice/webrtc/use-cases/outbound-dialer).
+function decodeWebrtcDialClientState(raw: unknown): { destinationNumber: string | null; userId: number | null } {
+  try {
+    const b64 = String(raw || "");
+    if (!b64) return { destinationNumber: null, userId: null };
+    const json = JSON.parse(Buffer.from(b64, "base64").toString("utf8"));
+    if (json?.kind !== "webrtc_dial") return { destinationNumber: null, userId: null };
+    const dest = String(json.destinationNumber || "").trim() || null;
+    const uid = Number(json.userId);
+    return { destinationNumber: dest, userId: Number.isFinite(uid) && uid > 0 ? uid : null };
+  } catch {
+    return { destinationNumber: null, userId: null };
+  }
+}
+
+function parseCallLogMeta(raw: unknown): Record<string, any> {
+  if (!raw) return {};
+  if (typeof raw === "object") return raw as Record<string, any>;
+  try { return JSON.parse(String(raw)) || {}; } catch { return {}; }
+}
+
+function escapeLike(value: string): string {
+  return value.replace(/[\\%_]/g, (m) => `\\${m}`);
+}
+
+function eventTypeIs(expected: string, event: any): boolean {
+  return String(event?.data?.event_type || event?.event_type || "") === expected;
+}
+
+// Most recent dialer-registered call log not yet bound to a call leg.
+async function findPendingWebrtcDialLog(userId: number | null, destination: string): Promise<any | null> {
+  try {
+    const result = await pool.query(
+      `SELECT id, user_id, metadata FROM call_logs
+       WHERE call_control_id IS NULL
+         AND metadata::text LIKE '%"webrtcPending":true%'
+         AND metadata::text LIKE $1
+       ORDER BY id DESC
+       LIMIT 1`,
+      [`%${escapeLike(destination)}%`],
+    );
+    return (result as any).rows?.[0] || null;
+  } catch (e) {
+    console.error("findPendingWebrtcDialLog failed:", e);
+    return null;
+  }
+}
+
+// Compliance: re-verify do-not-call at the webhook, independent of the UI.
+async function isDncBlockedDestination(destination: string): Promise<boolean> {
+  try {
+    const digits = String(destination).replace(/\D/g, "");
+    const last10 = digits.slice(-10);
+    if (last10.length < 7) return false;
+    const leads = await pool.query(
+      `SELECT 1 FROM leads
+       WHERE do_not_call = true
+         AND regexp_replace(COALESCE(owner_phone, ''), '\\D', '', 'g') LIKE $1
+       LIMIT 1`,
+      [`%${last10}%`],
+    );
+    if ((leads as any).rows?.length) return true;
+    const contacts = await pool.query(
+      `SELECT 1 FROM contacts
+       WHERE do_not_call = true
+         AND regexp_replace(COALESCE(phone, ''), '\\D', '', 'g') LIKE $1
+       LIMIT 1`,
+      [`%${last10}%`],
+    );
+    return Boolean((contacts as any).rows?.length);
+  } catch (e) {
+    console.error("isDncBlockedDestination failed (non-blocking):", e);
+    return false;
+  }
+}
+
+async function handleParkedWebrtcLeg(payload: any, browserLegCc: string) {
+  const { destinationNumber, userId } = decodeWebrtcDialClientState(payload.client_state);
+  if (!destinationNumber) return; // not a dialer-initiated parked leg
+  const log = await findPendingWebrtcDialLog(userId, destinationNumber);
+  try {
+    if (await isDncBlockedDestination(destinationNumber)) {
+      await telnyx.hangup(browserLegCc).catch(() => {});
+      if (log?.id) {
+        await pool.query(
+          `UPDATE call_logs SET status = 'failed', ended_at = NOW(),
+             metadata = $1 WHERE id = $2`,
+          [JSON.stringify({ ...parseCallLogMeta(log.metadata), webrtcPending: false, error: "do_not_call" }), log.id],
+        );
+      }
+      return;
+    }
+    const dial = await telnyx.dial({ to: destinationNumber, from: String(process.env.TELNYX_DEFAULT_FROM_NUMBER || "") });
+    if (log?.id) {
+      const meta = parseCallLogMeta(log.metadata);
+      await pool.query(
+        `UPDATE call_logs
+         SET call_control_id = $1, status = 'ringing', metadata = $2
+         WHERE id = $3`,
+        [
+          browserLegCc,
+          JSON.stringify({ ...meta, webrtcPending: false, webrtcCallControlId: browserLegCc, pstnCallControlId: dial.callControlId }),
+          log.id,
+        ],
+      );
+    }
+    emitTelephonyEventToAll({
+      type: "call_state_changed",
+      payload: { callControlId: browserLegCc, state: "ringing", direction: "outbound" },
+    } as any);
+  } catch (e: any) {
+    console.error("Parked WebRTC → PSTN dial failed:", e);
+    await telnyx.hangup(browserLegCc).catch(() => {});
+    if (log?.id) {
+      await pool.query(
+        `UPDATE call_logs SET status = 'failed', ended_at = NOW(),
+           metadata = $1 WHERE id = $2`,
+        [JSON.stringify({ ...parseCallLogMeta(log.metadata), webrtcPending: false, error: String(e?.message || e) }), log.id],
+      ).catch(() => {});
+    }
+  }
+}
+
 // ── Call Events ────────────────────────────────────────────────────────────
 
 async function handleCallEvent(event: any) {
+  // Telnyx sends direction as "incoming" for inbound calls; accept both forms.
   // Telnyx envelope: { data: { event_type, id, payload: { ... } } }
   const payload = event?.data?.payload || event?.data || event;
   const callControlId = String(payload.call_control_id || "");
@@ -263,6 +482,115 @@ async function handleCallEvent(event: any) {
   const direction = payload.direction || "outbound";
 
   if (!callControlId) return;
+
+  // Inbound call answered: start the AI assistant with greeting
+  // (Telnyx sends direction as "incoming" for inbound; accept both forms.)
+  if ((direction === "inbound" || direction === "incoming") && eventTypeIs("call.answered", event)) {
+    try {
+      const apiKey = process.env.TELNYX_API_KEY;
+      // Get assistant ID from env or app setting
+      let assistantId = String(process.env.TELNYX_AI_ASSISTANT_ID || "").trim();
+      if (!assistantId) {
+        try {
+          const { storage } = await import("../../storage.js");
+          assistantId = String(await storage.getAppSetting("TELNYX_AI_ASSISTANT_ID") || "").trim();
+        } catch {}
+      }
+      if (apiKey && callControlId && assistantId) {
+        console.log(`[webhook] Starting AI assistant ${assistantId} on inbound call ${callControlId}`);
+        const aiRes = await fetch(
+          `https://api.telnyx.com/v2/calls/${callControlId}/actions/ai_assistant_start`,
+          {
+            method: "POST",
+            headers: {
+              "Authorization": `Bearer ${apiKey}`,
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({
+              assistant: { id: assistantId },
+              // Greeting is configured in the Telnyx AI Assistant itself
+            }),
+          }
+        );
+        if (aiRes.ok) {
+          console.log(`[webhook] AI assistant started on inbound call ${callControlId}`);
+        } else {
+          const errText = await aiRes.text();
+          console.error(`[webhook] Failed to start AI: ${aiRes.status} ${errText.slice(0, 200)}`);
+        }
+      } else {
+        console.log(`[webhook] Skipping AI start: apiKey=${!!apiKey} cc=${!!callControlId} assistant=${!!assistantId}`);
+      }
+    } catch (err: any) {
+      console.error(`[webhook] Error starting AI on inbound:`, err?.message || err);
+    }
+  }
+
+  // Outbound AI call answered: start the AI assistant (webhook-based, works on Vercel).
+  // The /api/telephony/ai-call endpoint tags outbound AI dials with client_state
+  // { kind: "ai_outbound", assistantId, greeting }. This replaces the old
+  // setTimeout background poller which freezes on serverless.
+  if (direction === "outbound" && eventTypeIs("call.answered", event)) {
+    try {
+      const { assistantId, greeting } = decodeAiOutboundClientState(payload.client_state);
+      if (assistantId) {
+        const apiKey = process.env.TELNYX_API_KEY;
+        if (apiKey && callControlId) {
+          console.log(`[webhook] Starting AI assistant ${assistantId} on outbound call ${callControlId}`);
+          const { telnyx } = await import("./telnyx-client.js");
+          await telnyx.startAiAssistant(callControlId, assistantId, greeting || undefined);
+          console.log(`[webhook] AI assistant started on outbound call ${callControlId}`);
+        } else {
+          console.log(`[webhook] Skipping outbound AI start: apiKey=${!!apiKey} cc=${!!callControlId}`);
+        }
+      }
+    } catch (err: any) {
+      console.error(`[webhook] Error starting AI on outbound:`, err?.message || err);
+    }
+  }
+
+  // Parked-outbound WebRTC dialer: when the parked browser leg arrives, dial
+  // the PSTN leg now; bridge the two when the PSTN leg answers (below).
+  console.log(`[webhook] event=${event?.data?.event_type} state=${state} cc=${callControlId}`);
+  if (eventTypeIs("call.initiated", event) && String(state || "").toLowerCase() === "parked") {
+    console.log(`[webhook] parked WebRTC leg detected, dialing PSTN`);
+    await handleParkedWebrtcLeg(payload, callControlId);
+    return;
+  }
+
+  // PSTN leg answered: bridge it to the parked WebRTC leg — this is where
+  // audio starts flowing both ways.
+  if (eventTypeIs("call.answered", event) && String(state || "").toLowerCase() === "answered") {
+    const exact = await findCallLogByControlId(callControlId);
+    const meta = parseCallLogMeta(exact?.metadata);
+    if (meta.webrtcCallControlId) {
+      try {
+        await telnyx.bridge(meta.webrtcCallControlId, callControlId, { preventDoubleBridge: true });
+        await pool.query(
+          `UPDATE call_logs SET metadata = $1 WHERE id = $2`,
+          [JSON.stringify({ ...meta, bridged: true, bridgedAt: new Date().toISOString() }), exact.id],
+        );
+        emitTelephonyEventToAll({
+          type: "call_state_changed",
+          payload: { callControlId: meta.webrtcCallControlId, state: "active", direction: "outbound", bridgedTo: callControlId },
+        } as any);
+      } catch (e) {
+        console.error("PSTN → WebRTC bridge failed:", e);
+      }
+    } else {
+      // No agent leg (test call, broadcast): speak the greeting from
+      // client_state instead of leaving silence.
+      const { text } = decodeSpeakClientState(payload.client_state);
+      if (text) {
+        try {
+          await telnyx.speak(callControlId, text);
+          console.log(`[webhook] speak-on-answer played for ${callControlId}`);
+        } catch (e) {
+          console.error("speak-on-answer failed:", e);
+        }
+      }
+    }
+  }
 
   const statusMap: Record<string, string> = {
     ringing: "ringing",
@@ -288,8 +616,38 @@ async function handleCallEvent(event: any) {
     if (terminal.has(current) && !terminal.has(internalStatus)) return;
   }
 
+  // Answer inbound calls: when Telnyx sends call.initiated for inbound,
+  // we must explicitly answer via API or the caller gets a busy tone.
+  if ((direction === "inbound" || direction === "incoming") && eventTypeIs("call.initiated", event)) {
+    try {
+      const apiKey = process.env.TELNYX_API_KEY;
+      if (apiKey && callControlId) {
+        console.log(`[webhook] Answering inbound call ${callControlId} from ${from}`);
+        const answerRes = await fetch(
+          `https://api.telnyx.com/v2/calls/${callControlId}/actions/answer`,
+          {
+            method: "POST",
+            headers: {
+              "Authorization": `Bearer ${apiKey}`,
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({}),
+          }
+        );
+        if (answerRes.ok) {
+          console.log(`[webhook] Inbound call ${callControlId} answered`);
+        } else {
+          const errText = await answerRes.text();
+          console.error(`[webhook] Failed to answer inbound call: ${answerRes.status} ${errText.slice(0, 200)}`);
+        }
+      }
+    } catch (err: any) {
+      console.error(`[webhook] Error answering inbound call:`, err?.message || err);
+    }
+  }
+
   // If no existing log found and this is an inbound call, create one
-  if (!existingLogId && direction === "inbound" && (internalStatus === "ringing" || internalStatus === "answered")) {
+  if (!existingLogId && (direction === "inbound" || direction === "incoming") && (internalStatus === "ringing" || internalStatus === "answered")) {
     try {
       const createResult = await pool.query(
         `INSERT INTO call_logs (user_id, direction, number, status, started_at, call_control_id, metadata)
@@ -365,9 +723,11 @@ async function handleCallEvent(event: any) {
   }
 
   // Inbound: notify agents of the ringing call (matched to a lead when possible)
-  if (direction === "inbound" && internalStatus === "ringing") {
+  if ((direction === "inbound" || direction === "incoming") && internalStatus === "ringing") {
+    let ringLeadName: string | null = null;
     try {
       const lead = from ? await storage.getLeadByPhone(String(from)) : undefined;
+      ringLeadName = lead?.ownerName || null;
       emitTelephonyEventToAll({
         type: "inbound_call_ringing",
         payload: {
@@ -383,9 +743,49 @@ async function handleCallEvent(event: any) {
     } catch (e) {
       console.error("Inbound ring notification failed:", e);
     }
+    // Discord: notify on inbound ringing call
+    notifyDiscord(`📞 **Inbound call ringing** from ${maskNumber(String(from || "unknown"))}${ringLeadName ? ` (${ringLeadName})` : ""}`);
   }
-  if (direction === "inbound" && (internalStatus === "ended" || internalStatus === "missed" || internalStatus === "failed")) {
+  if ((direction === "inbound" || direction === "incoming") && (internalStatus === "ended" || internalStatus === "missed" || internalStatus === "failed")) {
     emitTelephonyEventToAll({ type: "inbound_call_ended", payload: { callControlId, status: internalStatus } } as any);
+    notifyDiscord(`📞 Inbound call ${internalStatus} from ${maskNumber(String(from || "unknown"))}`);
+  }
+
+  // ── Missed-call text-back (2026-10-08): highest-ROI automation — when an
+  // inbound call is missed (no agent answered), immediately text the caller.
+  // Non-blocking; respects DNC.
+  if ((direction === "inbound" || direction === "incoming") && internalStatus === "missed" && from) {
+    try {
+      const { pool } = await import("../../db.js");
+      const digits = String(from).replace(/\D/g, "");
+      const last10 = digits.slice(-10);
+      let dncBlocked = false;
+      let leadId: number | null = null;
+      if (last10.length >= 7) {
+        const rows: any = await pool.query(
+          `SELECT id, do_not_call, do_not_text, owner_name FROM leads
+           WHERE regexp_replace(COALESCE(owner_phone, ''), '\\D', '', 'g') LIKE $1
+           ORDER BY id DESC LIMIT 1`,
+          [`%${last10}`]
+        );
+        const hit = rows?.rows?.[0];
+        if (hit) {
+          leadId = Number(hit.id);
+          if (hit.do_not_call || hit.do_not_text) dncBlocked = true;
+        }
+      }
+      if (!dncBlocked) {
+        const fromNumber = process.env.TELNYX_DEFAULT_FROM_NUMBER || "";
+        if (fromNumber) {
+          const smsBody = `Hi, this is Ocean Luxe — sorry we missed your call! How can we help you today?`;
+          const { telnyx } = await import("./telnyx-client.js");
+          await telnyx.sendSms({ to: String(from), from: fromNumber, body: smsBody });
+          console.log(`[missed-call-textback] Sent to ${from}`);
+        }
+      }
+    } catch (e) {
+      console.error("[missed-call-textback] Failed (non-blocking):", e);
+    }
   }
 
   // Inbound accept flow: when the claimed agent's leg answers, bridge to the inbound leg
@@ -569,6 +969,8 @@ async function handleMessageEvent(event: any) {
       } catch (e) {
         console.error("Failed to persist inbound SMS message:", e);
       }
+      // Discord: notify on inbound SMS
+      notifyDiscord(`💬 **Inbound SMS** from ${maskNumber(String(from || "unknown"))}: ${String(body || "(no content)").slice(0, 200)}`);
     }
 
     // STOP/START keyword handling: inbound opt-out keywords flip the buyer's DNC flag.
@@ -592,6 +994,22 @@ async function handleMessageEvent(event: any) {
           );
         } catch (e) {
           console.error("Failed to apply buyer SMS opt-out/opt-in:", e);
+        }
+      }
+    }
+
+    // TICKET-14: lead STOP keyword handling — inbound opt-out keywords cancel
+    // all active sequence enrollments for the lead and set DNC flags.
+    // Runs synchronously so the opt-out is honored before we respond.
+    if (direction === "inbound" && effectiveLeadId) {
+      const keyword = String(body || "").trim().toUpperCase();
+      const optOuts = ["STOP", "END", "CANCEL", "UNSUBSCRIBE", "QUIT"];
+      if (optOuts.includes(keyword)) {
+        try {
+          const { optOutLead } = await import("../../sequences/engine.js");
+          await optOutLead(Number(effectiveLeadId), { reason: `SMS keyword "${keyword}"`, actorUserId: 0 });
+        } catch (e) {
+          console.error("Failed to apply lead SMS opt-out:", e);
         }
       }
     }

@@ -339,7 +339,7 @@ function ContractCreator({ templates, properties, initialPropertyId, selectedTem
       </CardHeader>
       <CardContent>
         <form onSubmit={handleSubmit} className="space-y-6">
-          <div className="grid grid-cols-2 gap-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div className="space-y-2">
               <Label htmlFor="template">Template (Optional)</Label>
               <Select value={selectedTemplateId} onValueChange={onTemplateChange}>
@@ -419,7 +419,7 @@ function ContractCreator({ templates, properties, initialPropertyId, selectedTem
             </div>
           </div>
 
-          <div className="grid grid-cols-2 gap-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div className="space-y-2">
               <Label htmlFor="purchasePrice">Purchase Price</Label>
               <Input
@@ -644,6 +644,32 @@ function TemplatesManager({ templates, isLoading, onUseTemplate }: { templates: 
                 <div className="flex justify-between items-center">
                   <span className="text-xs text-muted-foreground capitalize">{template.status}</span>
                   <div className="flex gap-2">
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      title="Download as professional PDF"
+                      onClick={async () => {
+                        try {
+                          const res = await fetch(`/api/contract-templates/${template.id}/pdf`, {
+                            method: "POST",
+                            headers: { "Content-Type": "application/json" },
+                            body: JSON.stringify({}),
+                          });
+                          if (!res.ok) throw new Error("PDF generation failed");
+                          const blob = await res.blob();
+                          const url = URL.createObjectURL(blob);
+                          const a = document.createElement("a");
+                          a.href = url;
+                          a.download = `${template.name.replace(/[^a-z0-9]+/gi, "-").toLowerCase()}.pdf`;
+                          a.click();
+                          URL.revokeObjectURL(url);
+                        } catch (e: any) {
+                          toast({ title: e?.message || "PDF download failed", variant: "destructive" });
+                        }
+                      }}
+                    >
+                      PDF
+                    </Button>
                     <Button variant="outline" size="sm" data-testid={`button-edit-${template.id}`} onClick={() => setEditing({ ...template, mergeFields: Array.isArray(template.mergeFields) ? template.mergeFields.join(", ") : (template.mergeFields || "") })}>
                       Edit
                     </Button>
@@ -674,7 +700,7 @@ function TemplatesManager({ templates, isLoading, onUseTemplate }: { templates: 
           <div className="flex-1 overflow-auto space-y-4">
             {editing ? (
               <>
-                <div className="grid grid-cols-2 gap-4">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                   <div className="space-y-2">
                     <Label>Name</Label>
                     <Input value={editing.name} onChange={(e) => setEditing({ ...editing, name: e.target.value })} disabled={editing.status === "approved"} />
@@ -751,7 +777,7 @@ function TemplateCreator({ onClose }: { onClose: () => void }) {
   return (
     <form onSubmit={handleSubmit} className="space-y-4 p-4 bg-accent/5 rounded-lg mb-4">
       <h3 className="font-semibold text-lg">Create New Template</h3>
-      <div className="grid grid-cols-2 gap-4">
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
         <div className="space-y-2">
           <Label htmlFor="template-name">Template Name</Label>
           <Input
@@ -955,7 +981,7 @@ function LOICreator({ properties, onClose }: { properties: any[], onClose: () =>
   return (
     <form onSubmit={handleSubmit} className="space-y-4 p-4 bg-accent/5 rounded-lg mb-4">
       <h3 className="font-semibold text-lg">Create New LOI</h3>
-      <div className="grid grid-cols-2 gap-4">
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
         <div className="space-y-2">
           <Label htmlFor="loi-property">Property</Label>
           <Select value={formData.propertyId} onValueChange={(value) => setFormData({ ...formData, propertyId: value })} required>
@@ -1567,7 +1593,7 @@ function ClosingModule({ contracts, properties }: { contracts: any[], properties
             </div>
           ) : (
             <div className="space-y-6">
-              <div className="grid grid-cols-2 gap-4">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div className="space-y-2">
                   <Label>Assignment Fee</Label>
                   <Input

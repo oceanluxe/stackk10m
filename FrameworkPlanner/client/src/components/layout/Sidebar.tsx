@@ -15,20 +15,23 @@ import {
   Bell,
   ChevronLeft,
   ChevronRight,
-  Lightbulb,
+  FlaskConical,
   UserCheck,
   Phone,
   PhoneCall,
   Send,
   Voicemail,
-  MapPin,
+  Repeat,
   CheckSquare,
   CalendarDays,
   CalendarCheck2,
   Ticket,
   Zap,
+  AlertTriangle,
+  Webhook,
   ScrollText,
   FileSignature,
+  PenLine,
   Shield,
   ActivitySquare,
   MoreHorizontal,
@@ -37,6 +40,12 @@ import {
   BarChart3,
   Wrench,
   Sparkles,
+  MapPin,
+  UsersRound,
+  Handshake,
+  ListChecks,
+  BadgeCheck,
+  Inbox,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useAuth } from "@/contexts/AuthContext";
@@ -52,54 +61,61 @@ import { motion, AnimatePresence } from "framer-motion";
 
 const primaryNavigation = [
   { name: "Dashboard", href: "/", icon: LayoutDashboard },
+  { name: "Intake", href: "/intake", icon: Inbox },
   { name: "Leads Pipeline", href: "/leads", icon: Users },
   { name: "Opportunities", href: "/opportunities", icon: Building2 },
-  { name: "Contacts", href: "/contacts", icon: Users },
-  { name: "Settings", href: "/settings", icon: Settings },
+  { name: "Buyers", href: "/buyers", icon: UserCheck },
+  { name: "Investor Approvals", href: "/admin/investors", icon: UserCheck },
+  { name: "Disposition", href: "/disposition", icon: Handshake },
+  { name: "Contracts", href: "/contracts", icon: FileText },
 ];
 
 const menuGroups = [
+  {
+    name: "Find Deals",
+    icon: Briefcase,
+    items: [
+      { name: "Campaigns", href: "/campaigns", icon: Send },
+      { name: "Contacts", href: "/contacts", icon: Users },
+      { name: "Companies", href: "/companies", icon: Building2 },
+      { name: "Field Mode", href: "/field", icon: MapPin },
+    ],
+  },
   {
     name: "Communication",
     icon: MessageSquare,
     items: [
       { name: "Phone", href: "/phone", icon: Phone },
       { name: "Dialer Workspace", href: "/dialer-workspace", icon: Phone },
-      { name: "Communications", href: "/workspace/communications", icon: PhoneCall },
-      { name: "Voicemail", href: "/voicemail", icon: Voicemail },
       { name: "Messages", href: "/messages", icon: MessageSquare },
+      { name: "SMS Inbox", href: "/sms-inbox", icon: MessageSquare },
+      // TICKET-14: Follow-up sequences
+      { name: "Sequences", href: "/sequences", icon: Repeat },
+      { name: "Voicemail", href: "/voicemail", icon: Voicemail },
+      { name: "RVM", href: "/rvm", icon: Voicemail },
+      { name: "Communication Hub", href: "/workspace/communications", icon: PhoneCall },
     ],
   },
   {
-    name: "Schedule",
+    name: "Closing",
+    icon: FolderOpen,
+    items: [
+      { name: "LOIs", href: "/lois", icon: FileSignature },
+      { name: "E-Sign", href: "/esign", icon: PenLine },
+      { name: "Documents", href: "/documents", icon: FolderOpen },
+      { name: "Documentation", href: "/docs", icon: BookOpen },
+    ],
+  },
+  {
+    name: "Team & Schedule",
     icon: CalendarDays,
     items: [
       { name: "Today", href: "/today", icon: CalendarCheck2 },
       { name: "Tasks", href: "/tasks", icon: CheckSquare },
       { name: "Calendar", href: "/calendar", icon: CalendarDays },
+      { name: "Team", href: "/team", icon: UsersRound },
+      { name: "Timesheet", href: "/timesheet", icon: Clock },
       { name: "XP Booking", href: "/xp", icon: Ticket },
-    ],
-  },
-  {
-    name: "Workflows",
-    icon: Briefcase,
-    items: [
-      { name: "Campaigns", href: "/campaigns", icon: Send },
-      { name: "RVM", href: "/rvm", icon: Voicemail },
-      { name: "Field Mode", href: "/field", icon: MapPin },
-      { name: "Buyers", href: "/buyers", icon: UserCheck },
-      { name: "Contracts", href: "/contracts", icon: FileText },
-      { name: "Enrichment Review", href: "/enrichment-review", icon: Sparkles },
-    ],
-  },
-  {
-    name: "Documents",
-    icon: FolderOpen,
-    items: [
-      { name: "Companies", href: "/companies", icon: Building2 },
-      { name: "Documents", href: "/documents", icon: FolderOpen },
-      { name: "LOIs", href: "/lois", icon: FileSignature },
-      { name: "Documentation", href: "/docs", icon: BookOpen },
     ],
   },
   {
@@ -108,21 +124,30 @@ const menuGroups = [
     items: [
       { name: "Analytics", href: "/analytics", icon: PieChart },
       { name: "Automations", href: "/automations", icon: Zap },
-      { name: "Audit Log", href: "/audit-log", icon: ScrollText },
-      { name: "Audit", href: "/audit", icon: Shield },
+      { name: "Scripts", href: "/scripts", icon: FileText },
+      { name: "Call Audit", href: "/call-audit", icon: ScrollText },
+      { name: "Buyer Qualification", href: "/buyers/qualify", icon: BadgeCheck },
+      { name: "Enrichment Review", href: "/enrichment-review", icon: Sparkles },
     ],
   },
   {
-    name: "Tools",
+    name: "System",
     icon: Wrench,
     items: [
-      { name: "Calculator", href: "/calculator", icon: Calculator },
-      { name: "Timesheet", href: "/timesheet", icon: Clock },
+      { name: "Settings", href: "/settings", icon: Settings },
       { name: "Notifications", href: "/notifications", icon: Bell },
       { name: "System Health", href: "/system-health", icon: ActivitySquare },
-      { name: "Playground", href: "/playground", icon: Lightbulb },
-      { name: "Scripts", href: "/scripts", icon: FileText },
-      { name: "Call Audit", href: "/call-audit", icon: ScrollText },
+      // TICKET-09: Background job queue health dashboard.
+      { name: "Job Queue", href: "/jobs", icon: ListChecks },
+      { name: "Audit Log", href: "/audit-log", icon: ScrollText },
+      { name: "Audit", href: "/audit", icon: Shield },
+      { name: "Calculator", href: "/calculator", icon: Calculator },
+      // SIGNALS-PHASE1: municipal distress-signal ingestion.
+      { name: "Signals", href: "/signals", icon: AlertTriangle },
+      // AUTOMATION-PHASE2: n8n bridge.
+      { name: "n8n Bridge", href: "/settings/n8n-bridge", icon: Webhook },
+      // Research lab for real-estate deal analysis (underwriting workspace).
+      { name: "Research Lab", href: "/playground", icon: FlaskConical },
     ],
   },
 ];
@@ -179,7 +204,7 @@ export function Sidebar() {
     <TooltipProvider delayDuration={0}>
       <div 
         className={cn(
-          "flex h-full flex-col bg-sidebar text-sidebar-foreground border-r border-sidebar-border shadow-xl z-40 transition-all duration-300 ease-in-out",
+          "flex h-full flex-col bg-sidebar text-sidebar-foreground border-r border-sidebar-border shadow-xl z-40 transition-all duration-300 ease-in-out lg-sidebar",
           isExpanded ? "w-64" : "w-20"
         )}
       >
@@ -230,14 +255,14 @@ export function Sidebar() {
                       isExpanded ? "justify-start px-3 py-2.5" : "justify-center px-2 py-2.5",
                       isActive
                         ? "bg-primary text-primary-foreground shadow-md shadow-primary/20"
-                        : "text-sidebar-foreground/70 hover:bg-sidebar-accent hover:text-white"
+                        : "text-sidebar-foreground/70 hover:bg-sidebar-accent hover:text-sidebar-foreground"
                     )}
                   >
                     <item.icon
                       className={cn(
                         "h-5 w-5 flex-shrink-0 transition-colors",
                         isExpanded && "mr-3",
-                        isActive ? "text-primary-foreground" : "text-sidebar-foreground/50 group-hover:text-white"
+                        isActive ? "text-primary-foreground" : "text-sidebar-foreground/50 group-hover:text-sidebar-foreground"
                       )}
                     />
                     {isExpanded && (
@@ -288,12 +313,20 @@ export function Sidebar() {
                 <p className="px-3 text-xs font-medium text-sidebar-foreground/50 uppercase tracking-wider mb-2">More</p>
 {visibleMenuGroups.map((group) => {
                   const isOpen = openGroups.includes(group.name);
+                  const groupActive = group.items.some(
+                    (item) => location === item.href || (item.href !== "/" && location.startsWith(item.href))
+                  );
                   return (
                     <div key={group.name} className="mb-1">
                       <button
                         type="button"
                         onClick={() => toggleGroup(group.name)}
-                        className="flex w-full items-center justify-between rounded-md px-3 py-2 text-sm font-medium text-sidebar-foreground/70 hover:bg-sidebar-accent hover:text-white transition-colors"
+                        className={cn(
+                          "flex w-full items-center justify-between rounded-md px-3 py-2 text-sm font-medium transition-colors",
+                          groupActive
+                            ? "text-sidebar-foreground"
+                            : "text-sidebar-foreground/70 hover:bg-sidebar-accent hover:text-sidebar-foreground"
+                        )}
                         data-testid={`group-trigger-${group.name.toLowerCase()}`}
                       >
                         <div className="flex items-center gap-3">
@@ -335,7 +368,7 @@ export function Sidebar() {
                                           "flex items-center gap-3 rounded-md px-3 py-2 text-sm font-medium transition-colors",
                                           isActive
                                             ? "bg-primary text-primary-foreground"
-                                            : "text-sidebar-foreground/70 hover:bg-sidebar-accent hover:text-white"
+                                            : "text-sidebar-foreground/70 hover:bg-sidebar-accent hover:text-sidebar-foreground"
                                         )}
                                       >
                                         <item.icon className="h-4 w-4 flex-shrink-0" />
@@ -359,7 +392,7 @@ export function Sidebar() {
                   <DropdownMenu key={group.name}>
                     <DropdownMenuTrigger asChild>
                       <button
-                        className="flex w-full items-center justify-center rounded-md p-2.5 text-sidebar-foreground/70 hover:bg-sidebar-accent hover:text-white transition-colors"
+                        className="flex w-full items-center justify-center rounded-md p-2.5 text-sidebar-foreground/70 hover:bg-sidebar-accent hover:text-sidebar-foreground transition-colors"
                         data-testid={`dropdown-trigger-${group.name.toLowerCase()}`}
                       >
                         <group.icon className="h-5 w-5 flex-shrink-0 text-sidebar-foreground/50" />
@@ -401,7 +434,7 @@ export function Sidebar() {
                   <p className="text-xs font-medium text-sidebar-foreground/60 uppercase tracking-wider mb-1">
                     Logged in as
                   </p>
-                  <p className="text-sm font-bold text-white truncate">
+                  <p className="text-sm font-bold text-sidebar-foreground truncate">
                     {user.firstName && user.lastName ? `${user.firstName} ${user.lastName}` : user.email}
                   </p>
                   {user.isSuperAdmin && (
@@ -420,7 +453,7 @@ export function Sidebar() {
                 {activeGoal ? (
                   <>
                     <div className="flex justify-between items-end mb-1">
-                      <span className="text-sm font-bold text-white">
+                      <span className="text-sm font-bold text-sidebar-foreground">
                         {activeGoal.currentValue}/{activeGoal.targetValue} {activeGoal.unit}
                       </span>
                       <span className="text-xs text-accent">{goalProgress.toFixed(0)}%</span>
@@ -481,7 +514,7 @@ export function Sidebar() {
                         className="text-accent"
                       />
                     </svg>
-                    <span className="absolute inset-0 flex items-center justify-center text-xs font-bold text-white">
+                    <span className="absolute inset-0 flex items-center justify-center text-xs font-bold text-sidebar-foreground">
                       {goalProgress.toFixed(0)}%
                     </span>
                   </div>

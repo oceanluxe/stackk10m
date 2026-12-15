@@ -1,8 +1,8 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" class="dark">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
 
     <meta property="og:title" content="Luxe RM - Wholesaler CRM" />
     <meta property="og:description" content="Relationship management for real estate investors. Streamline your deal flow." />
@@ -14,10 +14,44 @@
     <meta name="twitter:description" content="Relationship management for real estate investors." />
     <meta name="twitter:image" content="/luxe-logo.png" />
 
-    <meta name="theme-color" content="#000000" />
+    <meta name="theme-color" content="#141414" />
+
+    <!-- iOS full-screen: lets the app paint under the Dynamic Island /
+         notch and home indicator (with viewport-fit=cover above). The
+         theme-color script below already syncs this to light/dark. -->
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="Luxe RM" />
+
+    <script>
+      // Pre-paint theme resolution — must run before first render to avoid a flash.
+      // Matches next-themes' storage key and class behavior (attribute="class", "dark").
+      (function () {
+        try {
+          var t = localStorage.getItem("theme");
+          if (t === "light" || t === "dark") {
+            document.documentElement.classList.toggle("dark", t === "dark");
+          }
+        } catch (e) {}
+        // Liquid glass preference — resolved in the same pre-paint pass so the
+        // first painted frame already uses the saved surface style.
+        try {
+          var g = localStorage.getItem("luxe-glass");
+          document.documentElement.setAttribute("data-glass", g === "off" ? "off" : "on");
+        } catch (e) {
+          document.documentElement.setAttribute("data-glass", "on");
+        }
+
+        var dark = document.documentElement.classList.contains("dark");
+        var meta = document.querySelector('meta[name="theme-color"]');
+        if (meta) meta.setAttribute("content", dark ? "#141414" : "#ffffff");
+      })();
+    </script>
 
     <style>
-      /* Pre-JS boot splash: seashell logo pulse instead of a blank screen. */
+      /* Pre-JS boot splash: seashell logo pulse instead of a blank screen.
+         Follows the resolved theme so it never flashes the wrong background. */
       #boot-splash {
         position: fixed;
         inset: 0;
@@ -26,6 +60,9 @@
         justify-content: center;
         background: #000000;
         z-index: 9999;
+      }
+      html:not(.dark) #boot-splash {
+        background: #ffffff;
       }
       #boot-splash img {
         width: 72px;
@@ -44,7 +81,7 @@
     <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Barlow:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+    <link href="https://fonts.googleapis.com/css2?family=Barlow:wght@400;500;600;700&family=Playfair+Display:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@300;400;500;600;700&display=swap" rel="stylesheet">
   </head>
   <body>
     <div id="root"><div id="boot-splash" aria-hidden="true"><img src="/luxe-logo.png" alt="" /></div></div>

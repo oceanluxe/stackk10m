@@ -38,6 +38,12 @@ import {
 import { useEffect, useMemo, useState, type Dispatch, type SetStateAction } from "react";
 import { apiRequest } from "@/lib/queryClient";
 import { CrmImportExportDialog } from "@/components/crm/CrmImportExportDialog";
+import { QuickLogCallDialog } from "@/components/buyers/QuickLogCallDialog";
+import { BuyerCallHistory } from "@/components/buyers/BuyerCallHistory";
+import { BuyerScriptsPanel } from "@/components/buyers/BuyerScriptsPanel";
+import { BuyerQualificationPanel } from "@/components/buyers/BuyerQualificationPanel";
+import { BUYER_PIPELINE, formatBuyerStatus, buyerStatusColor, formatDisposition } from "@/lib/dispositions";
+import { useLocation } from "wouter";
 
 interface Buyer {
   id: number;
@@ -62,6 +68,12 @@ interface Buyer {
   lastContactDate: string | null;
   doNotCall: boolean | null;
   dncUpdatedAt: string | null;
+  buyerStatus: string | null;
+  ownerUserId: number | null;
+  nextAction: string | null;
+  nextActionAt: string | null;
+  lastCallDisposition: string | null;
+  interestLevel: string | null;
   createdAt: string;
 }
 
@@ -397,13 +409,13 @@ function BuyerSmsPanel({ buyer, onBuyerChange }: { buyer: Buyer; onBuyerChange: 
             <p className="text-center text-sm text-muted-foreground py-4">No SMS yet with this buyer</p>
           ) : (
             messages.map((m) => (
-              <div key={m.id} className={`flex ${m.direction === "outbound" ? "justify-end" : "justify-start"}`}>
+              <div key={m.id} className={`flex min-w-0 ${m.direction === "outbound" ? "justify-end" : "justify-start"}`}>
                 <div
-                  className={`max-w-[80%] rounded-lg px-3 py-2 text-sm ${
+                  className={`min-w-0 max-w-[80%] rounded-lg px-3 py-2 text-sm ${
                     m.direction === "outbound" ? "bg-primary text-primary-foreground" : "bg-muted"
                   }`}
                 >
-                  <p className="whitespace-pre-wrap break-words">{m.body}</p>
+                  <p className="whitespace-pre-wrap break-words [overflow-wrap:anywhere]">{m.body}</p>
                   <p className={`text-[10px] mt-1 ${m.direction === "outbound" ? "text-primary-foreground/70" : "text-muted-foreground"}`}>
                     {new Date(m.createdAt).toLocaleString()}
                     {m.status && m.status !== "received" ? ` · ${m.status}` : ""}
@@ -449,11 +461,13 @@ export default function Buyers() {
   const { toast } = useToast();
   const { user } = useAuth();
   const queryClient = useQueryClient();
+  const [, setLocation] = useLocation();
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedBuyer, setSelectedBuyer] = useState<Buyer | null>(null);
   const [isBuyerSheetOpen, setIsBuyerSheetOpen] = useState(false);
   const [isAddDialogOpen, setIsAddDialogOpen] = useState(false);
   const [isEditDialogOpen, setIsEditDialogOpen] = useState(false);
+  const [isQuickLogOpen, setIsQuickLogOpen] = useState(false);
   const [commType, setCommType] = useState("call");
   const [commSubject, setCommSubject] = useState("");
   const [commContent, setCommContent] = useState("");
@@ -577,6 +591,35 @@ export default function Buyers() {
     }
   });
 
+  // Buyer pipeline status change (validated transitions + audit server-side).
+  const statusMutation = useMutation({
+    mutationFn: async ({ id, status }: { id: number; status: string }) => {
+      return apiRequest("POST", `/api/buyers/${id}/status`, { status });
+    },
+    onSuccess: async (res: any) => {
+      const updated = await res.json().catch(() => null);
+      if (updated?.id) setSelectedBuyer((prev) => (prev && prev.id === updated.id ? { ...prev, ...updated } : prev));
+      queryClient.invalidateQueries({ queryKey: ["/api/buyers"] });
+      toast({ title: "Buyer status updated" });
+    },
+    onError: async (error: any) => {
+      let message = error?.message || "Failed to update status";
+      try {
+        const body = typeof error?.response?.text === "string" ? JSON.parse(error.response.text) : null;
+        if (body?.message) message = body.message;
+      } catch { /* keep default */ }
+      toast({ title: "Status change blocked", description: message, variant: "destructive" });
+    },
+  });
+
+  const startDialerCall = (buyer: Buyer) => {
+    if (buyer.doNotCall || buyer.buyerStatus === "do_not_contact") {
+      toast({ title: "Buyer is Do-Not-Contact", description: "Dialing is blocked until an admin opts them back in.", variant: "destructive" });
+      return;
+    }
+    setLocation(`/dialer?buyer=${buyer.id}`);
+  };
+
   const resetForm = () => {
     setFormData({
       name: "",
@@ -689,15 +732,15 @@ export default function Buyers() {
   return (
     <Layout>
       <div className="flex flex-col gap-2 mb-4">
-        <div className="flex items-center justify-between">
-          <div>
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="min-w-0">
             <h1 className="text-3xl font-bold tracking-tight flex items-center gap-2" data-testid="page-title">
               <Users className="h-8 w-8 text-primary" />
               {partnersLabel}
             </h1>
             <p className="text-muted-foreground">Manage your buyer relationships and track deals</p>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 flex-shrink-0">
             <CrmImportExportDialog entityType="buyer" />
             <Dialog open={isAddDialogOpen} onOpenChange={setIsAddDialogOpen}>
               <DialogTrigger asChild>
@@ -812,6 +855,9 @@ export default function Buyers() {
                           <div className="flex-1">
                             <div className="flex items-center gap-2">
                               <span className="font-semibold">{buyer.name}</span>
+                              <Badge className={buyerStatusColor(buyer.buyerStatus)} data-testid={`badge-buyer-status-${buyer.id}`}>
+                                {formatBuyerStatus(buyer.buyerStatus)}
+                              </Badge>
                               {buyer.isVip && (
                                 <Badge variant="secondary" className="bg-yellow-100 text-yellow-800">
                                   <Star className="h-3 w-3 mr-1" /> VIP
@@ -900,19 +946,23 @@ export default function Buyers() {
               </CardHeader>
               <CardContent>
                 <Tabs defaultValue="info">
-                  <TabsList className="w-full">
-                    <TabsTrigger value="info" className="flex-1">Info</TabsTrigger>
-                    <TabsTrigger value="comms" className="flex-1">Communications</TabsTrigger>
-                    <TabsTrigger value="sms" className="flex-1">
+                  <TabsList className="w-full grid grid-cols-4 sm:grid-cols-7 gap-1 p-1">
+                    <TabsTrigger value="info" className="data-[state=active]:bg-primary data-[state=active]:text-primary-foreground">Info</TabsTrigger>
+                    <TabsTrigger value="calls" className="data-[state=active]:bg-primary data-[state=active]:text-primary-foreground">Calls</TabsTrigger>
+                    <TabsTrigger value="comms" className="data-[state=active]:bg-primary data-[state=active]:text-primary-foreground">Communications</TabsTrigger>
+                    <TabsTrigger value="sms" className="data-[state=active]:bg-primary data-[state=active]:text-primary-foreground">
                       SMS
                       {selectedBuyer.doNotCall ? (
                         <Badge variant="destructive" className="ml-1 text-[10px] px-1 py-0">DNC</Badge>
                       ) : null}
                     </TabsTrigger>
-                    <TabsTrigger value="tasks" className="flex-1">Tasks</TabsTrigger>
+                    <TabsTrigger value="tasks" className="data-[state=active]:bg-primary data-[state=active]:text-primary-foreground">Tasks</TabsTrigger>
+                    <TabsTrigger value="scripts" className="data-[state=active]:bg-primary data-[state=active]:text-primary-foreground">Scripts</TabsTrigger>
+                    <TabsTrigger value="qualify" className="data-[state=active]:bg-primary data-[state=active]:text-primary-foreground">Qualify</TabsTrigger>
                   </TabsList>
 
-                  <TabsContent value="info" className="mt-4 space-y-4">
+                  <div className="relative mt-4 min-h-[200px] rounded-lg border border-border/50 bg-card p-4">
+                  <TabsContent value="info" className="mt-0 space-y-4">
                     <div>
                       <h3 className="font-semibold flex items-center gap-2">
                         {selectedBuyer.name}
@@ -952,6 +1002,49 @@ export default function Buyers() {
                           </a>
                         </div>
                       )}
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div>
+                        <Label className="text-xs text-muted-foreground">Pipeline Status</Label>
+                        <select
+                          className="h-9 w-full rounded-md border border-input bg-background px-2 text-sm"
+                          value={selectedBuyer.buyerStatus || "new"}
+                          onChange={(e) => statusMutation.mutate({ id: selectedBuyer.id, status: e.target.value })}
+                          disabled={statusMutation.isPending}
+                          data-testid="select-buyer-status"
+                        >
+                          {BUYER_PIPELINE.map((s) => (
+                            <option key={s.value} value={s.value}>{s.label}</option>
+                          ))}
+                        </select>
+                      </div>
+                      <div>
+                        <Label className="text-xs text-muted-foreground">Last Call Disposition</Label>
+                        <p className="text-sm font-medium pt-2">{formatDisposition(selectedBuyer.lastCallDisposition)}</p>
+                      </div>
+                    </div>
+
+                    {selectedBuyer.nextAction ? (
+                      <div className="rounded-md border border-border p-2 text-sm">
+                        <p className="text-xs text-muted-foreground">Next action</p>
+                        <p className="font-medium">{selectedBuyer.nextAction}</p>
+                        {selectedBuyer.nextActionAt ? (
+                          <p className="text-xs text-muted-foreground">Due {new Date(selectedBuyer.nextActionAt).toLocaleString()}</p>
+                        ) : null}
+                      </div>
+                    ) : null}
+
+                    <div className="flex flex-wrap gap-2">
+                      <Button size="sm" onClick={() => startDialerCall(selectedBuyer)} data-testid="button-call-buyer">
+                        <Phone className="h-4 w-4 mr-1" /> Call (CRM Dialer)
+                      </Button>
+                      <Button size="sm" variant="outline" onClick={() => setIsQuickLogOpen(true)} data-testid="button-quick-log-call">
+                        <MessageSquare className="h-4 w-4 mr-1" /> Quick Log Call
+                      </Button>
+                      {selectedBuyer.interestLevel ? (
+                        <Badge variant="secondary" className="ml-auto">Interest: {selectedBuyer.interestLevel}</Badge>
+                      ) : null}
                     </div>
 
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 p-3 bg-muted/50 rounded-lg">
@@ -994,7 +1087,10 @@ export default function Buyers() {
                     )}
                   </TabsContent>
 
-                  <TabsContent value="comms" className="mt-4">
+                  <TabsContent value="calls" className="mt-0">
+                    <BuyerCallHistory buyerId={selectedBuyer.id} />
+                  </TabsContent>
+                  <TabsContent value="comms" className="mt-0">
                     <div className="space-y-4">
                       <div className="space-y-2">
                         <div className="flex gap-2">
@@ -1062,13 +1158,20 @@ export default function Buyers() {
                     </div>
                   </TabsContent>
 
-                  <TabsContent value="sms" className="mt-4">
+                  <TabsContent value="sms" className="mt-0">
                     <BuyerSmsPanel buyer={selectedBuyer} onBuyerChange={setSelectedBuyer} />
                   </TabsContent>
 
-                  <TabsContent value="tasks" className="mt-4">
+                  <TabsContent value="tasks" className="mt-0">
                     <EntityTasksWidget entityType="buyer" entityId={selectedBuyer.id} />
                   </TabsContent>
+                  <TabsContent value="scripts" className="mt-0">
+                    <BuyerScriptsPanel />
+                  </TabsContent>
+                  <TabsContent value="qualify" className="mt-0">
+                    <BuyerQualificationPanel buyerId={selectedBuyer.id} />
+                  </TabsContent>
+                  </div>
                 </Tabs>
               </CardContent>
             </Card>
@@ -1198,6 +1301,8 @@ export default function Buyers() {
           <BuyerForm formData={formData} setFormData={setFormData} isEdit onSubmit={() => handleSubmit(true)} isPending={createBuyerMutation.isPending || updateBuyerMutation.isPending} />
         </DialogContent>
       </Dialog>
+
+      <QuickLogCallDialog buyer={selectedBuyer} open={isQuickLogOpen} onOpenChange={setIsQuickLogOpen} />
     </Layout>
   );
 }

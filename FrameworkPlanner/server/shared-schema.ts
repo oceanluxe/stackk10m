@@ -1,6 +1,6 @@
 
 import { sql } from "drizzle-orm";
-import { pgTable, serial, text, varchar, integer, decimal, timestamp, boolean, date, jsonb, numeric } from "drizzle-orm/pg-core";
+import { pgTable, serial, text, varchar, integer, decimal, timestamp, boolean, date, jsonb, numeric, bigint } from "drizzle-orm/pg-core";
 import { createInsertSchema } from "drizzle-zod";
 import { z } from "zod";
 
@@ -23,6 +23,9 @@ export const leads = pgTable("leads", {
   lastSalePrice: decimal("last_sale_price", { precision: 12, scale: 2 }),
   ownerType: varchar("owner_type", { length: 50 }),
   enrichmentProvenance: jsonb("enrichment_provenance"),
+  // Intake workspace: manual deal math recorded before a property exists.
+  arvEstimate: decimal("arv_estimate", { precision: 12, scale: 2 }),
+  repairEstimate: decimal("repair_estimate", { precision: 12, scale: 2 }),
   relasScore: integer("relas_score"),
   relasConfidence: decimal("relas_confidence", { precision: 4, scale: 2 }),
   relasReasons: jsonb("relas_reasons"),
@@ -42,6 +45,10 @@ export const leads = pgTable("leads", {
   doNotCall: boolean("do_not_call").notNull().default(false),
   doNotText: boolean("do_not_text").notNull().default(false),
   doNotEmail: boolean("do_not_email").notNull().default(false),
+  // Campaign consent (positive opt-in). The campaign scheduler requires
+  // smsConsent/emailConsent = true before any send; NULL = not opted in.
+  smsConsent: boolean("sms_consent"),
+  emailConsent: boolean("email_consent"),
   lastTouchAt: timestamp("last_touch_at"),
   nextTouchAt: timestamp("next_touch_at"),
   nextFollowUpAt: timestamp("next_follow_up_at"),
@@ -49,6 +56,9 @@ export const leads = pgTable("leads", {
   dedupeKey: varchar("dedupe_key", { length: 400 }),
   createdAt: timestamp("created_at").defaultNow(),
   updatedAt: timestamp("updated_at").defaultNow(),
+  // Speed-to-lead (0098): first outreach tracking
+  firstOutreachAt: timestamp("first_outreach_at", { withTimezone: true }),
+  firstOutreachBy: integer("first_outreach_by"),
 });
 
 export const insertLeadSchema = createInsertSchema(leads).omit({ id: true, createdAt: true, updatedAt: true } as any);
@@ -259,6 +269,12 @@ export const crmImportJobs = pgTable("crm_import_jobs", {
   errorCount: integer("error_count").default(0),
   startedAt: timestamp("started_at"),
   finishedAt: timestamp("finished_at"),
+  source: varchar("source", { length: 64 }).default("manual_upload"),
+  approvalStatus: varchar("approval_status", { length: 32 }).default("pending"),
+  approvedBy: integer("approved_by"),
+  approvedAt: timestamp("approved_at"),
+  rejectionReason: text("rejection_reason"),
+  importSignature: varchar("import_signature", { length: 64 }),
   createdAt: timestamp("created_at").defaultNow(),
   updatedAt: timestamp("updated_at").defaultNow(),
 });
@@ -275,6 +291,26 @@ export const crmImportJobErrors = pgTable("crm_import_job_errors", {
   rawRow: text("raw_row"),
   createdAt: timestamp("created_at").defaultNow(),
 });
+
+// Ticket 02 — reversible quarantine of production test data (nothing is deleted).
+export const quarantinedRecords = pgTable("quarantined_records", {
+  id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
+  entityType: varchar("entity_type", { length: 32 }).notNull(),
+  entityId: integer("entity_id").notNull(),
+  matchReason: text("match_reason").notNull(),
+  matchedPattern: varchar("matched_pattern", { length: 64 }),
+  matchedField: varchar("matched_field", { length: 32 }),
+  status: varchar("status", { length: 16 }).notNull().default("quarantined"),
+  flaggedBy: integer("flagged_by"),
+  flaggedAt: timestamp("flagged_at").defaultNow(),
+  restoredBy: integer("restored_by"),
+  restoredAt: timestamp("restored_at"),
+  notes: text("notes"),
+  createdAt: timestamp("created_at").defaultNow(),
+  updatedAt: timestamp("updated_at").defaultNow(),
+});
+
+export type QuarantinedRecord = typeof quarantinedRecords.$inferSelect;
 
 export const insertCrmImportJobErrorSchema = createInsertSchema(crmImportJobErrors).omit({ id: true, createdAt: true } as any);
 export type CrmImportJobError = typeof crmImportJobErrors.$inferSelect;
@@ -391,6 +427,43 @@ export const insertSkipTraceJobSchema = createInsertSchema(skipTraceJobs).omit(
 export type SkipTraceJob = typeof skipTraceJobs.$inferSelect;
 export type InsertSkipTraceJob = z.infer<typeof insertSkipTraceJobSchema>;
 
+// ── Skip-trace completion (0108): spend ledger, admin alerts, runtime settings ──
+
+export const skipTraceSpendLedger = pgTable("skip_trace_spend_ledger", {
+  id: bigint("id", { mode: "number" }).primaryKey().generatedAlwaysAsIdentity(),
+  jobId: integer("job_id"),
+  provider: varchar("provider", { length: 100 }).notNull(),
+  costCents: integer("cost_cents").notNull().default(0),
+  createdAt: timestamp("created_at").notNull().defaultNow(),
+});
+
+export const insertSkipTraceSpendLedgerSchema = createInsertSchema(skipTraceSpendLedger).omit({ id: true, createdAt: true } as any);
+export type SkipTraceSpendLedger = typeof skipTraceSpendLedger.$inferSelect;
+export type InsertSkipTraceSpendLedger = z.infer<typeof insertSkipTraceSpendLedgerSchema>;
+
+export const skipTraceAlerts = pgTable("skip_trace_alerts", {
+  id: bigint("id", { mode: "number" }).primaryKey().generatedAlwaysAsIdentity(),
+  type: varchar("type", { length: 100 }).notNull(),
+  message: text("message").notNull(),
+  metadataJson: jsonb("metadata_json"),
+  resolvedAt: timestamp("resolved_at"),
+  createdAt: timestamp("created_at").notNull().defaultNow(),
+});
+
+export const insertSkipTraceAlertSchema = createInsertSchema(skipTraceAlerts).omit({ id: true, createdAt: true } as any);
+export type SkipTraceAlert = typeof skipTraceAlerts.$inferSelect;
+export type InsertSkipTraceAlert = z.infer<typeof insertSkipTraceAlertSchema>;
+
+export const skipTraceSettings = pgTable("skip_trace_settings", {
+  key: text("key").primaryKey(),
+  value: text("value").notNull().default(""),
+  updatedAt: timestamp("updated_at").notNull().defaultNow(),
+});
+
+export const insertSkipTraceSettingSchema = createInsertSchema(skipTraceSettings).omit({ updatedAt: true } as any);
+export type SkipTraceSetting = typeof skipTraceSettings.$inferSelect;
+export type InsertSkipTraceSetting = z.infer<typeof insertSkipTraceSettingSchema>;
+
 export const skipTraceJobEvents = pgTable("skip_trace_job_events", {
   id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
   jobId: integer("job_id").notNull(),
@@ -458,8 +531,16 @@ export const campaigns = pgTable("campaigns", {
   id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
   userId: integer("user_id").notNull(),
   name: varchar("name", { length: 120 }).notNull(),
+  description: text("description"),
+  channel: varchar("channel", { length: 10 }).notNull().default("sms"),
   status: varchar("status", { length: 20 }).notNull().default("active"),
   programSlug: varchar("program_slug", { length: 60 }).notNull().default("wholesaling"),
+  scheduledAt: timestamp("scheduled_at"),
+  createdBy: integer("created_by"),
+  audience: varchar("audience", { length: 10 }).notNull().default("leads"),
+  audienceFilters: jsonb("audience_filters").notNull().default([]),
+  pilotMode: boolean("pilot_mode").notNull().default(false),
+  pilotLimit: integer("pilot_limit").notNull().default(10),
   createdAt: timestamp("created_at").defaultNow(),
   updatedAt: timestamp("updated_at").defaultNow(),
 });
@@ -467,6 +548,51 @@ export const campaigns = pgTable("campaigns", {
 export const insertCampaignSchema = createInsertSchema(campaigns).omit({ id: true, createdAt: true, updatedAt: true } as any);
 export type Campaign = typeof campaigns.$inferSelect;
 export type InsertCampaign = z.infer<typeof insertCampaignSchema>;
+
+// Ticket 15: broadcast recipient tracking (exact list resolved at preview time).
+export const campaignRecipients = pgTable("campaign_recipients", {
+  id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
+  campaignId: integer("campaign_id").notNull(),
+  leadId: integer("lead_id"),
+  buyerId: integer("buyer_id"),
+  recipientType: varchar("recipient_type", { length: 10 }).notNull().default("lead"),
+  phone: varchar("phone", { length: 32 }),
+  email: varchar("email", { length: 255 }),
+  status: varchar("status", { length: 20 }).notNull().default("pending"),
+  sentAt: timestamp("sent_at"),
+  error: text("error"),
+  costCents: integer("cost_cents").notNull().default(0),
+  createdAt: timestamp("created_at").defaultNow(),
+});
+export type CampaignRecipient = typeof campaignRecipients.$inferSelect;
+
+// Ticket 15: broadcast message content (one row per campaign).
+export const campaignMessages = pgTable("campaign_messages", {
+  id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
+  campaignId: integer("campaign_id").notNull(),
+  subject: varchar("subject", { length: 255 }),
+  body: text("body").notNull().default(""),
+  templateId: integer("template_id"),
+  createdAt: timestamp("created_at").defaultNow(),
+});
+export type CampaignMessage = typeof campaignMessages.$inferSelect;
+
+// Ticket 15: send-run audit trail.
+export const campaignRuns = pgTable("campaign_runs", {
+  id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
+  campaignId: integer("campaign_id").notNull(),
+  startedAt: timestamp("started_at").defaultNow(),
+  finishedAt: timestamp("finished_at"),
+  status: varchar("status", { length: 20 }).notNull().default("running"),
+  totalRecipients: integer("total_recipients").notNull().default(0),
+  sentCount: integer("sent_count").notNull().default(0),
+  failedCount: integer("failed_count").notNull().default(0),
+  skippedCount: integer("skipped_count").notNull().default(0),
+  totalCostCents: integer("total_cost_cents").notNull().default(0),
+  startedBy: integer("started_by"),
+  stopReason: text("stop_reason"),
+});
+export type CampaignRun = typeof campaignRuns.$inferSelect;
 
 export const campaignSteps = pgTable("campaign_steps", {
   id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
@@ -698,6 +824,15 @@ export type InsertContractDocument = z.infer<typeof insertContractDocumentSchema
 export const contractEnvelopes = pgTable("contract_envelopes", {
   id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
   documentId: integer("document_id").notNull(),
+  // v2 self-built e-sign extensions (migration 0081_esign_selfbuilt.sql)
+  contractId: integer("contract_id"),
+  signingMode: varchar("signing_mode", { length: 20 }).notNull().default("sequential"),
+  completedAt: timestamp("completed_at"),
+  voidedAt: timestamp("voided_at"),
+  documentSha256: varchar("document_sha256", { length: 64 }),
+  finalPdfSha256: varchar("final_pdf_sha256", { length: 64 }),
+  esignVersion: integer("esign_version").notNull().default(1),
+  notificationLog: text("notification_log").notNull().default("[]"),
   status: varchar("status", { length: 20 }).notNull().default("draft"),
   signerName: varchar("signer_name", { length: 255 }),
   signerEmail: varchar("signer_email", { length: 255 }),
@@ -723,6 +858,16 @@ export type InsertContractEnvelope = z.infer<typeof insertContractEnvelopeSchema
 export const contractSigners = pgTable("contract_signers", {
   id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
   contractId: integer("contract_id").notNull(),
+  // v2 self-built e-sign extensions (migration 0081_esign_selfbuilt.sql)
+  envelopeId: integer("envelope_id"),
+  tokenNonce: varchar("token_nonce", { length: 128 }),
+  tokenUsedAt: timestamp("token_used_at"),
+  signatureImageBase64: text("signature_image_base64"),
+  signatureSvg: text("signature_svg"),
+  consentAt: timestamp("consent_at"),
+  consentText: text("consent_text"),
+  declineReason: text("decline_reason"),
+  remindedAt: timestamp("reminded_at"),
   contactId: integer("contact_id"),
   name: varchar("name", { length: 255 }).notNull(),
   email: varchar("email", { length: 255 }),
@@ -750,6 +895,10 @@ export type InsertContractSigner = z.infer<typeof insertContractSignerSchema>;
 export const contractEvents = pgTable("contract_events", {
   id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
   contractId: integer("contract_id").notNull(),
+  // v2 self-built e-sign: SHA-256 hash-chain audit trail (migration 0081_esign_selfbuilt.sql).
+  // eventHash = sha256(prevHash || canonicalJson(eventType, payload, createdAt)).
+  eventHash: varchar("event_hash", { length: 64 }),
+  prevHash: varchar("prev_hash", { length: 64 }),
   actorType: varchar("actor_type", { length: 50 }).notNull().default("system"),
   actorUserId: integer("actor_user_id"),
   actorContactId: integer("actor_contact_id"),
@@ -825,12 +974,24 @@ export type InsertCompSnapshot = z.infer<typeof insertCompSnapshotSchema>;
 export const compSnapshotRows = pgTable("comp_snapshot_rows", {
   id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
   opportunityId: integer("opportunity_id").notNull(),
-  compPropertyId: integer("comp_property_id").notNull(),
+  // NULL for manual comps (user-entered, real data with a recorded source).
+  compPropertyId: integer("comp_property_id"),
   distanceMiles: decimal("distance_miles", { precision: 8, scale: 3 }),
   soldPrice: decimal("sold_price", { precision: 12, scale: 2 }),
   soldDate: date("sold_date"),
   isRentalComp: boolean("is_rental_comp").notNull().default(false),
   rentPerMonth: decimal("rent_per_month", { precision: 12, scale: 2 }),
+  // Manual comps: real user-entered data with a recorded source (never fabricated).
+  isManual: boolean("is_manual").notNull().default(false),
+  manualAddress: varchar("manual_address", { length: 255 }),
+  manualCity: varchar("manual_city", { length: 100 }),
+  manualState: varchar("manual_state", { length: 2 }),
+  manualZip: varchar("manual_zip", { length: 10 }),
+  manualSqft: integer("manual_sqft"),
+  manualBeds: integer("manual_beds"),
+  manualBaths: numeric("manual_baths"),
+  manualSource: varchar("manual_source", { length: 120 }),
+  manualNotes: text("manual_notes"),
   createdAt: timestamp("created_at").defaultNow(),
 });
 
@@ -898,6 +1059,10 @@ export const lois = pgTable("lois", {
   responseDate: timestamp("response_date"),
   content: text("content"),
   pdfUrl: varchar("pdf_url", { length: 500 }),
+  opportunityId: integer("opportunity_id"),
+  envelopeId: integer("envelope_id"),
+  pdfStorageKey: varchar("pdf_storage_key", { length: 500 }),
+  expiresAt: timestamp("expires_at"),
   createdAt: timestamp("created_at").defaultNow(),
   updatedAt: timestamp("updated_at").defaultNow(),
 });
@@ -927,6 +1092,9 @@ export const users = pgTable("users", {
   isActive: boolean("is_active").default(true),
   createdAt: timestamp("created_at").defaultNow(),
   updatedAt: timestamp("updated_at").defaultNow(),
+  // First-sign-in tutorial (0098): server-side tour state
+  tourCompletedAt: timestamp("tour_completed_at", { withTimezone: true }),
+  tourSkippedAt: timestamp("tour_skipped_at", { withTimezone: true }),
 });
 
 export const insertUserSchema = createInsertSchema(users).omit({ id: true, createdAt: true, updatedAt: true } as any);
@@ -1331,9 +1499,45 @@ export const tasks = pgTable("tasks", {
   isPrivate: boolean("is_private").notNull().default(false),
   reminderSentAt: timestamp("reminder_sent_at"),
   overdueAlertSentAt: timestamp("overdue_alert_sent_at"),
+  // Ticket 13 — triage + SLA columns
+  slaDueAt: timestamp("sla_due_at"),
+  escalatedAt: timestamp("escalated_at"),
+  escalatedToUserId: integer("escalated_to_user_id"),
+  triageStatus: varchar("triage_status", { length: 24 }).notNull().default("pending"),
   createdAt: timestamp("created_at").defaultNow(),
   updatedAt: timestamp("updated_at").defaultNow(),
 });
+
+// Ticket 13 — SLA rules: per task-type response targets with escalation routing.
+export const taskSlaRules = pgTable("task_sla_rules", {
+  id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
+  name: varchar("name", { length: 120 }).notNull(),
+  taskType: varchar("task_type", { length: 80 }).notNull(),
+  slaHours: integer("sla_hours").notNull(),
+  escalationUserId: integer("escalation_user_id"),
+  isActive: boolean("is_active").notNull().default(true),
+  createdBy: integer("created_by"),
+  createdAt: timestamp("created_at").defaultNow(),
+  updatedAt: timestamp("updated_at").defaultNow(),
+});
+export const insertTaskSlaRuleSchema = createInsertSchema(taskSlaRules).omit({ id: true, createdAt: true, updatedAt: true } as any);
+export type TaskSlaRule = typeof taskSlaRules.$inferSelect;
+export type InsertTaskSlaRule = z.infer<typeof insertTaskSlaRuleSchema>;
+
+// Ticket 13 — task audit: one immutable event per triage/escalation action.
+export const taskAudit = pgTable("task_audit", {
+  id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
+  taskId: integer("task_id").notNull(),
+  action: varchar("action", { length: 40 }).notNull(),
+  oldValue: text("old_value"),
+  newValue: text("new_value"),
+  reason: text("reason"),
+  performedBy: integer("performed_by"),
+  performedAt: timestamp("performed_at").defaultNow(),
+});
+export const insertTaskAuditSchema = createInsertSchema(taskAudit).omit({ id: true, performedAt: true } as any);
+export type TaskAudit = typeof taskAudit.$inferSelect;
+export type InsertTaskAudit = z.infer<typeof insertTaskAuditSchema>;
 
 export const insertTaskSchema = createInsertSchema(tasks).omit({
   id: true,
@@ -1648,6 +1852,20 @@ export type AuthAuditLog = typeof authAuditLogs.$inferSelect;
 export type InsertAuthAuditLog = z.infer<typeof insertAuthAuditLogSchema>;
 
 // BUYERS TABLE (Cash Buyers CRM)
+//
+// BUYER_PIPELINE: relationship stages distinct from the legacy `status`
+// string. Pipeline drives deal-matching eligibility and calling automations;
+// do_not_contact is enforced server-side on the dialer, quick-log, and
+// messaging paths.
+export const BUYER_PIPELINE = [
+  "new", "attempting_contact", "contacted", "qualified", "active_buyer",
+  "offer_submitted", "under_contract", "closed", "nurture", "do_not_contact",
+] as const;
+export type BuyerPipelineStage = (typeof BUYER_PIPELINE)[number];
+
+export const INTEREST_LEVELS = ["hot", "warm", "cold", "not_a_fit"] as const;
+export type InterestLevel = (typeof INTEREST_LEVELS)[number];
+
 export const buyers = pgTable("buyers", {
   id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
   name: varchar("name", { length: 255 }).notNull(),
@@ -1670,6 +1888,18 @@ export const buyers = pgTable("buyers", {
   proofOfFundsNotes: text("proof_of_funds_notes"),
   isVip: boolean("is_vip").default(false),
   status: varchar("status", { length: 50 }).default("active"),
+  // Buyer pipeline (migration 0074)
+  buyerStatus: varchar("buyer_status", { length: 32 }).notNull().default("new"),
+  ownerUserId: integer("owner_user_id"),
+  nextAction: text("next_action"),
+  nextActionAt: timestamp("next_action_at", { withTimezone: true }),
+  lastCallDisposition: varchar("last_call_disposition", { length: 50 }),
+  interestLevel: varchar("interest_level", { length: 20 }),
+  callConsent: boolean("call_consent"),
+  smsConsent: boolean("sms_consent"),
+  emailConsent: boolean("email_consent"),
+  consentSource: varchar("consent_source", { length: 120 }),
+  consentAt: timestamp("consent_at", { withTimezone: true }),
   totalDeals: integer("total_deals").default(0),
   totalRevenue: decimal("total_revenue", { precision: 12, scale: 2 }).default("0"),
   notes: text("notes"),
@@ -1679,6 +1909,12 @@ export const buyers = pgTable("buyers", {
   doNotCall: boolean("do_not_call").notNull().default(false),
   dncUpdatedAt: timestamp("dnc_updated_at", { withTimezone: true }),
   programSlug: varchar("program_slug", { length: 60 }).notNull().default("wholesaling"),
+  // Ticket 17: review-queue flags for suspected test/duplicate entries.
+  isSuspectedTest: boolean("is_suspected_test").notNull().default(false),
+  duplicateOf: integer("duplicate_of"),
+  reviewDecision: varchar("review_decision", { length: 16 }),
+  reviewedAt: timestamp("reviewed_at", { withTimezone: true }),
+  reviewedBy: integer("reviewed_by"),
   createdAt: timestamp("created_at").defaultNow(),
   updatedAt: timestamp("updated_at").defaultNow(),
 });
@@ -1702,6 +1938,64 @@ export const buyerCommunications = pgTable("buyer_communications", {
 export const insertBuyerCommunicationSchema = createInsertSchema(buyerCommunications).omit({ id: true, createdAt: true } as any);
 export type BuyerCommunication = typeof buyerCommunications.$inferSelect;
 export type InsertBuyerCommunication = z.infer<typeof insertBuyerCommunicationSchema>;
+
+// TICKET 17 — BUYER QUALIFICATION WORKFLOW TABLES
+// Per-buyer qualification state. relationship_stage is the qualification funnel,
+// distinct from buyers.buyer_status (the 0074 buyer pipeline).
+export const buyerQualification = pgTable("buyer_qualification", {
+  id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
+  buyerId: integer("buyer_id").notNull().unique(),
+  ownerUserId: integer("owner_user_id"),
+  relationshipStage: varchar("relationship_stage", { length: 32 }).notNull().default("new"),
+  lastContactAt: timestamp("last_contact_at", { withTimezone: true }),
+  nextAction: text("next_action"),
+  nextActionAt: timestamp("next_action_at", { withTimezone: true }),
+  notes: text("notes"),
+  createdAt: timestamp("created_at").defaultNow(),
+  updatedAt: timestamp("updated_at").defaultNow(),
+});
+
+export const insertBuyerQualificationSchema = createInsertSchema(buyerQualification).omit({ id: true, createdAt: true, updatedAt: true } as any);
+export type BuyerQualification = typeof buyerQualification.$inferSelect;
+export type InsertBuyerQualification = z.infer<typeof insertBuyerQualificationSchema>;
+
+// Log of every outreach attempt and its result.
+export const buyerOutreachLog = pgTable("buyer_outreach_log", {
+  id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
+  buyerId: integer("buyer_id").notNull(),
+  userId: integer("user_id"),
+  channel: varchar("channel", { length: 16 }).notNull(),
+  outcome: varchar("outcome", { length: 64 }),
+  notes: text("notes"),
+  occurredAt: timestamp("occurred_at", { withTimezone: true }).defaultNow(),
+  createdAt: timestamp("created_at").defaultNow(),
+});
+
+export const insertBuyerOutreachLogSchema = createInsertSchema(buyerOutreachLog).omit({ id: true, createdAt: true } as any);
+export type BuyerOutreachLog = typeof buyerOutreachLog.$inferSelect;
+export type InsertBuyerOutreachLog = z.infer<typeof insertBuyerOutreachLogSchema>;
+
+// Confirmed buy-box criteria. Deal alerts may ONLY target buyers with a
+// confirmed buy-box — never the full list.
+export const buyerBuybox = pgTable("buyer_buybox", {
+  id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
+  buyerId: integer("buyer_id").notNull().unique(),
+  markets: text("markets").array().notNull().default([]),
+  assetTypes: text("asset_types").array().notNull().default([]),
+  minPrice: decimal("min_price", { precision: 12, scale: 2 }),
+  maxPrice: decimal("max_price", { precision: 12, scale: 2 }),
+  strategy: varchar("strategy", { length: 64 }),
+  buyboxConfirmed: boolean("buybox_confirmed").notNull().default(false),
+  proofOfFundsVerified: boolean("proof_of_funds_verified").notNull().default(false),
+  proofOfFundsAt: timestamp("proof_of_funds_at", { withTimezone: true }),
+  notes: text("notes"),
+  createdAt: timestamp("created_at").defaultNow(),
+  updatedAt: timestamp("updated_at").defaultNow(),
+});
+
+export const insertBuyerBuyboxSchema = createInsertSchema(buyerBuybox).omit({ id: true, createdAt: true, updatedAt: true } as any);
+export type BuyerBuybox = typeof buyerBuybox.$inferSelect;
+export type InsertBuyerBuybox = z.infer<typeof insertBuyerBuyboxSchema>;
 
 // DEAL ASSIGNMENTS TABLE (Linking buyers to properties for closing)
 export const dealAssignments = pgTable("deal_assignments", {
@@ -2239,10 +2533,18 @@ export const smsMessages = pgTable("crm_sms_messages", {
 export type SmsMessage = typeof smsMessages.$inferSelect;
 export type InsertSmsMessage = typeof smsMessages.$inferInsert;
 
-// CALL SESSIONS — two-legged click-to-dial + AI screening/handoff
+// CALL SESSIONS — two-legged click-to-dial + AI screening/handoff.
+// Buyer rows (buyerId + sessionSource='crm_dialer') go through the same
+// two-leg Telnyx state machine as lead rows; sessionSource='manual' rows are
+// provider-tagged completed logs created by the Quick Log Call flow (e.g.
+// calls made from the company Google Voice number).
 export const callSessions = pgTable("crm_call_sessions", {
   id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
   leadId: integer("lead_id"),
+  buyerId: integer("buyer_id"),
+  sessionSource: varchar("session_source", { length: 24 }).notNull().default("crm_dialer"),
+  sessionProvider: varchar("session_provider", { length: 24 }),
+  occurredAt: timestamp("occurred_at", { withTimezone: true }),
   contactId: integer("contact_id"),
   campaignId: integer("campaign_id"),
   initiatingUserId: integer("initiating_user_id"),
@@ -2255,6 +2557,7 @@ export const callSessions = pgTable("crm_call_sessions", {
   leadLegCallControlId: varchar("lead_leg_call_control_id", { length: 255 }),
   aiLegCallControlId: varchar("ai_leg_call_control_id", { length: 255 }),
   bridgeRequestId: varchar("bridge_request_id", { length: 128 }),
+  providerCallSessionId: varchar("provider_call_session_id", { length: 64 }),
   providerConnectionId: varchar("provider_connection_id", { length: 100 }),
   providerName: varchar("provider_name", { length: 20 }).notNull().default("telnyx"),
   startedAt: timestamp("started_at", { withTimezone: true }),
@@ -2269,6 +2572,13 @@ export const callSessions = pgTable("crm_call_sessions", {
   aiQualificationScore: integer("ai_qualification_score"),
   aiConfidence: numeric("ai_confidence"),
   idempotencyKey: varchar("idempotency_key", { length: 128 }),
+  recordRequested: boolean("record_requested").notNull().default(false),
+  providerRecordingId: varchar("provider_recording_id", { length: 64 }),
+  providerRecordingUrl: text("provider_recording_url"),
+  providerLastEventAt: timestamp("provider_last_event_at", { withTimezone: true }),
+  // Agent's call note — single source of truth (0096). Previously notes lived
+  // only on crm_call_dispositions.note and were invisible to session readers.
+  note: text("note"),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
 });
@@ -2294,12 +2604,28 @@ export const agentPhoneSettings = pgTable("crm_agent_phone_settings", {
   userId: integer("user_id").notNull().unique(),
   phoneE164: varchar("phone_e164", { length: 20 }).notNull(),
   defaultCallMode: varchar("default_call_mode", { length: 24 }).notNull().default("human_first"),
+  // Ticket 8: per-user outbound caller ID (shown to leads/buyers) and whether
+  // this user's dialer calls are recorded. Null caller ID falls back to the
+  // platform default (TELNYX_DEFAULT_FROM_NUMBER).
+  callerIdE164: varchar("caller_id_e164", { length: 20 }),
+  recordingEnabled: boolean("recording_enabled").notNull().default(true),
   verified: boolean("verified").notNull().default(false),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
 });
 export type AgentPhoneSetting = typeof agentPhoneSettings.$inferSelect;
 export type InsertAgentPhoneSetting = typeof agentPhoneSettings.$inferInsert;
+
+// 0082: per-user dialer widget layouts. Each row stores one user's drag/resize
+// arrangement for a workspace page (e.g. "dialer-workspace") as a JSONB array
+// of react-grid-layout items [{i,x,y,w,h}].
+export const userWidgetLayouts = pgTable("user_widget_layouts", {
+  userId: integer("user_id").notNull(),
+  page: varchar("page", { length: 64 }).notNull(),
+  layout: jsonb("layout").notNull(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+});
+export type UserWidgetLayout = typeof userWidgetLayouts.$inferSelect;
 
 export const callDispositions = pgTable("crm_call_dispositions", {
   id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
@@ -2467,3 +2793,307 @@ export const opportunityAssets = pgTable("opportunity_assets", {
 });
 export type OpportunityRow = typeof opportunities.$inferSelect;
 export type AssetRow = typeof assets.$inferSelect;
+// ---------------------------------------------------------------------------
+// LEAD ASSIGNMENT & ROUTING (Ticket 12 — P1 engine)
+// Deterministic assignment via ordered, versioned rules. Every decision is
+// logged in assignment_log so reassignment preserves full history.
+// ---------------------------------------------------------------------------
+export const assignmentRules = pgTable("assignment_rules", {
+  id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
+  name: varchar("name", { length: 255 }).notNull(),
+  ruleType: varchar("rule_type", { length: 50 }).notNull(),
+  config: jsonb("config").notNull().default({}),
+  priorityOrder: integer("priority_order").notNull().default(0),
+  version: integer("version").notNull().default(1),
+  isActive: boolean("is_active").notNull().default(true),
+  createdBy: integer("created_by"),
+  createdAt: timestamp("created_at").defaultNow(),
+  updatedAt: timestamp("updated_at").defaultNow(),
+});
+
+export const insertAssignmentRuleSchema = createInsertSchema(assignmentRules).omit({ id: true, createdAt: true, updatedAt: true } as any);
+export type AssignmentRuleRow = typeof assignmentRules.$inferSelect;
+export type InsertAssignmentRule = z.infer<typeof insertAssignmentRuleSchema>;
+
+export const assignmentLog = pgTable("assignment_log", {
+  id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
+  leadId: integer("lead_id").notNull(),
+  assignedToUserId: integer("assigned_to_user_id"),
+  ruleId: integer("rule_id"),
+  ruleName: varchar("rule_name", { length: 255 }),
+  assignedAt: timestamp("assigned_at").defaultNow(),
+  reason: text("reason"),
+  assignedBy: integer("assigned_by"),
+});
+
+export const insertAssignmentLogSchema = createInsertSchema(assignmentLog).omit({ id: true, assignedAt: true } as any);
+export type AssignmentLogRow = typeof assignmentLog.$inferSelect;
+export type InsertAssignmentLog = z.infer<typeof insertAssignmentLogSchema>;
+
+export const userCapacity = pgTable("user_capacity", {
+  userId: integer("user_id").primaryKey(),
+  maxLeads: integer("max_leads").notNull().default(50),
+  isAvailable: boolean("is_available").notNull().default(true),
+  markets: text("markets").array().notNull().default([]),
+  updatedAt: timestamp("updated_at").defaultNow(),
+});
+
+export const insertUserCapacitySchema = createInsertSchema(userCapacity).omit({ updatedAt: true } as any);
+export type UserCapacityRow = typeof userCapacity.$inferSelect;
+export type InsertUserCapacity = z.infer<typeof insertUserCapacitySchema>;
+// ── Ticket 18: durable object storage registry ────────────────────────────
+// Private-by-default file storage (S3-compatible). Migration: 0090_object_storage.sql
+
+export const storedFiles = pgTable("stored_files", {
+  id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
+  originalName: varchar("original_name", { length: 255 }).notNull(),
+  storageKey: text("storage_key").notNull(),
+  bucket: varchar("bucket", { length: 255 }).notNull(),
+  sizeBytes: bigint("size_bytes", { mode: "number" }).notNull(),
+  mimeType: varchar("mime_type", { length: 120 }).notNull(),
+  checksumSha256: varchar("checksum_sha256", { length: 64 }).notNull(),
+  entityType: varchar("entity_type", { length: 50 }).notNull(),
+  entityId: varchar("entity_id", { length: 64 }).notNull().default("0"),
+  isImmutable: boolean("is_immutable").notNull().default(false),
+  sourceKind: varchar("source_kind", { length: 30 }),
+  sourceRef: text("source_ref"),
+  uploadedBy: integer("uploaded_by"),
+  createdAt: timestamp("created_at").defaultNow(),
+});
+
+export const insertStoredFileSchema = createInsertSchema(storedFiles).omit({ id: true, createdAt: true } as any);
+export type StoredFile = typeof storedFiles.$inferSelect;
+export type InsertStoredFile = z.infer<typeof insertStoredFileSchema>;
+
+export const storageConfig = pgTable("storage_config", {
+  id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
+  environment: varchar("environment", { length: 20 }).notNull(),
+  backend: varchar("backend", { length: 20 }).notNull(),
+  bucket: varchar("bucket", { length: 255 }),
+  region: varchar("region", { length: 64 }),
+  endpoint: text("endpoint"),
+  isActive: boolean("is_active").notNull().default(true),
+  notes: text("notes"),
+  updatedBy: integer("updated_by"),
+  updatedAt: timestamp("updated_at").defaultNow(),
+});
+
+export const insertStorageConfigSchema = createInsertSchema(storageConfig).omit({ id: true, updatedAt: true } as any);
+export type StorageConfigRow = typeof storageConfig.$inferSelect;
+export type InsertStorageConfigRow = z.infer<typeof insertStorageConfigSchema>;
+
+export const storageMigrations = pgTable("storage_migrations", {
+  id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
+  dryRun: boolean("dry_run").notNull().default(true),
+  scanned: integer("scanned").notNull().default(0),
+  uploaded: integer("uploaded").notNull().default(0),
+  verified: integer("verified").notNull().default(0),
+  failed: integer("failed").notNull().default(0),
+  skipped: integer("skipped").notNull().default(0),
+  runBy: integer("run_by"),
+  createdAt: timestamp("created_at").defaultNow(),
+});
+
+export type StorageMigration = typeof storageMigrations.$inferSelect;
+
+// ---------------------------------------------------------------------------
+// BUSINESS EMAIL PROVISIONING + ONBOARDING CHECKLIST
+// Auto-provision @oceanluxe.org mailboxes through IONOS on agent approval.
+// Live-lead access is gated on every checklist item being true.
+// ---------------------------------------------------------------------------
+export const provisionedEmails = pgTable("provisioned_emails", {
+  id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
+  userId: integer("user_id").notNull().unique(),
+  emailAddress: varchar("email_address", { length: 255 }).notNull().unique(),
+  ionosMailboxId: varchar("ionos_mailbox_id", { length: 255 }),
+  forwardingTo: varchar("forwarding_to", { length: 255 }),
+  status: varchar("status", { length: 30 }).notNull().default("pending"),
+  error: text("error"),
+  createdAt: timestamp("created_at").defaultNow(),
+  provisionedAt: timestamp("provisioned_at"),
+});
+
+export type ProvisionedEmail = typeof provisionedEmails.$inferSelect;
+
+// EMAIL FORWARD WORKFLOW (migration 0093)
+// IONOS has no email API — forwards are created manually in the IONOS
+// Control Panel and tracked here. Requested → pending_creation → active.
+export const emailForwards = pgTable("email_forwards", {
+  id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
+  userId: integer("user_id").notNull().unique(),
+  forwardAddress: varchar("forward_address", { length: 255 }).notNull().unique(),
+  targetEmail: varchar("target_email", { length: 255 }).notNull(),
+  status: varchar("status", { length: 30 }).notNull().default("requested"),
+  source: varchar("source", { length: 30 }),
+  requestedBy: integer("requested_by"),
+  createdInIonosBy: integer("created_in_ionos_by"),
+  createdInIonosAt: timestamp("created_in_ionos_at"),
+  notes: text("notes"),
+  createdAt: timestamp("created_at").defaultNow(),
+  updatedAt: timestamp("updated_at").defaultNow(),
+});
+
+export type EmailForward = typeof emailForwards.$inferSelect;
+
+export const onboardingChecklist = pgTable("onboarding_checklist", {
+  id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
+  userId: integer("user_id").notNull().unique(),
+  offerLetterSigned: boolean("offer_letter_signed").notNull().default(false),
+  icaSigned: boolean("ica_signed").notNull().default(false),
+  w9Submitted: boolean("w9_submitted").notNull().default(false),
+  idVerified: boolean("id_verified").notNull().default(false),
+  payoutSetup: boolean("payout_setup").notNull().default(false),
+  trainingCompleted: boolean("training_completed").notNull().default(false),
+  emailProvisioned: boolean("email_provisioned").notNull().default(false),
+  liveLeadAccessGranted: boolean("live_lead_access_granted").notNull().default(false),
+  liveLeadAccessGrantedAt: timestamp("live_lead_access_granted_at"),
+  liveLeadAccessGrantedBy: integer("live_lead_access_granted_by"),
+  updatedAt: timestamp("updated_at").defaultNow(),
+});
+
+export type OnboardingChecklistRow = typeof onboardingChecklist.$inferSelect;
+
+export const leadBuyerMatches = pgTable("lead_buyer_matches", {
+  id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
+  leadId: integer("lead_id").notNull(),
+  buyerId: integer("buyer_id").notNull(),
+  score: integer("score").notNull().default(0),
+  reasons: jsonb("reasons").notNull().default(sql`'[]'::jsonb`),
+  notifiedAt: timestamp("notified_at", { withTimezone: true }),
+  computedAt: timestamp("computed_at", { withTimezone: true }).notNull().defaultNow(),
+});
+export type LeadBuyerMatch = typeof leadBuyerMatches.$inferSelect;
+export type InsertLeadBuyerMatch = typeof leadBuyerMatches.$inferInsert;
+
+export const notifications = pgTable("notifications", {
+  id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
+  userId: integer("user_id").notNull(),
+  type: varchar("type", { length: 50 }).notNull().default("info"),
+  title: varchar("title", { length: 255 }).notNull(),
+  body: text("body"),
+  entityType: varchar("entity_type", { length: 50 }),
+  entityId: integer("entity_id"),
+  isRead: boolean("is_read").notNull().default(false),
+  readAt: timestamp("read_at", { withTimezone: true }),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+});
+export type Notification = typeof notifications.$inferSelect;
+export type InsertNotification = typeof notifications.$inferInsert;
+
+export const apiKeys = pgTable("api_keys", {
+  id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
+  userId: integer("user_id").notNull(),
+  name: varchar("name", { length: 255 }).notNull(),
+  keyHash: varchar("key_hash", { length: 255 }).notNull().unique(),
+  keyPrefix: varchar("key_prefix", { length: 20 }).notNull(),
+  scopes: text("scopes").array().notNull().default([]),
+  lastUsedAt: timestamp("last_used_at", { withTimezone: true }),
+  expiresAt: timestamp("expires_at", { withTimezone: true }),
+  revokedAt: timestamp("revoked_at", { withTimezone: true }),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+});
+export type ApiKey = typeof apiKeys.$inferSelect;
+export type InsertApiKey = typeof apiKeys.$inferInsert;
+
+// ── Municipal distress signals (Phase 1: free-tool build plan) ──
+export const SIGNAL_TYPES = [
+  "code_violation",
+  "tax_delinquent",
+  "vacancy",
+  "court_filing",
+  "permit",
+  "water_shutoff",
+  "fire_damage",
+  "eviction",
+  "probate",
+  "lien",
+] as const;
+export type SignalType = (typeof SIGNAL_TYPES)[number];
+
+export const SIGNAL_SEVERITIES = ["info", "watch", "alert", "critical"] as const;
+export type SignalSeverity = (typeof SIGNAL_SEVERITIES)[number];
+
+export const parcelWatchlist = pgTable("parcel_watchlist", {
+  id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
+  parcelKey: varchar("parcel_key", { length: 400 }).notNull().unique(),
+  address: varchar("address", { length: 255 }).notNull(),
+  city: varchar("city", { length: 100 }).notNull(),
+  state: varchar("state", { length: 2 }).notNull(),
+  zipCode: varchar("zip_code", { length: 10 }).notNull(),
+  apn: varchar("apn", { length: 100 }),
+  ownerName: varchar("owner_name", { length: 255 }),
+  notes: text("notes"),
+  createdBy: integer("created_by"),
+  createdAt: timestamp("created_at").defaultNow(),
+  updatedAt: timestamp("updated_at").defaultNow(),
+});
+export type ParcelWatchlist = typeof parcelWatchlist.$inferSelect;
+export type InsertParcelWatchlist = typeof parcelWatchlist.$inferInsert;
+
+export const distressSignals = pgTable("distress_signals", {
+  id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
+  parcelKey: varchar("parcel_key", { length: 400 }).notNull(),
+  watchlistId: integer("watchlist_id"),
+  leadId: integer("lead_id"),
+  signalType: varchar("signal_type", { length: 50 }).notNull(),
+  severity: varchar("severity", { length: 20 }).notNull().default("info"),
+  title: varchar("title", { length: 255 }).notNull(),
+  description: text("description"),
+  source: varchar("source", { length: 100 }).notNull(),
+  sourceUrl: text("source_url"),
+  // Idempotency key for imports: explicit per-row ID from the importer when
+  // available, otherwise a deterministic content hash (see signalDedupeKey in
+  // server/routes/automation.ts). Partial unique index on
+  // (source, source_record_id) makes re-imports skip instead of duplicating.
+  sourceRecordId: varchar("source_record_id", { length: 200 }),
+  occurredAt: date("occurred_at"),
+  discoveredAt: timestamp("discovered_at").defaultNow(),
+  rawData: jsonb("raw_data"),
+  createdBy: integer("created_by"),
+  createdAt: timestamp("created_at").defaultNow(),
+});
+export type DistressSignal = typeof distressSignals.$inferSelect;
+export type InsertDistressSignal = typeof distressSignals.$inferInsert;
+
+export function parcelKeyFor(address: string, city: string, state: string, zip: string): string {
+  const norm = (s: string) =>
+    s.toLowerCase().replace(/[^a-z0-9 ]/g, "").replace(/\s+/g, " ").trim();
+  return `${norm(address)}|${norm(city)}|${norm(state)}|${norm(zip.replace(/[^0-9]/g, "").slice(0, 5))}`;
+}
+
+// ── Phase 2: n8n automation bridge ──
+export const AUTOMATION_EVENTS = [
+  "signal.created",
+  "parcel.high_score",
+  "lead.created",
+  "lead.status_changed",
+] as const;
+export type AutomationEvent = (typeof AUTOMATION_EVENTS)[number];
+
+export const automationWebhooks = pgTable("automation_webhooks", {
+  id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
+  name: varchar("name", { length: 255 }).notNull(),
+  url: text("url").notNull(),
+  events: text("events").array().notNull().default([]),
+  secret: varchar("secret", { length: 255 }),
+  active: boolean("active").notNull().default(true),
+  createdBy: integer("created_by"),
+  createdAt: timestamp("created_at").defaultNow(),
+  updatedAt: timestamp("updated_at").defaultNow(),
+});
+export type AutomationWebhook = typeof automationWebhooks.$inferSelect;
+
+export const webhookDeliveries = pgTable("webhook_deliveries", {
+  id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
+  webhookId: integer("webhook_id"),
+  event: varchar("event", { length: 100 }).notNull(),
+  payload: jsonb("payload").notNull(),
+  status: varchar("status", { length: 20 }).notNull().default("pending"),
+  httpStatus: integer("http_status"),
+  responseBody: text("response_body"),
+  attempts: integer("attempts").notNull().default(0),
+  nextRetryAt: timestamp("next_retry_at"),
+  createdAt: timestamp("created_at").defaultNow(),
+});
+export type WebhookDelivery = typeof webhookDeliveries.$inferSelect;

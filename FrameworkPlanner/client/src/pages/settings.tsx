@@ -9,7 +9,7 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/u
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
-import { Shield, Users, Bell, Target, FileText, User, Loader2, Clock, ImageIcon, Camera, Upload, X, Trash2, Server, Database, Phone, Bot, Plus, Pencil, Save, ArrowUp, ArrowDown, Eye, EyeOff } from "lucide-react";
+import { Shield, Users, Bell, Target, FileText, User, Loader2, Clock, ImageIcon, Camera, Upload, X, Trash2, Server, Database, Phone, Bot, Plus, Pencil, Save, ArrowUp, ArrowDown, Eye, EyeOff, HardDrive, Key, Sparkles, Sun, Moon } from "lucide-react";
 import { Progress } from "@/components/ui/progress";
 import { Textarea } from "@/components/ui/textarea";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
@@ -19,13 +19,19 @@ import { useLocation, useSearch } from "wouter";
 import { AutomationsContent } from "@/pages/automations";
 import { AuditLogContent } from "@/pages/audit-log";
 import { CallAuditContent } from "@/components/telecom/CallAuditContent";
+import { StorageSettings } from "@/components/settings/StorageSettings";
+import { SkipTraceSettings } from "@/components/settings/SkipTraceSettings";
 import { apiRequest } from "@/lib/queryClient";
 import { TelnyxOnboardingWizard } from "@/components/telnyx/TelnyxOnboardingWizard";
 import { TenantActivation } from "@/components/settings/TenantActivation";
+import { useLiquidGlass } from "@/hooks/useLiquidGlass";
+import { useTheme } from "next-themes";
 
 function SettingsContent() {
   const queryClient = useQueryClient();
   const [activeTab, setActiveTab] = useState("account");
+  const [liquidGlass, setLiquidGlass] = useLiquidGlass();
+  const { theme, setTheme } = useTheme();
   const [showCreateGoal, setShowCreateGoal] = useState(false);
   const [phone, setPhone] = useState("");
   const [passwordData, setPasswordData] = useState({
@@ -272,6 +278,28 @@ function SettingsContent() {
       refetchReadiness();
     },
     onError: (e: any) => toast.error(e?.message || "Failed to save AI assistant config"),
+  });
+
+  // Call recording master switch (Settings → System, admin-only).
+  const { data: recordingSettings } = useQuery({
+    queryKey: ["/api/settings/telecom/call-recording"],
+    queryFn: async () => {
+      const res = await apiRequest("GET", "/api/settings/telecom/call-recording");
+      return await res.json();
+    },
+  });
+  const toggleRecordingMutation = useMutation({
+    mutationFn: async (enabled: boolean) => {
+      const res = await apiRequest("PUT", "/api/settings/telecom/call-recording", { enabled });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json?.error || "Failed to save recording setting");
+      return json;
+    },
+    onSuccess: (json: any) => {
+      toast.success(json?.enabled ? "Call recording enabled" : "Call recording disabled");
+      queryClient.invalidateQueries({ queryKey: ["/api/settings/telecom/call-recording"] });
+    },
+    onError: (e: any) => toast.error(e?.message || "Failed to save recording setting"),
   });
 
   // Update user mutation
@@ -635,59 +663,71 @@ function SettingsContent() {
       <Tabs
         value={activeTab}
         onValueChange={(value) => {
+          if (value === "api-keys") {
+            setLocation("/settings/api-keys");
+            return;
+          }
           setActiveTab(value);
           setLocation(`/settings?tab=${encodeURIComponent(value)}`);
         }}
         className="w-full"
       >
-        <TabsList className="border-b rounded-none bg-transparent p-0 h-auto flex-wrap">
-          <TabsTrigger value="account" className="rounded-none border-b-2 border-transparent data-[state=active]:border-primary data-[state=active]:bg-transparent px-4 py-2">
+        <TabsList className="border-b rounded-none bg-transparent p-0 h-auto flex-wrap overflow-x-auto min-w-0">
+          <TabsTrigger value="account" className="shrink-0 rounded-none border-b-2 border-transparent data-[state=active]:border-primary data-[state=active]:bg-transparent px-4 py-2">
             <User className="w-4 h-4 mr-2" />
             Account
           </TabsTrigger>
-          <TabsTrigger value="security" className="rounded-none border-b-2 border-transparent data-[state=active]:border-primary data-[state=active]:bg-transparent px-4 py-2">
+          <TabsTrigger value="security" className="shrink-0 rounded-none border-b-2 border-transparent data-[state=active]:border-primary data-[state=active]:bg-transparent px-4 py-2">
             <Shield className="w-4 h-4 mr-2" />
             Security
           </TabsTrigger>
-          <TabsTrigger value="notifications" className="rounded-none border-b-2 border-transparent data-[state=active]:border-primary data-[state=active]:bg-transparent px-4 py-2">
+          <TabsTrigger value="notifications" className="shrink-0 rounded-none border-b-2 border-transparent data-[state=active]:border-primary data-[state=active]:bg-transparent px-4 py-2">
             <Bell className="w-4 h-4 mr-2" />
             Notifications
           </TabsTrigger>
-          <TabsTrigger value="team" className="rounded-none border-b-2 border-transparent data-[state=active]:border-primary data-[state=active]:bg-transparent px-4 py-2">
+          <TabsTrigger value="team" className="shrink-0 rounded-none border-b-2 border-transparent data-[state=active]:border-primary data-[state=active]:bg-transparent px-4 py-2">
             <Users className="w-4 h-4 mr-2" />
             Team
           </TabsTrigger>
-          <TabsTrigger value="tenant" className="rounded-none border-b-2 border-transparent data-[state=active]:border-primary data-[state=active]:bg-transparent px-4 py-2">
+          <TabsTrigger value="tenant" className="shrink-0 rounded-none border-b-2 border-transparent data-[state=active]:border-primary data-[state=active]:bg-transparent px-4 py-2">
             <Bot className="w-4 h-4 mr-2" />
             Tenant &amp; Activation
           </TabsTrigger>
-          <TabsTrigger value="goals" className="rounded-none border-b-2 border-transparent data-[state=active]:border-primary data-[state=active]:bg-transparent px-4 py-2">
+          <TabsTrigger value="goals" className="shrink-0 rounded-none border-b-2 border-transparent data-[state=active]:border-primary data-[state=active]:bg-transparent px-4 py-2">
             <Target className="w-4 h-4 mr-2" />
             Goals
           </TabsTrigger>
-          <TabsTrigger value="pipeline" className="rounded-none border-b-2 border-transparent data-[state=active]:border-primary data-[state=active]:bg-transparent px-4 py-2">
+          <TabsTrigger value="pipeline" className="shrink-0 rounded-none border-b-2 border-transparent data-[state=active]:border-primary data-[state=active]:bg-transparent px-4 py-2">
             <Database className="w-4 h-4 mr-2" />
             Pipeline
           </TabsTrigger>
-          <TabsTrigger value="appearance" className="rounded-none border-b-2 border-transparent data-[state=active]:border-primary data-[state=active]:bg-transparent px-4 py-2">
+          <TabsTrigger value="appearance" className="shrink-0 rounded-none border-b-2 border-transparent data-[state=active]:border-primary data-[state=active]:bg-transparent px-4 py-2">
             <ImageIcon className="w-4 h-4 mr-2" />
             Appearance
           </TabsTrigger>
-          <TabsTrigger value="system" className="rounded-none border-b-2 border-transparent data-[state=active]:border-primary data-[state=active]:bg-transparent px-4 py-2">
+          <TabsTrigger value="system" className="shrink-0 rounded-none border-b-2 border-transparent data-[state=active]:border-primary data-[state=active]:bg-transparent px-4 py-2">
             <Server className="w-4 h-4 mr-2" />
             System
           </TabsTrigger>
-          <TabsTrigger value="automation" className="rounded-none border-b-2 border-transparent data-[state=active]:border-primary data-[state=active]:bg-transparent px-4 py-2">
+          <TabsTrigger value="automation" className="shrink-0 rounded-none border-b-2 border-transparent data-[state=active]:border-primary data-[state=active]:bg-transparent px-4 py-2">
             <Bot className="w-4 h-4 mr-2" />
             Automation
           </TabsTrigger>
-          <TabsTrigger value="audit" className="rounded-none border-b-2 border-transparent data-[state=active]:border-primary data-[state=active]:bg-transparent px-4 py-2">
+          <TabsTrigger value="api-keys" className="shrink-0 rounded-none border-b-2 border-transparent data-[state=active]:border-primary data-[state=active]:bg-transparent px-4 py-2">
+            <Key className="w-4 h-4 mr-2" />
+            API Keys
+          </TabsTrigger>
+          <TabsTrigger value="audit" className="shrink-0 rounded-none border-b-2 border-transparent data-[state=active]:border-primary data-[state=active]:bg-transparent px-4 py-2">
             <Clock className="w-4 h-4 mr-2" />
             Audit Logs
           </TabsTrigger>
-          <TabsTrigger value="callaudit" className="rounded-none border-b-2 border-transparent data-[state=active]:border-primary data-[state=active]:bg-transparent px-4 py-2">
+          <TabsTrigger value="callaudit" className="shrink-0 rounded-none border-b-2 border-transparent data-[state=active]:border-primary data-[state=active]:bg-transparent px-4 py-2">
             <Phone className="w-4 h-4 mr-2" />
             Call Audit
+          </TabsTrigger>
+          <TabsTrigger value="storage" className="shrink-0 rounded-none border-b-2 border-transparent data-[state=active]:border-primary data-[state=active]:bg-transparent px-4 py-2">
+            <HardDrive className="w-4 h-4 mr-2" />
+            Storage
           </TabsTrigger>
         </TabsList>
 
@@ -1208,6 +1248,21 @@ function SettingsContent() {
             <>
               <Card>
                 <CardHeader>
+                  <CardTitle className="flex items-center gap-2">
+                    <Users className="w-5 h-5" /> Lead Assignment & Routing
+                  </CardTitle>
+                  <CardDescription>
+                    Ordered routing rules automatically assign new leads to agents. Manage rules, test them, and set agent capacity.
+                  </CardDescription>
+                </CardHeader>
+                <CardContent>
+                  <Button onClick={() => setLocation("/settings/assignment")}>
+                    Open assignment settings
+                  </Button>
+                </CardContent>
+              </Card>
+              <Card>
+                <CardHeader>
                   <CardTitle>Teams</CardTitle>
                   <CardDescription>Join teams, switch active team, and manage membership.</CardDescription>
                 </CardHeader>
@@ -1484,6 +1539,10 @@ function SettingsContent() {
           <CallAuditContent />
         </TabsContent>
 
+        <TabsContent value="storage" className="mt-6 space-y-6">
+          <StorageSettings />
+        </TabsContent>
+
         <TabsContent value="pipeline" className="mt-6 space-y-6">
           <Card>
             <CardHeader>
@@ -1556,24 +1615,24 @@ function SettingsContent() {
             <CardContent className="space-y-4">
               <div className="space-y-3">
                 {opportunityPipelineColumns.map((col, idx) => (
-                  <div key={`${col.value}-${idx}`} className="grid grid-cols-12 gap-2 items-center">
-                    <div className="col-span-5">
-                      <Label className="sr-only">Label</Label>
+                  <div key={`${col.value}-${idx}`} className="grid grid-cols-1 sm:grid-cols-12 gap-2 sm:items-center border rounded-lg p-3 sm:border-0 sm:p-0">
+                    <div className="sm:col-span-5">
+                      <Label className="sm:sr-only text-xs font-medium mb-1 block sm:mb-0">Label</Label>
                       <Input value={col.label} onChange={(e) => {
                         const next = [...opportunityPipelineColumns];
                         next[idx] = { ...next[idx], label: e.target.value };
                         setOpportunityPipelineColumns(next);
                       }} placeholder="Label" />
                     </div>
-                    <div className="col-span-5">
-                      <Label className="sr-only">Value</Label>
+                    <div className="sm:col-span-5">
+                      <Label className="sm:sr-only text-xs font-medium mb-1 block sm:mb-0">Value</Label>
                       <Input value={col.value} onChange={(e) => {
                         const next = [...opportunityPipelineColumns];
                         next[idx] = { ...next[idx], value: e.target.value };
                         setOpportunityPipelineColumns(next);
                       }} placeholder="value_slug" />
                     </div>
-                    <div className="col-span-2 flex justify-end gap-2">
+                    <div className="sm:col-span-2 flex justify-start sm:justify-end gap-2">
                       <Button type="button" variant="outline" size="sm" disabled={idx === 0} onClick={() => {
                         const next = [...opportunityPipelineColumns];
                         const tmp = next[idx - 1];
@@ -1614,6 +1673,64 @@ function SettingsContent() {
 
         {/* APPEARANCE TAB */}
         <TabsContent value="appearance" className="mt-6 space-y-6">
+          <Card>
+            <CardHeader>
+              <CardTitle className="flex items-center gap-2">
+                <Sparkles className="w-5 h-5" />
+                Liquid glass
+              </CardTitle>
+              <CardDescription>Frosted glass surfaces over a drifting Ocean Luxe backdrop. Turn off for solid surfaces.</CardDescription>
+            </CardHeader>
+            <CardContent>
+              <div className="flex items-center justify-between gap-4">
+                <div className="space-y-1">
+                  <Label htmlFor="liquid-glass-toggle">Liquid glass</Label>
+                  <p className="text-sm text-muted-foreground">
+                    Applies to navigation, cards, dialogs and floating panels. Your choice is saved on this device.
+                  </p>
+                </div>
+                <Switch
+                  id="liquid-glass-toggle"
+                  checked={liquidGlass}
+                  onCheckedChange={setLiquidGlass}
+                  data-testid="switch-liquid-glass"
+                />
+              </div>
+            </CardContent>
+          </Card>
+
+          <Card>
+            <CardHeader>
+              <CardTitle className="flex items-center gap-2">
+                <Sun className="w-5 h-5" />
+                Theme
+              </CardTitle>
+              <CardDescription>Light or dark. The sun/moon button in the header flips the same choice.</CardDescription>
+            </CardHeader>
+            <CardContent>
+              <div className="flex items-center gap-2">
+                <Button
+                  type="button"
+                  variant={theme === "light" ? "default" : "outline"}
+                  onClick={() => setTheme("light")}
+                  data-testid="theme-light"
+                >
+                  <Sun className="w-4 h-4 mr-2" />
+                  Light
+                </Button>
+                <Button
+                  type="button"
+                  variant={theme === "dark" ? "default" : "outline"}
+                  onClick={() => setTheme("dark")}
+                  data-testid="theme-dark"
+                >
+                  <Moon className="w-4 h-4 mr-2" />
+                  Dark
+                </Button>
+              </div>
+            </CardContent>
+          </Card>
+
           <Card>
             <CardHeader>
               <CardTitle className="flex items-center gap-2">
@@ -1952,8 +2069,8 @@ function SettingsContent() {
 
         {/* SYSTEM TAB */}
         <TabsContent value="system" className="mt-6 space-y-6">
-          {/* Provider Readiness Header */}
-          <Card>
+          <SkipTraceSettings />
+          {/* Provider Readiness Header */}          <Card>
             <CardHeader>
               <CardTitle className="flex items-center gap-2">
                 <Server className="w-5 h-5" />
@@ -1978,6 +2095,20 @@ function SettingsContent() {
                   data-testid="button-system-health"
                 >
                   System Health
+                </Button>
+                <Button
+                  variant="outline"
+                  onClick={() => window.location.assign('/settings/email')}
+                  data-testid="button-email-settings"
+                >
+                  Email Delivery
+                </Button>
+                <Button
+                  variant="outline"
+                  onClick={() => window.location.assign('/settings/email-provisioning')}
+                  data-testid="button-email-provisioning"
+                >
+                  Email Provisioning
                 </Button>
                 <Button
                   variant="outline"
@@ -2191,6 +2322,34 @@ function SettingsContent() {
                   </Button>
                   {providerReadiness?.aiAssistant?.blocker && <span className="text-xs text-amber-600">{providerReadiness.aiAssistant.blocker}</span>}
                 </div>
+              </CardContent>
+            </Card>
+
+            {/* Call Recording */}
+            <Card>
+              <CardHeader className="pb-3">
+                <CardTitle className="flex items-center gap-2 text-base">
+                  <Bot className="h-4 w-4" /> Call Recording
+                  <span className={`ml-auto text-xs font-semibold px-2 py-0.5 rounded-full ${recordingSettings?.enabled ? 'bg-green-100 text-green-700' : 'bg-gray-100 text-gray-500'}`}>
+                    {recordingSettings?.enabled ? 'Enabled' : 'Disabled'}
+                  </span>
+                </CardTitle>
+                <CardDescription>Two-leg dialer calls only. A consent beep plays when recording starts.</CardDescription>
+              </CardHeader>
+              <CardContent className="space-y-3 text-sm">
+                <div className="flex items-center justify-between">
+                  <span className="text-muted-foreground">Enable call recording</span>
+                  <Switch
+                    checked={recordingSettings?.enabled === true}
+                    onCheckedChange={(v) => toggleRecordingMutation.mutate(v)}
+                    disabled={toggleRecordingMutation.isPending}
+                    aria-label="Enable call recording"
+                  />
+                </div>
+                <p className="text-xs text-muted-foreground">
+                  Agents choose per call in the dialer. Recordings appear on the call panel after the call ends.
+                  Check your jurisdiction's two-party consent requirements before enabling.
+                </p>
               </CardContent>
             </Card>
           </div>
@@ -2434,7 +2593,7 @@ function GoalCreator({ onClose, onSubmit }: { onClose: () => void, onSubmit: any
           placeholder="Brief description of your goal"
         />
       </div>
-      <div className="grid grid-cols-3 gap-4">
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
         <div className="space-y-2">
           <Label htmlFor="goal-target">Target Value</Label>
           <Input

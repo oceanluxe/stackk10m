@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
+import { OPPORTUNITY_PIPELINE_COLUMNS } from "@shared/pipeline-stages";
 import { Layout } from "@/components/layout/Layout";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -315,7 +316,7 @@ function PropertyForm({
           Property Images
         </h3>
         
-        <div className="grid grid-cols-3 gap-3">
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
           {formData.images.map((img, index) => (
             <div key={index} className="relative group aspect-video">
               <img
@@ -350,7 +351,7 @@ function PropertyForm({
         </div>
       </div>
 
-      <div className="grid grid-cols-2 gap-4">
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
         <div className="col-span-2 space-y-2">
           <Label htmlFor="addressSearch">Address Search</Label>
           <Input
@@ -622,7 +623,7 @@ function PropertyForm({
             <Building2 className="h-4 w-4" />
             Commercial / Income Details
           </h3>
-          <div className="grid grid-cols-2 gap-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div className="space-y-2">
               <Label htmlFor="noi">Net Operating Income ($/yr)</Label>
               <Input
@@ -785,18 +786,10 @@ export default function Opportunities() {
   // Stage dialog and this board. Custom pipeline configs that still carry the
   // legacy vocabulary (active/pending/withdrawn) fall back to the canonical
   // stages so every real stage has a home (including a Closed column).
-  const CANONICAL_OPPORTUNITY_STAGES: Array<{ value: string; label: string }> = [
-    { value: "lead", label: "Lead" },
-    { value: "contacted", label: "Contacted" },
-    { value: "negotiating", label: "Negotiating" },
-    { value: "under_contract", label: "Under Contract" },
-    { value: "in_disposition", label: "In Disposition" },
-    { value: "reserved", label: "Reserved" },
-    { value: "sold", label: "Sold" },
-    { value: "closed", label: "Closed" },
-    { value: "dead", label: "Dead" },
-    { value: "voided", label: "Voided" },
-  ];
+  // Ticket 7: canonical opportunity stages come from shared/pipeline-stages.ts
+  // so the Move Stage dialog, this board, and the server agree on one taxonomy.
+  const CANONICAL_OPPORTUNITY_STAGES: Array<{ value: string; label: string }> =
+    OPPORTUNITY_PIPELINE_COLUMNS;
   const canonicalStageValues = new Set(CANONICAL_OPPORTUNITY_STAGES.map((s) => s.value));
   const pipelineColumns = useMemo(() => {
     const cols = (opportunityPipelineConfig as any)?.columns;
@@ -945,10 +938,10 @@ export default function Opportunities() {
   };
 
   const filteredProperties = properties.filter((prop) => {
-    const matchesSearch = 
-      prop.address.toLowerCase().includes(searchQuery.toLowerCase()) ||
-      prop.city.toLowerCase().includes(searchQuery.toLowerCase()) ||
-      prop.state.toLowerCase().includes(searchQuery.toLowerCase());
+    const matchesSearch =
+      String(prop.address || "").toLowerCase().includes(searchQuery.toLowerCase()) ||
+      String(prop.city || "").toLowerCase().includes(searchQuery.toLowerCase()) ||
+      String(prop.state || "").toLowerCase().includes(searchQuery.toLowerCase());
     // Match on the canonical stage (falling back to legacy status aliases) so the
     // filter dropdown and the board speak the same language.
     const propStage = String(prop.stage || statusFilterToStage(String(prop.status || "")) || "");
@@ -962,10 +955,12 @@ export default function Opportunities() {
   const getStatusColor = (status: string) => {
     switch (status) {
       case "active": return "bg-green-600 text-white";
+      case "negotiation": return "bg-orange-600 text-white";
       case "under_contract": return "bg-blue-600 text-white";
       case "pending": return "bg-yellow-600 text-white";
       case "sold": return "bg-purple-600 text-white";
       case "withdrawn": return "bg-gray-600 text-white";
+      case "closed": return "bg-emerald-600 text-white";
       default: return "bg-primary text-primary-foreground";
     }
   };
@@ -1137,12 +1132,12 @@ export default function Opportunities() {
                   <p className="text-sm text-muted-foreground">{prop.city}, {prop.state} {prop.zipCode}</p>
                 </CardHeader>
                 <CardContent className="space-y-4">
-                  <div className="flex justify-between items-center">
-                    <div className="text-2xl font-bold text-primary">
+                  <div className="flex justify-between items-center gap-3 min-w-0">
+                    <div className="text-2xl font-bold text-primary min-w-0 truncate" title={prop.price ? `$${parseInt(prop.price).toLocaleString()}` : undefined}>
                       ${prop.price ? parseInt(prop.price).toLocaleString() : "—"}
                     </div>
                     {prop.arv && (
-                      <div className="text-right">
+                      <div className="text-right shrink-0">
                         <p className="text-xs text-muted-foreground">ARV</p>
                         <p className="text-sm font-semibold text-green-600">
                           ${parseInt(prop.arv).toLocaleString()}
@@ -1172,7 +1167,7 @@ export default function Opportunities() {
                       ) : null}
                     </div>
                   )}
-                  <div className="grid grid-cols-3 gap-2 text-sm">
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-sm">
                     <div>
                       <p className="text-muted-foreground">Beds</p>
                       <p className="font-medium">{prop.beds || "—"}</p>

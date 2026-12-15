@@ -134,6 +134,12 @@ export const crmImportJobs = pgTable("crm_import_jobs", {
   errorCount: integer("error_count").default(0),
   startedAt: timestamp("started_at"),
   finishedAt: timestamp("finished_at"),
+  source: varchar("source", { length: 64 }).default("manual_upload"),
+  approvalStatus: varchar("approval_status", { length: 32 }).default("pending"),
+  approvedBy: integer("approved_by"),
+  approvedAt: timestamp("approved_at"),
+  rejectionReason: text("rejection_reason"),
+  importSignature: varchar("import_signature", { length: 64 }),
   createdAt: timestamp("created_at").defaultNow(),
   updatedAt: timestamp("updated_at").defaultNow(),
 });
@@ -146,6 +152,26 @@ export const crmImportJobErrors = pgTable("crm_import_job_errors", {
   rawRow: text("raw_row"),
   createdAt: timestamp("created_at").defaultNow(),
 });
+
+// Ticket 02 — reversible quarantine of production test data (nothing is deleted).
+export const quarantinedRecords = pgTable("quarantined_records", {
+  id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
+  entityType: varchar("entity_type", { length: 32 }).notNull(),
+  entityId: integer("entity_id").notNull(),
+  matchReason: text("match_reason").notNull(),
+  matchedPattern: varchar("matched_pattern", { length: 64 }),
+  matchedField: varchar("matched_field", { length: 32 }),
+  status: varchar("status", { length: 16 }).notNull().default("quarantined"),
+  flaggedBy: integer("flagged_by"),
+  flaggedAt: timestamp("flagged_at").defaultNow(),
+  restoredBy: integer("restored_by"),
+  restoredAt: timestamp("restored_at"),
+  notes: text("notes"),
+  createdAt: timestamp("created_at").defaultNow(),
+  updatedAt: timestamp("updated_at").defaultNow(),
+});
+
+export type QuarantinedRecord = typeof quarantinedRecords.$inferSelect;
 
 export const crmExportFiles = pgTable("crm_export_files", {
   id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
@@ -1113,3 +1139,103 @@ export const opportunityAssets = pgTable("opportunity_assets", {
 });
 export type OpportunityRow = typeof opportunities.$inferSelect;
 export type AssetRow = typeof assets.$inferSelect;
+// ── Municipal distress signals (Phase 1: free-tool build plan) ──
+// Stack code violations, tax delinquency, vacancy, court filings, permits,
+// water shutoffs, fire damage, evictions on a parcel key for timeline view.
+
+export const SIGNAL_TYPES = [
+  "code_violation",
+  "tax_delinquent",
+  "vacancy",
+  "court_filing",
+  "permit",
+  "water_shutoff",
+  "fire_damage",
+  "eviction",
+  "probate",
+  "lien",
+] as const;
+export type SignalType = (typeof SIGNAL_TYPES)[number];
+
+export const SIGNAL_SEVERITIES = ["info", "watch", "alert", "critical"] as const;
+export type SignalSeverity = (typeof SIGNAL_SEVERITIES)[number];
+
+export const parcelWatchlist = pgTable("parcel_watchlist", {
+  id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
+  parcelKey: varchar("parcel_key", { length: 400 }).notNull().unique(),
+  address: varchar("address", { length: 255 }).notNull(),
+  city: varchar("city", { length: 100 }).notNull(),
+  state: varchar("state", { length: 2 }).notNull(),
+  zipCode: varchar("zip_code", { length: 10 }).notNull(),
+  apn: varchar("apn", { length: 100 }),
+  ownerName: varchar("owner_name", { length: 255 }),
+  notes: text("notes"),
+  createdBy: integer("created_by"),
+  createdAt: timestamp("created_at").defaultNow(),
+  updatedAt: timestamp("updated_at").defaultNow(),
+});
+export type ParcelWatchlist = typeof parcelWatchlist.$inferSelect;
+export type InsertParcelWatchlist = typeof parcelWatchlist.$inferInsert;
+
+export const distressSignals = pgTable("distress_signals", {
+  id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
+  parcelKey: varchar("parcel_key", { length: 400 }).notNull(),
+  watchlistId: integer("watchlist_id"),
+  leadId: integer("lead_id"),
+  signalType: varchar("signal_type", { length: 50 }).notNull(),
+  severity: varchar("severity", { length: 20 }).notNull().default("info"),
+  title: varchar("title", { length: 255 }).notNull(),
+  description: text("description"),
+  source: varchar("source", { length: 100 }).notNull(),
+  sourceUrl: text("source_url"),
+  occurredAt: date("occurred_at"),
+  discoveredAt: timestamp("discovered_at").defaultNow(),
+  rawData: jsonb("raw_data"),
+  createdBy: integer("created_by"),
+  createdAt: timestamp("created_at").defaultNow(),
+});
+export type DistressSignal = typeof distressSignals.$inferSelect;
+export type InsertDistressSignal = typeof distressSignals.$inferInsert;
+
+/** Normalize address parts into a dedupe-friendly parcel key. */
+export function parcelKeyFor(address: string, city: string, state: string, zip: string): string {
+  const norm = (s: string) =>
+    s.toLowerCase().replace(/[^a-z0-9 ]/g, "").replace(/\s+/g, " ").trim();
+  return `${norm(address)}|${norm(city)}|${norm(state)}|${norm(zip.replace(/[^0-9]/g, "").slice(0, 5))}`;
+}
+
+// ── Phase 2: n8n automation bridge ──
+export const AUTOMATION_EVENTS = [
+  "signal.created",
+  "parcel.high_score",
+  "lead.created",
+  "lead.status_changed",
+] as const;
+export type AutomationEvent = (typeof AUTOMATION_EVENTS)[number];
+
+export const automationWebhooks = pgTable("automation_webhooks", {
+  id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
+  name: varchar("name", { length: 255 }).notNull(),
+  url: text("url").notNull(),
+  events: text("events").array().notNull().default([]),
+  secret: varchar("secret", { length: 255 }),
+  active: boolean("active").notNull().default(true),
+  createdBy: integer("created_by"),
+  createdAt: timestamp("created_at").defaultNow(),
+  updatedAt: timestamp("updated_at").defaultNow(),
+});
+export type AutomationWebhook = typeof automationWebhooks.$inferSelect;
+
+export const webhookDeliveries = pgTable("webhook_deliveries", {
+  id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
+  webhookId: integer("webhook_id"),
+  event: varchar("event", { length: 100 }).notNull(),
+  payload: jsonb("payload").notNull(),
+  status: varchar("status", { length: 20 }).notNull().default("pending"),
+  httpStatus: integer("http_status"),
+  responseBody: text("response_body"),
+  attempts: integer("attempts").notNull().default(0),
+  nextRetryAt: timestamp("next_retry_at"),
+  createdAt: timestamp("created_at").defaultNow(),
+});
+export type WebhookDelivery = typeof webhookDeliveries.$inferSelect;

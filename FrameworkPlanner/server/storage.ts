@@ -17,7 +17,7 @@ export function generateXpBookingReference(): string {
 import { 
   leads, leadNotes, savedViews, leadBulkActionJobs, aiActionLogs, aiActionUndo, appAuditRuns, appAuditFindings, properties, contacts, contracts, contractTemplates, contractDocuments, contractEnvelopes, contractSigners, contractEvents, contractFields, documentVersions, lois,
   users, twoFactorAuth, backupCodes, teams, teamMembers, teamActivityLogs, notificationPreferences, userGoals, userNotifications, tasks, offers, workCategories, timesheetEntries, timeClockSessions, workerProfiles, categoryRateOverrides, payPeriods, approvalEvents, commissionEvents, dealParticipants, commissionLedgerEntries, globalActivityLogs,
-  buyers, buyerCommunications, dealAssignments, callLogs, callMedia, numberReputation, pipelineConfigs, underwritingTemplates, playgroundPropertySessions, userFeatureFlags, skipTraceResults, skipTraceJobs, skipTraceJobEvents, skipTraceEvidence, leadScoreSnapshots, leadSourceOptions, campaigns, campaignSteps, campaignEnrollments, campaignDeliveries, rvmAudioAssets, rvmCampaigns, rvmDrops, syncIdempotency, fieldMediaAssets, compSnapshots, compSnapshotRows, dealBuyerMatches, xpExperiences, xpTimeSlots, xpBlackouts, xpBookings, xpStripeEvents,
+  buyers, buyerCommunications, dealAssignments, callLogs, callMedia, numberReputation, pipelineConfigs, underwritingTemplates, playgroundPropertySessions, userFeatureFlags, skipTraceResults, skipTraceJobs, skipTraceJobEvents, skipTraceEvidence, skipTraceSpendLedger, skipTraceAlerts, skipTraceSettings, leadScoreSnapshots, leadSourceOptions, campaigns, campaignSteps, campaignEnrollments, campaignDeliveries, campaignRecipients, campaignMessages, campaignRuns, rvmAudioAssets, rvmCampaigns, rvmDrops, syncIdempotency, fieldMediaAssets, compSnapshots, compSnapshotRows, dealBuyerMatches, xpExperiences, xpTimeSlots, xpBlackouts, xpBookings, xpStripeEvents,
   companies, companyPeople, companyLinks, documents, documentLinks, vaultDocumentVersions, automations, automationTriggers, automationConditions, automationActions, automationRuns, auditEvents,
   opportunityParties, publicListings, buyerInquiries, opportunityEvents, buyerOffers, propertyUnits, commissionSnapshots,
   internalMessages, calendarEvents, appSettings, smsMessages, callSessions, callSessionEvents, agentPhoneSettings, callDispositions, aiCallQualifications,
@@ -26,7 +26,8 @@ import {
   type AgentPhoneSetting, type InsertAgentPhoneSetting, type CallDisposition, type InsertCallDisposition,
   type AiCallQualification, type InsertAiCallQualification,
   type PropertyUnit, type InsertPropertyUnit,
-  type CommissionSnapshot, type InsertCommissionSnapshot
+  type CommissionSnapshot, type InsertCommissionSnapshot,
+  storedFiles, type StoredFile, type InsertStoredFile
 } from "./shared-schema.js";
 import { 
   type Lead, type InsertLead, 
@@ -91,6 +92,9 @@ import {
   type SkipTraceJob, type InsertSkipTraceJob,
   type SkipTraceJobEvent, type InsertSkipTraceJobEvent,
   type SkipTraceEvidence, type InsertSkipTraceEvidence,
+  type SkipTraceSpendLedger, type InsertSkipTraceSpendLedger,
+  type SkipTraceAlert, type InsertSkipTraceAlert,
+  type SkipTraceSetting, type InsertSkipTraceSetting,
   type LeadScoreSnapshot, type InsertLeadScoreSnapshot,
   type LeadSourceOption, type InsertLeadSourceOption,
   type Campaign, type InsertCampaign,
@@ -251,6 +255,13 @@ export interface IStorage {
   listSkipTraceJobEvents(jobId: number, limit?: number): Promise<SkipTraceJobEvent[]>;
   createSkipTraceEvidence(input: InsertSkipTraceEvidence): Promise<SkipTraceEvidence>;
   listSkipTraceEvidence(jobId: number, limit?: number): Promise<SkipTraceEvidence[]>;
+  recordSkipTraceSpend(input: InsertSkipTraceSpendLedger): Promise<SkipTraceSpendLedger>;
+  getSkipTraceSpendSince(since: Date): Promise<number>;
+  createSkipTraceAlert(input: InsertSkipTraceAlert): Promise<SkipTraceAlert>;
+  listUnresolvedSkipTraceAlerts(limit?: number): Promise<SkipTraceAlert[]>;
+  resolveSkipTraceAlert(id: number): Promise<SkipTraceAlert | undefined>;
+  getSkipTraceSetting(key: string): Promise<SkipTraceSetting | undefined>;
+  setSkipTraceSetting(key: string, value: string): Promise<SkipTraceSetting>;
   createLeadScoreSnapshot(input: InsertLeadScoreSnapshot): Promise<LeadScoreSnapshot>;
   getLatestLeadScoreSnapshot(entityType: string, entityId: number): Promise<LeadScoreSnapshot | undefined>;
   listLeadScoreSnapshotsByJobId(jobId: number): Promise<LeadScoreSnapshot[]>;
@@ -423,6 +434,7 @@ export interface IStorage {
   createCompSnapshot(input: InsertCompSnapshot): Promise<CompSnapshot>;
   getCompSnapshotsByProperty(propertyId: number, limit?: number): Promise<CompSnapshot[]>;
   replaceCompSnapshotRows(opportunityId: number, rows: Omit<InsertCompSnapshotRow, "opportunityId">[]): Promise<void>;
+  insertCompSnapshotRow(row: Omit<InsertCompSnapshotRow, "id" | "createdAt">): Promise<CompSnapshotRow>;
   getCompSnapshotRowsByOpportunity(opportunityId: number, limit?: number): Promise<CompSnapshotRow[]>;
 
   // Buyer matching
@@ -485,6 +497,9 @@ export interface IStorage {
   // Team Activity Logs
   getTeamActivityLogs(teamId: number, limit?: number): Promise<TeamActivityLog[]>;
   createTeamActivityLog(log: InsertTeamActivityLog): Promise<TeamActivityLog>;
+
+  // Team Pulse (simplified daily standup aggregated from global_activity_logs)
+  getTeamPulseWindow(hours: number): Promise<Array<{ userId: number; action: string; count: number; lastAt: Date | string | null }>>;
 
   // Notification Preferences
   getNotificationPreferencesByUserId(userId: number): Promise<NotificationPreference | undefined>;
@@ -734,7 +749,10 @@ export interface IStorage {
   createCallSession(input: InsertCallSession): Promise<CallSession>;
   getCallSessionById(id: number): Promise<CallSession | undefined>;
   getCallSessionByLegCallControlId(callControlId: string): Promise<CallSession | undefined>;
+  getRecentAiScreeningSessions(limit?: number): Promise<CallSession[]>;
+  getCallDispositionsBySession(sessionId: number): Promise<any[]>;
   updateCallSession(id: number, patch: Partial<InsertCallSession>): Promise<CallSession>;
+  getStaleCallSessions(maxAgeSecs: number, limit?: number): Promise<CallSession[]>;
   createCallSessionEvent(input: InsertCallSessionEvent): Promise<CallSessionEvent>;
   getCallSessionEvents(sessionId: number, limit?: number): Promise<CallSessionEvent[]>;
   getAgentPhoneSetting(userId: number): Promise<AgentPhoneSetting | undefined>;
@@ -1469,6 +1487,56 @@ export class DatabaseStorage implements IStorage {
       .limit(limit);
   }
 
+  async recordSkipTraceSpend(input: InsertSkipTraceSpendLedger): Promise<SkipTraceSpendLedger> {
+    const result = await db.insert(skipTraceSpendLedger).values(input as any).returning();
+    return result[0];
+  }
+
+  async getSkipTraceSpendSince(since: Date): Promise<number> {
+    const rows = await db
+      .select({ total: sql<number>`COALESCE(SUM(${skipTraceSpendLedger.costCents}), 0)::int` })
+      .from(skipTraceSpendLedger)
+      .where(gte(skipTraceSpendLedger.createdAt, since));
+    return Number(rows?.[0]?.total || 0);
+  }
+
+  async createSkipTraceAlert(input: InsertSkipTraceAlert): Promise<SkipTraceAlert> {
+    const result = await db.insert(skipTraceAlerts).values(input as any).returning();
+    return result[0];
+  }
+
+  async listUnresolvedSkipTraceAlerts(limit: number = 20): Promise<SkipTraceAlert[]> {
+    return db
+      .select()
+      .from(skipTraceAlerts)
+      .where(isNull(skipTraceAlerts.resolvedAt))
+      .orderBy(desc(skipTraceAlerts.createdAt), desc(skipTraceAlerts.id))
+      .limit(limit);
+  }
+
+  async resolveSkipTraceAlert(id: number): Promise<SkipTraceAlert | undefined> {
+    const result = await db
+      .update(skipTraceAlerts)
+      .set({ resolvedAt: new Date() } as any)
+      .where(eq(skipTraceAlerts.id, id))
+      .returning();
+    return result[0];
+  }
+
+  async getSkipTraceSetting(key: string): Promise<SkipTraceSetting | undefined> {
+    const result = await db.select().from(skipTraceSettings).where(eq(skipTraceSettings.key, key)).limit(1);
+    return result[0];
+  }
+
+  async setSkipTraceSetting(key: string, value: string): Promise<SkipTraceSetting> {
+    const result = await db
+      .insert(skipTraceSettings)
+      .values({ key, value } as any)
+      .onConflictDoUpdate({ target: skipTraceSettings.key, set: { value, updatedAt: new Date() } as any })
+      .returning();
+    return result[0];
+  }
+
   async createLeadScoreSnapshot(input: InsertLeadScoreSnapshot): Promise<LeadScoreSnapshot> {
     const result = await db.insert(leadScoreSnapshots).values(input as any).returning();
     return result[0];
@@ -1539,6 +1607,9 @@ export class DatabaseStorage implements IStorage {
     await db.delete(campaignDeliveries).where(eq(campaignDeliveries.campaignId, id));
     await db.delete(campaignEnrollments).where(eq(campaignEnrollments.campaignId, id));
     await db.delete(campaignSteps).where(eq(campaignSteps.campaignId, id));
+    await db.delete(campaignRuns).where(eq(campaignRuns.campaignId, id));
+    await db.delete(campaignRecipients).where(eq(campaignRecipients.campaignId, id));
+    await db.delete(campaignMessages).where(eq(campaignMessages.campaignId, id));
     await db.delete(campaigns).where(eq(campaigns.id, id));
   }
 
@@ -2376,9 +2447,18 @@ export class DatabaseStorage implements IStorage {
   }
 
   async replaceCompSnapshotRows(opportunityId: number, rows: Omit<InsertCompSnapshotRow, "opportunityId">[]): Promise<void> {
-    await db.delete(compSnapshotRows).where(eq(compSnapshotRows.opportunityId, opportunityId));
+    // Manual comps are user-entered real data — the internal pull replaces only
+    // its own rows and never wipes manual entries.
+    await db
+      .delete(compSnapshotRows)
+      .where(and(eq(compSnapshotRows.opportunityId, opportunityId), eq(compSnapshotRows.isManual, false)));
     if (!rows.length) return;
     await db.insert(compSnapshotRows).values(rows.map((r) => ({ ...r, opportunityId })) as any);
+  }
+
+  async insertCompSnapshotRow(row: Omit<InsertCompSnapshotRow, "id" | "createdAt">): Promise<CompSnapshotRow> {
+    const out = await db.insert(compSnapshotRows).values(row as any).returning();
+    return (out as unknown as CompSnapshotRow[])[0];
   }
 
   async getCompSnapshotRowsByOpportunity(opportunityId: number, limit = 200): Promise<CompSnapshotRow[]> {
@@ -2692,6 +2772,24 @@ export class DatabaseStorage implements IStorage {
   async createTeamActivityLog(log: InsertTeamActivityLog): Promise<TeamActivityLog> {
     const result = await db.insert(teamActivityLogs).values(log as any).returning();
     return result[0];
+  }
+
+  // Team Pulse: per-user × per-action counts since a rolling window.
+  // One GROUP BY over the global activity log — the whole result set is tiny
+  // (users × action-buckets), so the standup page stays a single cheap query.
+  async getTeamPulseWindow(hours: number): Promise<Array<{ userId: number; action: string; count: number; lastAt: Date | string | null }>> {
+    const since = new Date(Date.now() - Math.max(1, Math.min(hours, 24 * 30)) * 60 * 60 * 1000);
+    const rows = await db
+      .select({
+        userId: globalActivityLogs.userId,
+        action: globalActivityLogs.action,
+        count: sql<number>`count(*)::int`,
+        lastAt: sql<Date | null>`max(${globalActivityLogs.createdAt})`,
+      })
+      .from(globalActivityLogs)
+      .where(gte(globalActivityLogs.createdAt, since))
+      .groupBy(globalActivityLogs.userId, globalActivityLogs.action);
+    return rows as any;
   }
 
   // Notification Preferences
@@ -3440,8 +3538,32 @@ export class DatabaseStorage implements IStorage {
   }
 
   async createBuyer(buyer: InsertBuyer): Promise<Buyer> {
-    const result = await db.insert(buyers).values(buyer as any).returning();
-    return result[0];
+    // Dedupe: stamp the canonical key (same function the import pipeline
+    // uses) and treat a key conflict as "already exists" — return the
+    // existing row instead of inserting a duplicate buyer.
+    const { buyerDedupeKey } = await import("./services/buyer-dedupe.js");
+    const key = (buyer as any).dedupeKey?.trim() || buyerDedupeKey(buyer as any);
+    const values = { ...(buyer as any), dedupeKey: key || null };
+    const inserted = await db
+      .insert(buyers)
+      .values(values)
+      .onConflictDoNothing({
+        target: [buyers.dedupeKey],
+        where: isNotNull(buyers.dedupeKey),
+      })
+      .returning();
+    if (inserted[0]) return inserted[0];
+    // Conflict: someone already holds this key — return the existing buyer.
+    const [existing] = await db
+      .select()
+      .from(buyers)
+      .where(eq(buyers.dedupeKey, key))
+      .limit(1);
+    if (existing) return existing;
+    // Extremely rare race (key cleared between insert and select): fall back
+    // to a plain insert so the hard create invariant in the route still holds.
+    const retry = await db.insert(buyers).values(values).returning();
+    return retry[0];
   }
 
   async updateBuyer(id: number, buyer: Partial<InsertBuyer>): Promise<Buyer> {
@@ -3525,8 +3647,12 @@ export class DatabaseStorage implements IStorage {
     return q as unknown as Promise<CallLog[]>;
   }
 
-  async getActiveOutboundCallForUser(userId: number, windowMs: number = 15 * 60 * 1000): Promise<CallLog | undefined> {
+  async getActiveOutboundCallForUser(userId: number, windowMs: number = 15 * 60 * 1000, graceMs: number = 3 * 60 * 1000): Promise<CallLog | undefined> {
     const since = new Date(Date.now() - windowMs);
+    // Calls that started before (now - grace) and never progressed past
+    // 'dialing' are stale (webhook lost, provider rejected pre-bridge, browser
+    // crashed) — exclude them so one bad attempt can't wedge the dialer.
+    const staleBefore = new Date(Date.now() - graceMs);
     const rows: any = await db.execute(sql`
       SELECT * FROM call_logs
       WHERE user_id = ${userId}
@@ -3534,6 +3660,7 @@ export class DatabaseStorage implements IStorage {
         AND status IN ('dialing','ringing','answered')
         AND ended_at IS NULL
         AND started_at >= ${since}
+        AND NOT (status = 'dialing' AND started_at < ${staleBefore})
       ORDER BY id DESC
       LIMIT 1
     `);
@@ -3587,6 +3714,19 @@ export class DatabaseStorage implements IStorage {
       ${where}
       ORDER BY s.created_at DESC
       LIMIT ${limit} OFFSET ${offset}
+    `);
+    return ((result as any).rows || []) as any[];
+  }
+  // Call sessions for one buyer (dialed + manual quick-log rows), newest first.
+  async listCallSessionsByBuyer(buyerId: number, limit: number = 50): Promise<any[]> {
+    const cap = Math.max(1, Math.min(200, Number(limit) || 50));
+    const result: any = await db.execute(sql`
+      SELECT s.*, u.first_name AS agent_first_name, u.last_name AS agent_last_name, u.email AS agent_email
+      FROM crm_call_sessions s
+      LEFT JOIN users u ON u.id = COALESCE(s.assigned_agent_user_id, s.initiating_user_id)
+      WHERE s.buyer_id = ${buyerId}
+      ORDER BY COALESCE(s.occurred_at, s.created_at) DESC
+      LIMIT ${cap}
     `);
     return ((result as any).rows || []) as any[];
   }
@@ -3728,6 +3868,7 @@ export class DatabaseStorage implements IStorage {
       leadLegCallControlId: row.lead_leg_call_control_id ?? null,
       aiLegCallControlId: row.ai_leg_call_control_id ?? null,
       bridgeRequestId: row.bridge_request_id ?? null,
+      providerCallSessionId: row.provider_call_session_id ?? null,
       providerConnectionId: row.provider_connection_id ?? null,
       providerName: row.provider_name || 'telnyx',
       startedAt: row.started_at ?? null,
@@ -3742,6 +3883,7 @@ export class DatabaseStorage implements IStorage {
       aiQualificationScore: row.ai_qualification_score ?? null,
       aiConfidence: row.ai_confidence ?? null,
       idempotencyKey: row.idempotency_key ?? null,
+      providerLastEventAt: row.provider_last_event_at ?? null,
       createdAt: row.created_at,
       updatedAt: row.updated_at,
     } as any;
@@ -3768,6 +3910,26 @@ export class DatabaseStorage implements IStorage {
     return row ? this.mapCallSessionRow(row) : undefined;
   }
 
+  async getRecentAiScreeningSessions(limit: number = 5): Promise<CallSession[]> {
+    const lim = Math.max(1, Math.min(20, Math.floor(limit)));
+    const result: any = await db.execute(sql`
+      SELECT * FROM crm_call_sessions
+      WHERE mode IN ('ai_screen', 'ai_screen_handoff')
+      ORDER BY id DESC LIMIT ${lim}
+    `);
+    const rows = (result as any).rows || [];
+    return rows.map((r: any) => this.mapCallSessionRow(r));
+  }
+
+  async getCallDispositionsBySession(sessionId: number): Promise<any[]> {
+    const result: any = await db.execute(sql`
+      SELECT * FROM crm_call_dispositions
+      WHERE session_id = ${sessionId}
+      ORDER BY id ASC
+    `);
+    return (result as any).rows || [];
+  }
+
   async updateCallSession(id: number, patch: Partial<InsertCallSession>): Promise<CallSession> {
     const result = await db
       .update(callSessions)
@@ -3775,6 +3937,19 @@ export class DatabaseStorage implements IStorage {
       .where(eq(callSessions.id, id))
       .returning();
     return result[0];
+  }
+
+  async getStaleCallSessions(maxAgeSecs: number, limit: number = 25): Promise<CallSession[]> {
+    const age = Math.max(30, Math.min(7200, Math.floor(maxAgeSecs)));
+    const lim = Math.max(1, Math.min(100, Math.floor(limit)));
+    const result: any = await db.execute(sql`
+      SELECT * FROM crm_call_sessions
+      WHERE status NOT IN ('completed', 'failed', 'cancelled', 'validation_failed')
+        AND COALESCE(provider_last_event_at, updated_at, created_at) < NOW() - ('' || ${age} || ' seconds')::interval
+      ORDER BY COALESCE(provider_last_event_at, updated_at, created_at) ASC
+      LIMIT ${lim}
+    `);
+    return ((result as any).rows || []).map((r: any) => this.mapCallSessionRow(r));
   }
 
   async createCallSessionEvent(input: InsertCallSessionEvent): Promise<CallSessionEvent> {
@@ -3803,7 +3978,14 @@ export class DatabaseStorage implements IStorage {
       .values({ ...(input as any), updatedAt: new Date() })
       .onConflictDoUpdate({
         target: agentPhoneSettings.userId,
-        set: { phoneE164: input.phoneE164, defaultCallMode: input.defaultCallMode, verified: input.verified ?? false, updatedAt: new Date() },
+        set: {
+          phoneE164: input.phoneE164,
+          defaultCallMode: input.defaultCallMode,
+          callerIdE164: input.callerIdE164 ?? null,
+          recordingEnabled: input.recordingEnabled ?? true,
+          verified: input.verified ?? false,
+          updatedAt: new Date(),
+        },
       })
       .returning();
     return result[0];
@@ -4838,6 +5020,34 @@ export class DatabaseStorage implements IStorage {
 
   async deleteDocsPage(id: number): Promise<void> {
     await db.delete(docsPages).where(eq(docsPages.id, id));
+  }
+
+  // ── Ticket 18: stored_files registry ─────────────────
+  async createStoredFile(row: InsertStoredFile): Promise<StoredFile> {
+    const result = await db.insert(storedFiles).values(row as any).returning();
+    return result[0];
+  }
+
+  async getStoredFile(id: number): Promise<StoredFile | undefined> {
+    const result = await db.select().from(storedFiles).where(eq(storedFiles.id, id)).limit(1);
+    return result[0];
+  }
+
+  async getStoredFileByKey(storageKey: string): Promise<StoredFile | undefined> {
+    const result = await db.select().from(storedFiles).where(eq(storedFiles.storageKey, storageKey)).limit(1);
+    return result[0];
+  }
+
+  async listStoredFiles(limit = 100, offset = 0): Promise<StoredFile[]> {
+    return db.select().from(storedFiles).orderBy(desc(storedFiles.createdAt)).limit(limit).offset(offset);
+  }
+
+  async listStoredFilesByEntity(entityType: string, entityId: string): Promise<StoredFile[]> {
+    return db
+      .select()
+      .from(storedFiles)
+      .where(and(eq(storedFiles.entityType, entityType), eq(storedFiles.entityId, entityId)))
+      .orderBy(desc(storedFiles.createdAt));
   }
 }
 
