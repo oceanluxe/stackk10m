@@ -229,7 +229,7 @@ describe("Gap 3 enrichment proposals + research runner", () => {
   });
 
   it("migration 0074 is idempotent with status/confidence checks", () => {
-    const sqlText = readFileSync(new URL("../migrations/0074_enrichment_proposals.sql", import.meta.url), "utf8");
+    const sqlText = readFileSync(new URL("../migrations/0112_enrichment_proposals.sql", import.meta.url), "utf8");
     expect(sqlText).toMatch(/CREATE TABLE IF NOT EXISTS enrichment_proposals/);
     expect(sqlText).toMatch(/status IN \('pending', 'verified', 'rejected'\)/);
     expect(sqlText).toMatch(/confidence >= 0 AND confidence <= 1/);

@@ -6739,7 +6739,7 @@ export async function registerRoutes(
   // applyVerifiedProposals -> storage update -> RELAS rescore.
   const proposalError = (res:any, error:any) => {
     if (error instanceof ProposalValidationError) return res.status(422).json({ message: error.message, errors: error.errors });
-    if (isMissingProposalsTable(error)) return res.status(503).json({ message: "Enrichment proposals table missing — apply migration 0074_enrichment_proposals.sql" });
+    if (isMissingProposalsTable(error)) return res.status(503).json({ message: "Enrichment proposals table missing — apply migration 0112_enrichment_proposals.sql" });
     return res.status(500).json({ message: error.message });
   };
   const loadProposalEntity = async (entityType:string, entityId:number) =>
