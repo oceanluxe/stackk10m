@@ -16,6 +16,7 @@ import { useToast } from "@/hooks/use-toast";
 import { useLocation } from "wouter";
 import { isTemplateUsable, parseContractGeneratorSearch, withTemplateSelection } from "@/lib/contract-generator-params";
 import { PaginatedLetterView } from "@/components/contracts/PaginatedLetterView";
+import { contractPreviewText, unresolvedMergeFields } from "@shared/contract-merge";
 
 function Row({ label, value }: { label: string; value: any }) {
   return (
@@ -219,7 +220,10 @@ function ContractCreator({ templates, properties, initialPropertyId, selectedTem
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(data),
       });
-      if (!response.ok) throw new Error('Failed to create contract');
+      if (!response.ok) {
+        const err = await response.json().catch(() => ({}));
+        throw new Error(err?.message || 'Failed to create contract');
+      }
       return response.json();
     },
     onSuccess: () => {
@@ -227,52 +231,60 @@ function ContractCreator({ templates, properties, initialPropertyId, selectedTem
       queryClient.invalidateQueries({ queryKey: ['/api/contract-documents'] });
       setFormData({ title: "", propertyId: "", buyerName: "", sellerName: "", amount: "", purchasePrice: "", earnestMoney: "", closingDate: "", inspectionDeadline: "", assignmentFee: "", closingCosts: "", terms: "" });
     },
-    onError: () => {
-      toast({ title: "Failed to create contract", variant: "destructive" });
+    onError: (e: any) => {
+      toast({ title: "Failed to create contract", description: e?.message, variant: "destructive" });
     },
   });
 
   const template = templates.find(t => t.id.toString() === selectedTemplateId);
 
-  const getPreviewContent = () => {
+  // Gap 6: preview via shared contractPreviewText (same strict merge as the
+  // server). Missing values are listed cleanly — never [BRACKET] placeholders
+  // or raw HTML in the preview.
+  const buildPreview = (): { text: string; missing: string[] } => {
     const base = template?.content || formData.terms;
-    if (!base) return "No template selected and no terms entered yet.";
+    if (!base) return { text: "No template selected and no terms entered yet.", missing: [] };
     const selectedProperty = properties.find((p: any) => String(p.id) === String(formData.propertyId));
     const fmt = (v: string) => (v && !isNaN(Number(v)) ? "$" + Number(v).toLocaleString() : "");
-    // Disposition audit fix #2: every variable the templates reference must be
-    // fillable from the form. Namespaced vars ({{contract.*}}, {{offer.*}}) fall
-    // back to the plain fields so legacy templates still merge fully.
-    const mergeVars: Record<string, string> = {
-      buyerName: formData.buyerName || "[Buyer Name]",
-      sellerName: formData.sellerName || "[Seller Name]",
-      amount: formData.amount ? "$" + Number(formData.amount).toLocaleString() : "[Amount]",
-      propertyAddress: selectedProperty?.address || "[Property Address]",
-      "contract.purchasePrice": fmt(formData.purchasePrice || formData.amount) || "[Purchase Price]",
-      "contract.earnestMoney": fmt(formData.earnestMoney) || "[Earnest Money]",
-      "contract.closingDate": formData.closingDate || "[Closing Date]",
-      "contract.inspectionDeadline": formData.inspectionDeadline || "[Inspection Deadline]",
-      "contract.assignmentFee": fmt(formData.assignmentFee) || "[Assignment Fee]",
-      "offer.amount": fmt(formData.amount) || "[Offer Amount]",
-      "offer.earnestMoney": fmt(formData.earnestMoney) || "[Earnest Money]",
-      "offer.closingDate": formData.closingDate || "[Closing Date]",
-      "property.address": selectedProperty?.address || "[Property Address]",
-      "seller.name": formData.sellerName || "[Seller Name]",
-      "buyer.name": formData.buyerName || "[Buyer Name]",
-      "date.today": new Date().toISOString().split("T")[0],
+    const mergeData: any = {
+      ...formData,
+      amount: fmt(formData.amount),
+      purchasePrice: fmt(formData.purchasePrice || formData.amount),
+      earnestMoney: fmt(formData.earnestMoney),
+      assignmentFee: fmt(formData.assignmentFee),
+      propertyAddress: selectedProperty?.address || "",
+      contract: {
+        purchasePrice: fmt(formData.purchasePrice || formData.amount),
+        earnestMoney: fmt(formData.earnestMoney),
+        closingDate: formData.closingDate,
+        inspectionDeadline: formData.inspectionDeadline,
+        assignmentFee: fmt(formData.assignmentFee),
+      },
+      offer: {
+        amount: fmt(formData.amount),
+        earnestMoney: fmt(formData.earnestMoney),
+        closingDate: formData.closingDate,
+      },
+      property: { address: selectedProperty?.address || "" },
+      seller: { name: formData.sellerName },
+      buyer: { name: formData.buyerName },
+      date: { today: new Date().toISOString().split("T")[0] },
     };
-    return String(base).replace(/\{\{\s*([^}]+?)\s*\}\}/g, (_m, key) => {
-      const v = mergeVars[String(key).trim()];
-      if (v !== undefined) return v;
-      const dot = String(key).indexOf(".");
-      if (dot > 0) {
-        const bare = String(key).slice(dot + 1);
-        if (mergeVars[bare] !== undefined) return mergeVars[bare];
-      }
-      return `[${String(key).trim()}]`;
-    });
+    return { text: contractPreviewText(String(base), mergeData), missing: unresolvedMergeFields(String(base), mergeData) };
   };
+  const preview = buildPreview();
+  const getPreviewContent = () => preview.text;
 
   const handleExport = async () => {
+    if (preview.missing.length) {
+      toast({
+        title: "Missing contract fields",
+        description: `Fill in before exporting: ${preview.missing.join(", ")}`,
+        variant: "destructive",
+      });
+      setPreviewOpen(true);
+      return;
+    }
     setExporting(true);
     try {
       const body = {
@@ -288,7 +300,12 @@ function ContractCreator({ templates, properties, initialPropertyId, selectedTem
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
       });
-      if (!response.ok) throw new Error('Failed to create contract');
+      if (!response.ok) {
+        const err = await response.json().catch(() => ({}));
+        throw new Error(err?.fields?.length
+          ? `Missing contract fields: ${err.fields.join(", ")}`
+          : err?.message || 'Failed to create contract');
+      }
       const created = await response.json();
       const id = created?.id ?? created?.contract?.id;
       toast({ title: "Draft saved", description: "Opening PDF export…" });
@@ -501,6 +518,12 @@ function ContractCreator({ templates, properties, initialPropertyId, selectedTem
           <DialogContent className="max-w-4xl max-h-[85vh] overflow-hidden flex flex-col">
             <DialogHeader>
               <DialogTitle>Contract Preview</DialogTitle>
+              {preview.missing.length > 0 && (
+                <DialogDescription className="text-amber-700 dark:text-amber-400">
+                  Missing fields (shown blank below, never invented): {preview.missing.join(", ")}.
+                  Fill them in before exporting or sending.
+                </DialogDescription>
+              )}
             </DialogHeader>
             <div className="flex-1 overflow-auto border border-border rounded-md bg-muted/30 p-4">
               {/* US-Letter paginated preview (user-requested): same layout as the

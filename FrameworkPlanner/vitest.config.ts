@@ -29,6 +29,7 @@ export default defineConfig({
     // Mirror the vite/tsconfig "@" alias so client components are importable
     // in unit tests.
     alias: {
+      "@shared": path.resolve(__dirname, "shared"),
       "@": path.resolve(__dirname, "client/src"),
     },
   },

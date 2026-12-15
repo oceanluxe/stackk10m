@@ -15,10 +15,23 @@ export const leads = pgTable("leads", {
   ownerPhone: varchar("owner_phone", { length: 20 }),
   ownerEmail: varchar("owner_email", { length: 255 }),
   estimatedValue: decimal("estimated_value", { precision: 12, scale: 2 }),
+  ownerMailingAddress: varchar("owner_mailing_address", { length: 255 }),
+  ownerMailingCity: varchar("owner_mailing_city", { length: 100 }),
+  ownerMailingState: varchar("owner_mailing_state", { length: 2 }),
+  ownerMailingZip: varchar("owner_mailing_zip", { length: 10 }),
+  lastSaleDate: date("last_sale_date"),
+  lastSalePrice: decimal("last_sale_price", { precision: 12, scale: 2 }),
+  ownerType: varchar("owner_type", { length: 50 }),
+  enrichmentProvenance: jsonb("enrichment_provenance"),
   // Intake workspace: manual deal math recorded before a property exists.
   arvEstimate: decimal("arv_estimate", { precision: 12, scale: 2 }),
   repairEstimate: decimal("repair_estimate", { precision: 12, scale: 2 }),
   relasScore: integer("relas_score"),
+  relasConfidence: decimal("relas_confidence", { precision: 4, scale: 2 }),
+  relasReasons: jsonb("relas_reasons"),
+  relasScoredAt: timestamp("relas_scored_at"),
+  programSlug: varchar("program_slug", { length: 60 }).notNull().default("wholesaling"),
+  customFields: jsonb("custom_fields").notNull().default(sql`'{}'::jsonb`),
   motivation: varchar("motivation", { length: 50 }),
   status: varchar("status", { length: 50 }).default("new"),
   notes: text("notes"),
@@ -216,6 +229,24 @@ export const properties = pgTable("properties", {
   nextActionAt: timestamp("next_action_at"),
   lastActivityAt: timestamp("last_activity_at"),
   stageChangedAt: timestamp("stage_changed_at"),
+  ownerName: varchar("owner_name", { length: 255 }),
+  ownerMailingAddress: varchar("owner_mailing_address", { length: 255 }),
+  ownerMailingCity: varchar("owner_mailing_city", { length: 100 }),
+  ownerMailingState: varchar("owner_mailing_state", { length: 2 }),
+  ownerMailingZip: varchar("owner_mailing_zip", { length: 10 }),
+  lastSaleDate: date("last_sale_date"),
+  lastSalePrice: decimal("last_sale_price", { precision: 12, scale: 2 }),
+  ownerType: varchar("owner_type", { length: 50 }),
+  enrichmentProvenance: jsonb("enrichment_provenance"),
+  assignmentFee: decimal("assignment_fee", { precision: 12, scale: 2 }),
+  mao: decimal("mao", { precision: 12, scale: 2 }),
+  offerPrice: decimal("offer_price", { precision: 12, scale: 2 }),
+  relasScore: integer("relas_score"),
+  relasConfidence: decimal("relas_confidence", { precision: 4, scale: 2 }),
+  relasReasons: jsonb("relas_reasons"),
+  relasScoredAt: timestamp("relas_scored_at"),
+  programSlug: varchar("program_slug", { length: 60 }).notNull().default("wholesaling"),
+  customFields: jsonb("custom_fields").notNull().default(sql`'{}'::jsonb`),
   createdAt: timestamp("created_at").defaultNow(),
   updatedAt: timestamp("updated_at").defaultNow(),
 });
@@ -503,6 +534,7 @@ export const campaigns = pgTable("campaigns", {
   description: text("description"),
   channel: varchar("channel", { length: 10 }).notNull().default("sms"),
   status: varchar("status", { length: 20 }).notNull().default("active"),
+  programSlug: varchar("program_slug", { length: 60 }).notNull().default("wholesaling"),
   scheduledAt: timestamp("scheduled_at"),
   createdBy: integer("created_by"),
   audience: varchar("audience", { length: 10 }).notNull().default("leads"),
@@ -582,11 +614,23 @@ export type InsertCampaignStep = z.infer<typeof insertCampaignStepSchema>;
 export const campaignEnrollments = pgTable("campaign_enrollments", {
   id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
   campaignId: integer("campaign_id").notNull(),
-  leadId: integer("lead_id").notNull(),
+  // Gap 4: mailer enrollments are keyed to opportunity; source lead optional.
+  leadId: integer("lead_id"),
+  opportunityId: integer("opportunity_id"),
   status: varchar("status", { length: 20 }).notNull().default("active"),
   startedAt: timestamp("started_at").notNull().defaultNow(),
   nextStepOrder: integer("next_step_order").notNull().default(0),
   nextRunAt: timestamp("next_run_at"),
+  ownerName: varchar("owner_name", { length: 255 }),
+  mailingAddress: text("mailing_address"),
+  propertyAddress: text("property_address"),
+  offerPrice: decimal("offer_price", { precision: 12, scale: 2 }),
+  pdfDocumentId: integer("pdf_document_id"),
+  pdfStorageKey: text("pdf_storage_key"),
+  pdfSha256: varchar("pdf_sha256", { length: 64 }),
+  pdfBase64: text("pdf_base64"),
+  markedAt: timestamp("marked_at"),
+  markNote: text("mark_note"),
   createdAt: timestamp("created_at").defaultNow(),
   updatedAt: timestamp("updated_at").defaultNow(),
 });
@@ -599,12 +643,16 @@ export const campaignDeliveries = pgTable("campaign_deliveries", {
   id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
   enrollmentId: integer("enrollment_id").notNull(),
   campaignId: integer("campaign_id").notNull(),
-  leadId: integer("lead_id").notNull(),
+  leadId: integer("lead_id"),
+  opportunityId: integer("opportunity_id"),
   stepId: integer("step_id"),
   channel: varchar("channel", { length: 10 }).notNull(),
   status: varchar("status", { length: 20 }).notNull(),
   providerId: varchar("provider_id", { length: 120 }),
   error: text("error"),
+  scheduledFor: timestamp("scheduled_for"),
+  returnedReason: text("returned_reason"),
+  repliedAt: timestamp("replied_at"),
   sentAt: timestamp("sent_at"),
   createdAt: timestamp("created_at").defaultNow(),
 });
@@ -718,6 +766,7 @@ export const contracts = pgTable("contracts", {
   voidedAt: timestamp("voided_at"),
   voidedReason: text("voided_reason"),
   ownerUserId: integer("owner_user_id"),
+  programSlug: varchar("program_slug", { length: 60 }).notNull().default("wholesaling"),
 });
 
 export const insertContractSchema = createInsertSchema(contracts).omit({ id: true, createdAt: true, updatedAt: true } as any);
@@ -1431,6 +1480,7 @@ export type InsertUserNotification = z.infer<typeof insertUserNotificationSchema
 export const tasks = pgTable("tasks", {
   id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
   title: varchar("title", { length: 255 }).notNull(),
+  programSlug: varchar("program_slug", { length: 60 }).notNull().default("wholesaling"),
   description: text("description"),
   type: varchar("type", { length: 80 }).default("general"),
   legacyTaskId: integer("legacy_task_id"),
@@ -1858,6 +1908,7 @@ export const buyers = pgTable("buyers", {
   dedupeKey: varchar("dedupe_key", { length: 400 }),
   doNotCall: boolean("do_not_call").notNull().default(false),
   dncUpdatedAt: timestamp("dnc_updated_at", { withTimezone: true }),
+  programSlug: varchar("program_slug", { length: 60 }).notNull().default("wholesaling"),
   // Ticket 17: review-queue flags for suspected test/duplicate entries.
   isSuspectedTest: boolean("is_suspected_test").notNull().default(false),
   duplicateOf: integer("duplicate_of"),
@@ -2646,6 +2697,102 @@ export const insertDocsPageSchema = createInsertSchema(docsPages).omit({ id: tru
 export type DocsPage = typeof docsPages.$inferSelect;
 export type InsertDocsPage = z.infer<typeof insertDocsPageSchema>;
 
+// ENRICHMENT PROPOSALS TABLE (Gap 3, migration 0074)
+// Evidence-backed AI/human proposals for missing RELAS inputs; human
+// verifies before anything is applied. status: pending|verified|rejected.
+export const enrichmentProposals = pgTable("enrichment_proposals", {
+  id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
+  entityType: varchar("entity_type", { length: 20 }).notNull(),
+  entityId: integer("entity_id").notNull(),
+  field: varchar("field", { length: 50 }).notNull(),
+  proposedValue: text("proposed_value").notNull(),
+  currentValue: text("current_value"),
+  source: varchar("source", { length: 255 }).notNull(),
+  sourceUrl: text("source_url"),
+  confidence: decimal("confidence", { precision: 4, scale: 3 }).notNull(),
+  status: varchar("status", { length: 20 }).notNull().default("pending"),
+  proposedBy: varchar("proposed_by", { length: 30 }).notNull().default("ai_assistant"),
+  aiSourced: boolean("ai_sourced").notNull().default(true),
+  retrievedAt: timestamp("retrieved_at").notNull().defaultNow(),
+  reviewedBy: integer("reviewed_by"),
+  reviewedAt: timestamp("reviewed_at"),
+  reviewNote: text("review_note"),
+  createdAt: timestamp("created_at").notNull().defaultNow(),
+  updatedAt: timestamp("updated_at").notNull().defaultNow(),
+});
+export const insertEnrichmentProposalSchema = createInsertSchema(enrichmentProposals).omit({ id: true, createdAt: true, updatedAt: true } as any);
+export type EnrichmentProposalRow = typeof enrichmentProposals.$inferSelect;
+export type InsertEnrichmentProposal = typeof enrichmentProposals.$inferInsert;
+
+// TENANT CONFIGS TABLE (Gap 5, migration 0076)
+// Per-team tier/branding/activation. Internal = full, external = $50 subset.
+export const tenantConfigs = pgTable("tenant_configs", {
+  id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
+  teamId: integer("team_id").notNull().unique(),
+  tier: varchar("tier", { length: 20 }).notNull().default("internal"),
+  branding: jsonb("branding").notNull().default({}),
+  activation: jsonb("activation").notNull().default({}),
+  updatedBy: integer("updated_by"),
+  createdAt: timestamp("created_at").notNull().defaultNow(),
+  updatedAt: timestamp("updated_at").notNull().defaultNow(),
+});
+export const insertTenantConfigSchema = createInsertSchema(tenantConfigs).omit({ id: true, createdAt: true, updatedAt: true } as any);
+export type TenantConfigRow = typeof tenantConfigs.$inferSelect;
+export type InsertTenantConfig = z.infer<typeof insertTenantConfigSchema>;
+
+// MULTI-PROGRAM SALES TOOL (BMAD Dec 12, 2026)
+export const programs = pgTable("programs", {
+  id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
+  slug: varchar("slug", { length: 60 }).notNull().unique(),
+  teamId: integer("team_id"), name: varchar("name", { length: 120 }).notNull(),
+  config: jsonb("config").notNull().default({}), isTemplate: boolean("is_template").notNull().default(false),
+  clonedFromSlug: varchar("cloned_from_slug", { length: 60 }), createdBy: integer("created_by"),
+  createdAt: timestamp("created_at").defaultNow(), updatedAt: timestamp("updated_at").defaultNow(),
+});
+export const programMembers = pgTable("program_members", {
+  id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
+  programSlug: varchar("program_slug", { length: 60 }).notNull(), userId: integer("user_id").notNull(),
+  teamId: integer("team_id"), role: varchar("role", { length: 20 }).notNull().default("member"),
+  createdAt: timestamp("created_at").defaultNow(),
+});
+// PHASE B UNIVERSAL ENTITIES (Dec 14, 2026): Opportunity (deal) split from
+// Asset (house/device/listing/roof/project). Legacy properties stays intact.
+export const opportunities = pgTable("opportunities", {
+  id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
+  legacyPropertyId: integer("legacy_property_id").unique(),
+  programSlug: varchar("program_slug", { length: 60 }).notNull().default("wholesaling"),
+  title: varchar("title", { length: 400 }).notNull(),
+  stage: varchar("stage", { length: 50 }).notNull().default("lead"),
+  status: varchar("status", { length: 30 }).notNull().default("active"),
+  leadId: integer("lead_id"), contactId: integer("contact_id"), partnerId: integer("partner_id"),
+  assignedTo: integer("assigned_to"),
+  valueUsd: decimal("value_usd", { precision: 12, scale: 2 }),
+  feeUsd: decimal("fee_usd", { precision: 12, scale: 2 }),
+  score: integer("score"), scoreConfidence: decimal("score_confidence", { precision: 4, scale: 2 }),
+  scoreReasons: jsonb("score_reasons"),
+  customFields: jsonb("custom_fields").notNull().default(sql`'{}'::jsonb`),
+  financials: jsonb("financials").notNull().default(sql`'{}'::jsonb`),
+  notes: text("notes"), nextActionAt: timestamp("next_action_at"), stageChangedAt: timestamp("stage_changed_at"),
+  createdAt: timestamp("created_at").defaultNow(), updatedAt: timestamp("updated_at").defaultNow(),
+});
+export const assets = pgTable("assets", {
+  id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
+  legacyPropertyId: integer("legacy_property_id").unique(),
+  programSlug: varchar("program_slug", { length: 60 }).notNull().default("wholesaling"),
+  type: varchar("type", { length: 30 }).notNull().default("generic"),
+  label: varchar("label", { length: 400 }).notNull(),
+  attributes: jsonb("attributes").notNull().default(sql`'{}'::jsonb`),
+  customFields: jsonb("custom_fields").notNull().default(sql`'{}'::jsonb`),
+  createdAt: timestamp("created_at").defaultNow(), updatedAt: timestamp("updated_at").defaultNow(),
+});
+export const opportunityAssets = pgTable("opportunity_assets", {
+  id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
+  opportunityId: integer("opportunity_id").notNull(), assetId: integer("asset_id").notNull(),
+  role: varchar("role", { length: 30 }).notNull().default("primary"),
+  createdAt: timestamp("created_at").defaultNow(),
+});
+export type OpportunityRow = typeof opportunities.$inferSelect;
+export type AssetRow = typeof assets.$inferSelect;
 // ---------------------------------------------------------------------------
 // LEAD ASSIGNMENT & ROUTING (Ticket 12 — P1 engine)
 // Deterministic assignment via ordered, versioned rules. Every decision is

@@ -16,6 +16,8 @@ import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { useAuth } from "@/contexts/AuthContext";
 import { toast } from "sonner";
 import { PipelineBoard } from "@/components/pipeline/PipelineBoard";
+import { useTruthfulCounts } from "@/hooks/useTruthfulCounts";
+import { useActiveProgram } from "@/lib/activeProgram";
 import { OpportunityPipelineCard } from "@/components/pipeline/OpportunityPipelineCard";
 import { EntityActivity } from "@/components/activity/EntityActivity";
 import { CrmImportExportDialog } from "@/components/crm/CrmImportExportDialog";
@@ -712,6 +714,8 @@ export default function Opportunities() {
   const [statusFilter, setStatusFilter] = useState("all");
   const [statusInFilter, setStatusInFilter] = useState<string[]>([]);
   const [dealTypeFilter, setDealTypeFilter] = useState("all");
+  // Gap 1: pipeline column headers from full-dataset stage counts.
+  const { counts: truthful } = useTruthfulCounts();
   const [noteOpportunity, setNoteOpportunity] = useState<Property | null>(null);
   const [noteText, setNoteText] = useState("");
   const [isNoteDialogOpen, setIsNoteDialogOpen] = useState(false);
@@ -745,10 +749,11 @@ export default function Opportunities() {
     }
   }, []);
 
+  const activeProgram = useActiveProgram();
   const { data: properties = [], isLoading } = useQuery<Property[]>({
-    queryKey: ["/api/opportunities"],
+    queryKey: ["/api/opportunities", activeProgram],
     queryFn: async () => {
-      const res = await fetch("/api/opportunities");
+      const res = await fetch(`/api/opportunities?program=${encodeURIComponent(activeProgram)}`);
       if (!res.ok) throw new Error("Failed to fetch opportunities");
       return res.json();
     }
@@ -1231,6 +1236,7 @@ export default function Opportunities() {
         <TabsContent value="pipeline" className="mt-4">
           <PipelineBoard
             columns={pipelineColumns}
+            columnCounts={!searchQuery && statusFilter === "all" && statusInFilter.length === 0 && dealTypeFilter === "all" ? truthful?.opportunitiesByStage ?? null : null}
             items={filteredProperties}
             getId={(p: any) => p.id}
             getStatus={(p: any) => (p.stage ? String(p.stage) : p.status ? statusFilterToStage(String(p.status)) : null)}

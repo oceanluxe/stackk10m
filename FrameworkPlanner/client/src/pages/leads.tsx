@@ -1,5 +1,8 @@
 import { LEAD_PIPELINE_COLUMNS } from "@shared/pipeline-stages";
 import { Layout } from "@/components/layout/Layout";
+import { useActiveProgram } from "@/lib/activeProgram";
+import { useActiveProgramConfig } from "@/lib/programConfig";
+import { CustomFields } from "@/components/crm/CustomFields";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import {
@@ -57,6 +60,7 @@ import { useInfiniteQuery, useQuery, useMutation, useQueryClient } from "@tansta
 import { useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 import { useToast } from "@/hooks/use-toast";
 import { PipelineBoard } from "@/components/pipeline/PipelineBoard";
+import { useTruthfulCounts } from "@/hooks/useTruthfulCounts";
 import { LeadPipelineCard } from "@/components/pipeline/LeadPipelineCard";
 import { EntityActivity } from "@/components/activity/EntityActivity";
 import { EntityTasksWidget } from "@/components/tasks/EntityTasksWidget";
@@ -225,6 +229,9 @@ export default function Leads() {
     const id = setTimeout(() => setAppliedFilters(filters), 250);
     return () => clearTimeout(id);
   }, [filters]);
+  const activeProgram = useActiveProgram();
+  const { program: activeProgramConfig } = useActiveProgramConfig();
+  const leadsQueryKey = useMemo(() => ["leads", appliedFilters, activeProgram], [appliedFilters, activeProgram]);
   // Debounce the search input into filters — typing stays in local state,
   // filters (and the URL + data refetch) only update after a pause.
   const searchFromTypingRef = useRef(false);
@@ -247,7 +254,6 @@ export default function Leads() {
       setSearchInput(filters.query || "");
     }
   }, [filters.query]);
-  const leadsQueryKey = useMemo(() => ["leads", appliedFilters], [appliedFilters]);
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
@@ -349,6 +355,7 @@ export default function Leads() {
     initialPageParam: 0,
     queryFn: async ({ pageParam }) => {
       const p = new URLSearchParams();
+      p.set("program", activeProgram);
       p.set("limit", String(pageSize));
       p.set("offset", String(pageParam || 0));
       if (appliedFilters.query?.trim()) p.set("q", appliedFilters.query.trim());
@@ -1074,6 +1081,21 @@ export default function Leads() {
     // Defensive: API may return null entries; filter them to prevent render crashes
     return (leads || []).filter((l: any) => l != null && typeof l === "object");
   }, [leads]);
+
+  // Gap 1: pipeline column headers count the full dataset, not the loaded
+  // page — but only in the unfiltered view the server buckets describe.
+  const { counts: truthful } = useTruthfulCounts();
+  const leadsUnfiltered = useMemo(() => {
+    const f: any = appliedFilters || {};
+    const ignored = new Set(["sortKey", "sortDir", "viewToken", "tagsMode"]);
+    return Object.entries(f).every(([k, v]) => {
+      if (ignored.has(k)) return true;
+      const val = String(v ?? "").trim();
+      if (k === "status") return val === "" || val === "all";
+      if (k === "archived") return val === "" || val === "exclude";
+      return val === "";
+    });
+  }, [appliedFilters]);
 
   const selectedLead = useMemo(() => {
     if (!selectedLeadId) return null;
@@ -2439,6 +2461,7 @@ export default function Leads() {
         <TabsContent value="pipeline" className="mt-4">
           <PipelineBoard
             columns={pipelineColumnsWithMissing}
+            columnCounts={leadsUnfiltered ? truthful?.leadsByStatus ?? null : null}
             items={filteredLeads}
             getId={(lead: any) => lead.id}
             getStatus={(lead: any) => lead.status}
@@ -2509,6 +2532,7 @@ export default function Leads() {
                 </div>
               </div>
 
+              <CustomFields defs={activeProgramConfig.customFields} entity="lead" values={(selectedLead as any).customFields} />
               <div className="grid grid-cols-2 gap-3 text-sm">
                 <div className="min-w-0">
                   <div className="text-xs text-muted-foreground">Phone</div>

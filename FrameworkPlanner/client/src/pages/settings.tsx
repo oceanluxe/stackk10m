@@ -23,6 +23,7 @@ import { StorageSettings } from "@/components/settings/StorageSettings";
 import { SkipTraceSettings } from "@/components/settings/SkipTraceSettings";
 import { apiRequest } from "@/lib/queryClient";
 import { TelnyxOnboardingWizard } from "@/components/telnyx/TelnyxOnboardingWizard";
+import { TenantActivation } from "@/components/settings/TenantActivation";
 import { useLiquidGlass } from "@/hooks/useLiquidGlass";
 import { useTheme } from "next-themes";
 
@@ -688,6 +689,10 @@ function SettingsContent() {
             <Users className="w-4 h-4 mr-2" />
             Team
           </TabsTrigger>
+          <TabsTrigger value="tenant" className="shrink-0 rounded-none border-b-2 border-transparent data-[state=active]:border-primary data-[state=active]:bg-transparent px-4 py-2">
+            <Bot className="w-4 h-4 mr-2" />
+            Tenant &amp; Activation
+          </TabsTrigger>
           <TabsTrigger value="goals" className="shrink-0 rounded-none border-b-2 border-transparent data-[state=active]:border-primary data-[state=active]:bg-transparent px-4 py-2">
             <Target className="w-4 h-4 mr-2" />
             Goals
@@ -1228,6 +1233,10 @@ function SettingsContent() {
         </TabsContent>
 
         {/* TEAM TAB */}
+        <TabsContent value="tenant" className="mt-6 space-y-6">
+          <TenantActivation />
+        </TabsContent>
+
         <TabsContent value="team" className="mt-6 space-y-6">
           {teamLoading ? (
             <Card>
@@ -2175,8 +2184,8 @@ function SettingsContent() {
                 <CardTitle className="flex items-center gap-2 text-base">
                   <Phone className="h-4 w-4" /> SMS
                   <span className={`ml-auto text-xs font-semibold px-2 py-0.5 rounded-full ${
-                    providerReadiness?.sms?.configured ? 'bg-green-100 text-green-700' : 'bg-gray-100 text-gray-500'
-                  }`}>{providerReadiness?.sms?.configured ? 'Ready' : 'Not configured'}</span>
+                    providerReadiness?.sms?.configured && providerReadiness?.sms?.probed && providerReadiness?.sms?.reachable && !providerReadiness?.sms?.blocker ? 'bg-green-100 text-green-700' : providerReadiness?.sms?.configured ? 'bg-yellow-100 text-yellow-700' : 'bg-gray-100 text-gray-500'
+                  }`}>{providerReadiness?.sms?.configured && providerReadiness?.sms?.probed && providerReadiness?.sms?.reachable && !providerReadiness?.sms?.blocker ? 'Ready' : providerReadiness?.sms?.configured ? 'Configured — not verified' : 'Not configured'}</span>
                 </CardTitle>
               </CardHeader>
               <CardContent className="space-y-2 text-sm">
@@ -2212,8 +2221,8 @@ function SettingsContent() {
                 <CardTitle className="flex items-center gap-2 text-base">
                   <Bot className="h-4 w-4" /> Email
                   <span className={`ml-auto text-xs font-semibold px-2 py-0.5 rounded-full ${
-                    providerReadiness?.email?.configured ? 'bg-green-100 text-green-700' : 'bg-gray-100 text-gray-500'
-                  }`}>{providerReadiness?.email?.configured ? `Active (${providerReadiness.email.activeProvider})` : 'Not configured'}</span>
+                    providerReadiness?.email?.configured && providerReadiness?.email?.fromAddress && !providerReadiness?.email?.blocker ? 'bg-green-100 text-green-700' : providerReadiness?.email?.configured ? 'bg-yellow-100 text-yellow-700' : 'bg-gray-100 text-gray-500'
+                  }`}>{providerReadiness?.email?.configured && providerReadiness?.email?.fromAddress && !providerReadiness?.email?.blocker ? `Active (${providerReadiness.email.activeProvider})` : providerReadiness?.email?.configured ? 'Configured — incomplete' : 'Not configured'}</span>
                 </CardTitle>
               </CardHeader>
               <CardContent className="space-y-2 text-sm">
@@ -2357,7 +2366,7 @@ function SettingsContent() {
                   {Object.entries(providerReadiness.featureFlags).map(([key, enabled]) => (
                     <div key={key} className="flex items-center gap-2">
                       <span className={`w-2 h-2 rounded-full ${enabled ? 'bg-green-500' : 'bg-gray-300'}`} />
-                      <span className="text-sm capitalize">{key.replace(/_/g, ' ')}</span>
+                      <span className="text-sm capitalize">{key.replace(/_/g, ' ')}{enabled ? '' : ' — disabled'}</span>
                     </div>
                   ))}
                 </div>

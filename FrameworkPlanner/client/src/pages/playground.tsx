@@ -104,6 +104,7 @@ export default function Playground() {
   const [context, setContext] = useState<PlaygroundContext>(() => parseContextFromLocation());
   const [addressInput, setAddressInput] = useState(context.address);
   const [resolvedAddress, setResolvedAddress] = useState(context.address);
+  const [subject, setSubject] = useState<any>(null);
   const [voiceOpen, setVoiceOpen] = useState(false);
   const [voiceTranscript, setVoiceTranscript] = useState("");
   const [voiceParsed, setVoiceParsed] = useState<any | null>(null);
@@ -158,6 +159,7 @@ export default function Playground() {
           const json = await res.json();
           const addr = String(json?.property?.address || "").trim();
           if (addr) setResolvedAddress(addr);
+          if (json?.property) setSubject({ address: addr, beds: json.property.beds ?? null, baths: json.property.baths ?? null, sqft: json.property.sqft ?? null, yearBuilt: json.property.yearBuilt ?? null, propertyType: json.property.propertyType ?? null, occupancy: json.property.occupancy ?? null, arv: json.property.arv ?? null, repairCost: json.property.repairCost ?? null, assignmentFee: json.property.assignmentFee ?? null, mao: json.property.mao ?? null });
         } catch {
           toast({
             title: "Network error",
@@ -372,7 +374,7 @@ export default function Playground() {
 
 
       {resolvedAddress ? (
-        <div className="min-w-0 overflow-hidden"><UnderwriteDealWorkspace address={resolvedAddress} propertyId={context.propertyId} leadId={context.leadId} sessionId={context.sessionId} /></div>
+        <div className="min-w-0 overflow-hidden"><UnderwriteDealWorkspace address={resolvedAddress} propertyId={context.propertyId} leadId={context.leadId} sessionId={context.sessionId} subject={subject} /></div>
       ) : (
         <div className="space-y-4">
           <Card className="border-dashed">

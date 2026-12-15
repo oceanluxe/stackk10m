@@ -39,6 +39,8 @@ import {
   Briefcase,
   BarChart3,
   Wrench,
+  Sparkles,
+  MapPin,
   UsersRound,
   Handshake,
   ListChecks,
@@ -48,6 +50,10 @@ import {
 import { cn } from "@/lib/utils";
 import { useAuth } from "@/contexts/AuthContext";
 import { useSidebar } from "@/contexts/SidebarContext";
+import { useTenant } from "@/lib/tenant";
+import { ProgramSwitcher } from "./ProgramSwitcher";
+import { useActiveProgramConfig } from "@/lib/programConfig";
+import { programNavLabel, programNavVisible } from "@shared/programs";
 import { useQuery } from "@tanstack/react-query";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
@@ -72,6 +78,7 @@ const menuGroups = [
       { name: "Campaigns", href: "/campaigns", icon: Send },
       { name: "Contacts", href: "/contacts", icon: Users },
       { name: "Companies", href: "/companies", icon: Building2 },
+      { name: "Field Mode", href: "/field", icon: MapPin },
     ],
   },
   {
@@ -85,6 +92,7 @@ const menuGroups = [
       // TICKET-14: Follow-up sequences
       { name: "Sequences", href: "/sequences", icon: Repeat },
       { name: "Voicemail", href: "/voicemail", icon: Voicemail },
+      { name: "RVM", href: "/rvm", icon: Voicemail },
       { name: "Communication Hub", href: "/workspace/communications", icon: PhoneCall },
     ],
   },
@@ -119,6 +127,7 @@ const menuGroups = [
       { name: "Scripts", href: "/scripts", icon: FileText },
       { name: "Call Audit", href: "/call-audit", icon: ScrollText },
       { name: "Buyer Qualification", href: "/buyers/qualify", icon: BadgeCheck },
+      { name: "Enrichment Review", href: "/enrichment-review", icon: Sparkles },
     ],
   },
   {
@@ -150,6 +159,14 @@ export function Sidebar() {
   const [location, setLocation] = useLocation();
   const { user, logout } = useAuth();
   const { state, cycleState, isExpanded, isIconOnly } = useSidebar();
+  const tenant = useTenant();
+  const { program, tier } = useActiveProgramConfig();
+  // Gap 5 + Phase A: nav = tenant tier ∩ program modules, labels from config.
+  const relabel = (i:any) => ({ ...i, name: programNavLabel(program, i.href, i.name) });
+  const visiblePrimary = primaryNavigation.filter((i) => tenant.navVisible(i.href) && programNavVisible(program, tier, i.href)).map(relabel);
+  const visibleMenuGroups = menuGroups
+    .map((g) => ({ ...g, items: g.items.filter((i) => tenant.navVisible(i.href) && programNavVisible(program, tier, i.href)).map(relabel) }))
+    .filter((g) => g.items.length > 0);
 
   const { data: userData } = useQuery<any>({
     queryKey: [`/api/users/${user?.id}`],
@@ -196,14 +213,24 @@ export function Sidebar() {
           isExpanded && "px-6",
           !isExpanded && "justify-center px-2"
         )}>
-          <img 
-            src="/luxe-logo.png" 
-            alt="Luxe RM Logo" 
+          <img
+            src={tenant.branding.logoUrl || "/luxe-logo.png"}
+            alt={`${tenant.branding.productName} Logo`}
             className={cn(
               "object-contain transition-all duration-300",
               isExpanded ? "h-12 w-auto" : "h-10 w-10"
             )}
           />
+          {isExpanded && (
+            <div className="ml-3 min-w-0">
+              <div className="truncate text-sm font-semibold" style={{ color: tenant.branding.primaryColor }}>
+                {tenant.branding.productName}
+              </div>
+              <div className="text-[11px] text-sidebar-foreground/50">
+                {tenant.tier === "external" ? `External plan · $${tenant.monthlyPriceUsd}/mo` : "Internal"}
+              </div>
+            </div>
+          )}
         </div>
 
         <button
@@ -214,9 +241,10 @@ export function Sidebar() {
           {isExpanded ? <ChevronLeft className="h-4 w-4" /> : <ChevronRight className="h-4 w-4" />}
         </button>
         
+        {isExpanded && <ProgramSwitcher />}
         <div className="flex-1 scroll-y-container py-6 transition-all duration-300">
           <nav className={cn("space-y-1.5", isExpanded ? "px-3" : "px-2")}>
-            {primaryNavigation.map((item, idx) => {
+            {visiblePrimary.map((item, idx) => {
               const isActive = location === item.href || (item.href !== '/' && location.startsWith(item.href));
               
               const navItem = (
@@ -283,7 +311,7 @@ export function Sidebar() {
             {isExpanded ? (
               <div className="pt-4 space-y-1">
                 <p className="px-3 text-xs font-medium text-sidebar-foreground/50 uppercase tracking-wider mb-2">More</p>
-{menuGroups.map((group) => {
+{visibleMenuGroups.map((group) => {
                   const isOpen = openGroups.includes(group.name);
                   const groupActive = group.items.some(
                     (item) => location === item.href || (item.href !== "/" && location.startsWith(item.href))
@@ -360,7 +388,7 @@ export function Sidebar() {
               </div>
             ) : (
               <div className="pt-4 space-y-1">
-                {menuGroups.map((group) => (
+                {visibleMenuGroups.map((group) => (
                   <DropdownMenu key={group.name}>
                     <DropdownMenuTrigger asChild>
                       <button

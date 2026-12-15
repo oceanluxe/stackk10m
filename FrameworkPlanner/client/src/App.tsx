@@ -18,6 +18,8 @@ import ResetPassword from "@/pages/reset-password";
 import MagicLink from "@/pages/magic-link";
 import PublicListing from "@/pages/public-listing";
 import { getAppVariant } from "@/lib/appVariant";
+import { useTenant } from "@/lib/tenant";
+import { FEATURE_LABELS } from "@shared/tenant";
 
 const Dashboard = React.lazy(() => import("@/pages/dashboard"));
 const Leads = React.lazy(() => import("@/pages/leads"));
@@ -85,6 +87,9 @@ const DocsPage = React.lazy(() => import("@/pages/docs"));
 const AutomationsPage = React.lazy(() => import("@/pages/automations"));
 const AuditPage = React.lazy(() => import("@/pages/audit"));
 const AuditLogPage = React.lazy(() => import("@/pages/audit-log"));
+const EnrichmentReviewPage = React.lazy(() => import("@/pages/enrichment-review"));
+const ProgramsPage = React.lazy(() => import("@/pages/programs"));
+const SetupWizardPage = React.lazy(() => import("@/pages/programs").then(m => ({ default: m.SetupWizardPage })));
 const TeamPulsePage = React.lazy(() => import("@/pages/team-pulse"));
 // INVESTOR-PORTAL-P2: separate investor UI shell (flag-gated inside the module).
 const InvestorRoutes = React.lazy(() => import("@/investor/routes"));
@@ -111,6 +116,27 @@ function ProtectedRoute({ component: Component }: { component: React.ComponentTy
   );
 }
 
+// Gap 5: tier-gated page — external tenants get a clean "not in your plan"
+// card instead of a broken dialer/RVM page (server guard enforces the APIs).
+function FeatureRoute({ component: Component, feature }: { component: React.ComponentType; feature: string }) {
+  const tenant = useTenant();
+  if (!tenant.isLoading && !tenant.featureEnabled(feature)) {
+    return (
+      <div className="flex items-center justify-center min-h-screen p-6">
+        <div className="max-w-md rounded-lg border p-6 text-center space-y-2">
+          <h1 className="text-xl font-semibold">{FEATURE_LABELS[feature] || feature} is not included in your plan</h1>
+          <p className="text-sm text-muted-foreground">
+            Your {tenant.tier} plan (${tenant.monthlyPriceUsd}/mo) includes the core CRM, mailer, contracts,
+            and AI assistant. {FEATURE_LABELS[feature] || feature} is internal-only.
+          </p>
+          <a href="/" className="text-sm underline">Back to dashboard</a>
+        </div>
+      </div>
+    );
+  }
+  return <ProtectedRoute component={Component} />;
+}
+
 function Router() {
   const { isAuthenticated, loading } = useAuth();
   const appVariant = getAppVariant();
@@ -126,6 +152,8 @@ function Router() {
   return (
     <Switch>
       {/* Auth Routes */}
+      <Route path="/programs" component={() => <ProgramsPage />} />
+      <Route path="/setup-wizard" component={() => <ProtectedRoute component={SetupWizardPage} />} />
       <Route path="/login" component={() => (isAuthenticated ? <Redirect to="/" /> : <Login />)} />
       <Route path="/signup" component={() => (isAuthenticated ? <Redirect to="/" /> : <Signup />)} />
       <Route path="/forgot-password" component={() => <ForgotPassword />} />
@@ -191,7 +219,7 @@ function Router() {
       <Route path="/leads" component={() => <ProtectedRoute component={Leads} />} />
       <Route path="/intake" component={() => <ProtectedRoute component={Intake} />} />
       <Route path="/campaigns" component={() => <ProtectedRoute component={Campaigns} />} />
-      <Route path="/rvm" component={() => <ProtectedRoute component={RvmPage} />} />
+      <Route path="/rvm" component={() => <FeatureRoute component={RvmPage} feature="rvm" />} />
       <Route path="/property/:id" component={() => <ProtectedRoute component={PropertyDetail} />} />
       <Route path="/opportunities/:id" component={() => <ProtectedRoute component={PropertyDetail} />} />
       <Route path="/properties" component={() => <ProtectedRoute component={Properties} />} />
@@ -233,11 +261,13 @@ function Router() {
       <Route path="/contacts" component={() => <ProtectedRoute component={Contacts} />} />
       <Route path="/search" component={() => <ProtectedRoute component={SearchPage} />} />
       <Route path="/field" component={() => <ProtectedRoute component={FieldModePage} />} />
-      <Route path="/phone" component={() => <ProtectedRoute component={PhoneWorkspace} />} />
-      <Route path="/voicemail" component={() => <ProtectedRoute component={VoicemailPage} />} />
+      <Route path="/phone" component={() => <FeatureRoute component={PhoneWorkspace} feature="dialer" />} />
+      <Route path="/voicemail" component={() => <FeatureRoute component={VoicemailPage} feature="rvm" />} />
+      {/* Main retired the standalone dialer page: /dialer redirects to the
+          phone workspace, which stays tier-gated via FeatureRoute above. */}
       <Route path="/dialer" component={() => <Redirect to="/phone" />} />
-      <Route path="/dialer-workspace" component={() => <ProtectedRoute component={DialerWorkspace} />} />
-      <Route path="/dialer/workspace" component={() => <ProtectedRoute component={DialerWorkspace} />} />
+      <Route path="/dialer-workspace" component={() => <FeatureRoute component={DialerWorkspace} feature="dialer" />} />
+      <Route path="/dialer/workspace" component={() => <FeatureRoute component={DialerWorkspace} feature="dialer" />} />
       <Route path="/workspace/communications" component={() => <ProtectedRoute component={CommunicationsWorkspace} />} />
       <Route path="/scripts" component={() => <ProtectedRoute component={ScriptsPage} />} />
       {/* N5: Call Audit was only reachable as a Settings tab; the nav deep-link
@@ -259,6 +289,7 @@ function Router() {
       <Route path="/automations" component={() => <ProtectedRoute component={AutomationsPage} />} />
       <Route path="/audit" component={() => <ProtectedRoute component={AuditPage} />} />
       <Route path="/audit-log" component={() => <ProtectedRoute component={AuditLogPage} />} />
+      <Route path="/enrichment-review" component={() => <ProtectedRoute component={EnrichmentReviewPage} />} />
 
       {/* INVESTOR-PORTAL-P2: investor portal route group (/investor/*).
           The module renders the CRM 404 when INVESTOR_PORTAL_ENABLED is off,

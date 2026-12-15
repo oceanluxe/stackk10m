@@ -10,6 +10,9 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Badge } from "@/components/ui/badge";
 import { QueryError } from "@/components/ui/query-state";
 import { useAuth } from "@/contexts/AuthContext";
+import { useTenant } from "@/lib/tenant";
+import { useActiveProgramConfig } from "@/lib/programConfig";
+import { programLabel } from "@shared/programs";
 import { apiRequest } from "@/lib/queryClient";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -80,17 +83,18 @@ const LEAD_FILTER_FIELDS = [
 ];
 
 export default function Campaigns() {
+  const { slug: activeProgram, garden, program } = useActiveProgramConfig();
   const { user } = useAuth();
   const qc = useQueryClient();
   const [activeTab, setActiveTab] = useState("list");
   const [selectedId, setSelectedId] = useState<number | null>(null);
 
   const { data: campaigns = [], isLoading, isError, refetch } = useQuery<CampaignRow[]>({
-    queryKey: ["/api/campaigns"],
+    queryKey: ["/api/campaigns", activeProgram],
     enabled: !!user,
     queryFn: async () => {
       try {
-        const res = await apiRequest("GET", "/api/campaigns");
+        const res = await apiRequest("GET", `/api/campaigns?program=${encodeURIComponent(activeProgram)}`);
         return await res.json();
       } catch (e: any) {
         if (String(e?.message || "").includes("404:") && String(e?.message || "").includes("Not found")) return [];
@@ -104,7 +108,7 @@ export default function Campaigns() {
   const { data: stats } = useQuery<CampaignStats>({ queryKey: ["/api/campaigns", selectedId, "stats"], enabled: !!selectedId });
 
   const createMutation = useMutation({
-    mutationFn: async (name: string) => { const res = await apiRequest("POST", "/api/campaigns", { name, type: "sms" }); return await res.json(); },
+    mutationFn: async (name: string) => { const res = await apiRequest("POST", "/api/campaigns", { name, type: "sms", programSlug: garden ? "wholesaling" : activeProgram }); return await res.json(); },
     onSuccess: async (data: any) => { toast.success("Campaign created"); await qc.invalidateQueries({ queryKey: ["/api/campaigns"] }); setSelectedId(data?.id); setActiveTab("detail"); },
     onError: (e: any) => toast.error(String(e?.message || "Failed")),
   });
@@ -120,7 +124,7 @@ export default function Campaigns() {
       <div className="space-y-6">
         <div className="flex items-center justify-between">
           <div>
-            <h1 className="text-3xl font-bold tracking-tight">Campaigns</h1>
+            <h1 className="text-3xl font-bold tracking-tight">{garden ? "Campaigns (All Programs)" : programLabel(program, "campaigns")}</h1>
             <p className="text-muted-foreground">Build drip sequences, A/B tests, and manage compliant outreach.</p>
           </div>
           <div className="flex gap-2">
@@ -136,6 +140,7 @@ export default function Campaigns() {
             <TabsTrigger value="list">All Campaigns</TabsTrigger>
             <TabsTrigger value="create" disabled={activeTab !== "create"}>Create</TabsTrigger>
             <TabsTrigger value="detail" disabled={!selectedId}>Detail</TabsTrigger>
+          <TabsTrigger value="mailer">Mailer</TabsTrigger>
           </TabsList>
           <TabsContent value="list" className="space-y-4">
             {isError && <QueryError message="Could not load campaigns." onRetry={() => refetch()} />}
@@ -165,6 +170,7 @@ export default function Campaigns() {
             )}
           </TabsContent>
           <TabsContent value="create"><CreateCampaignForm onCreated={(id) => { setSelectedId(id); setActiveTab("detail"); }} /></TabsContent>
+          <TabsContent value="mailer"><MailerPanel /></TabsContent>
           <TabsContent value="detail">
             {selected ? <CampaignDetail campaign={selected} steps={steps} stats={stats} /> : <Card><CardContent className="py-8 text-center text-muted-foreground">Select a campaign.</CardContent></Card>}
           </TabsContent>
@@ -175,6 +181,8 @@ export default function Campaigns() {
 }
 
 function CreateCampaignForm({ onCreated }: { onCreated: (id: number) => void }) {
+  const tenant = useTenant();
+  const channels = CHANNELS.filter((c) => c.value !== "rvm" || tenant.featureEnabled("rvm"));
   const [name, setName] = useState("");
   const [type, setType] = useState("sms");
   const [description, setDescription] = useState("");
@@ -189,7 +197,7 @@ function CreateCampaignForm({ onCreated }: { onCreated: (id: number) => void }) 
       <CardContent className="space-y-4">
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
           <div className="space-y-2"><Label>Campaign Name</Label><Input value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. Q4 Seller Outreach" data-testid="campaign-name" /></div>
-          <div className="space-y-2"><Label>Type</Label><Select value={type} onValueChange={setType}><SelectTrigger><SelectValue /></SelectTrigger><SelectContent>{CHANNELS.map((c) => <SelectItem key={c.value} value={c.value}>{c.label}</SelectItem>)}</SelectContent></Select></div>
+          <div className="space-y-2"><Label>Type</Label><Select value={type} onValueChange={setType}><SelectTrigger><SelectValue /></SelectTrigger><SelectContent>{channels.map((c) => <SelectItem key={c.value} value={c.value}>{c.label}{c.value === "rvm" ? " · internal only" : ""}</SelectItem>)}</SelectContent></Select></div>
         </div>
         <div className="space-y-2"><Label>Description</Label><Textarea value={description} onChange={(e) => setDescription(e.target.value)} placeholder="Optional" /></div>
         <Button onClick={() => mutation.mutate()} disabled={!name.trim() || mutation.isPending} data-testid="button-create-campaign">{mutation.isPending && <Loader2 className="h-4 w-4 animate-spin mr-1" />}Create Campaign</Button>
@@ -664,5 +672,117 @@ function CompliancePanel({ type, status }: { type: string; status: string }) {
         {isRvm && (<div className="rounded-md bg-amber-50 border border-amber-200 p-3 text-sm text-amber-800"><p className="font-medium">RVM Compliance</p><p className="mt-1">Ringless Voicemail requires explicit prior express consent. RVM is feature-flagged.</p></div>)}
         <p className="text-xs text-muted-foreground italic">This application does not provide legal advice. Compliance with TCPA, state, and federal regulations is the operator responsibility.</p>
       </CardContent></Card>
+  );
+}
+
+// Gap 4: manual mailer — queue an offer letter for an opportunity (lead
+// optional), download/print the PDF, mail it yourself, then mark it here.
+// The system never sends mail.
+type MailerEnrollment = {
+  id: number; campaignId: number; opportunityId: number | null; leadId: number | null;
+  status: string; ownerName: string | null; mailingAddress: string | null;
+  propertyAddress: string | null; offerPrice: string | null; pdfSha256: string | null;
+  markedAt: string | null; createdAt: string | null;
+};
+const MAILER_STATUS: Record<string, string> = {
+  queued: "bg-gray-100 text-gray-700", scheduled: "bg-blue-100 text-blue-700",
+  sent: "bg-green-100 text-green-700", delivered: "bg-green-100 text-green-700",
+  returned: "bg-red-100 text-red-700", replied: "bg-purple-100 text-purple-700",
+  opted_out: "bg-amber-100 text-amber-700", stopped: "bg-gray-100 text-gray-500",
+};
+function MailerPanel() {
+  const qc = useQueryClient();
+  const [opportunityId, setOpportunityId] = useState("");
+  const [leadId, setLeadId] = useState("");
+  const [offerPrice, setOfferPrice] = useState("");
+  const { data: enrollments = [], isLoading } = useQuery<MailerEnrollment[]>({
+    queryKey: ["/api/mailer/enrollments"],
+    queryFn: async () => { const r = await apiRequest("GET", "/api/mailer/enrollments"); return await r.json(); },
+  });
+  const queueMutation = useMutation({
+    mutationFn: async () => {
+      const body: any = {};
+      if (opportunityId.trim()) body.opportunityId = parseInt(opportunityId, 10);
+      if (leadId.trim()) body.leadId = parseInt(leadId, 10);
+      if (offerPrice.trim()) body.offerPrice = Number(offerPrice);
+      const r = await apiRequest("POST", "/api/mailer/queue", body);
+      return await r.json();
+    },
+    onSuccess: async (data: any) => {
+      toast.success("Offer letter queued — download, print, and mail it yourself");
+      if (data?.pdf?.note) toast.warning(data.pdf.note);
+      setOpportunityId(""); setLeadId(""); setOfferPrice("");
+      await qc.invalidateQueries({ queryKey: ["/api/mailer/enrollments"] });
+      await qc.invalidateQueries({ queryKey: ["/api/campaigns"] });
+    },
+    onError: (e: any) => toast.error(String(e?.message || "Queue failed")),
+  });
+  const markMutation = useMutation({
+    mutationFn: async ({ id, event }: { id: number; event: string }) => {
+      const note = event === "returned" ? window.prompt("Returned reason (optional):") || undefined : undefined;
+      const r = await apiRequest("POST", `/api/mailer/enrollments/${id}/mark`, { event, note });
+      return await r.json();
+    },
+    onSuccess: async () => { toast.success("Mailer updated"); await qc.invalidateQueries({ queryKey: ["/api/mailer/enrollments"] }); },
+    onError: (e: any) => toast.error(String(e?.message || "Mark failed")),
+  });
+  const mark = (e: MailerEnrollment, event: string) => {
+    if (event === "sent" && !window.confirm(`Confirm you printed and mailed the letter for ${e.propertyAddress || "this property"} yourself. The system does not send mail.`)) return;
+    markMutation.mutate({ id: e.id, event });
+  };
+  return (
+    <div className="space-y-4">
+      <Alert className="border-blue-300 bg-blue-50 text-blue-900">
+        <Mail className="h-4 w-4" />
+        <AlertTitle>Manual mail only</AlertTitle>
+        <AlertDescription>
+          Queueing generates the offer-letter PDF (sample wording, pending attorney review) and schedules
+          +21/+45-day follow-ups. You print and mail it, then mark it sent here. Nothing is mailed automatically.
+        </AlertDescription>
+      </Alert>
+      <Card><CardHeader><CardTitle>Queue Offer Letter</CardTitle></CardHeader>
+        <CardContent className="space-y-4">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+            <div className="space-y-2"><Label>Opportunity ID</Label><Input value={opportunityId} onChange={(e) => setOpportunityId(e.target.value)} placeholder="e.g. 57" inputMode="numeric" data-testid="mailer-opportunity-id" /></div>
+            <div className="space-y-2"><Label>Lead ID (optional)</Label><Input value={leadId} onChange={(e) => setLeadId(e.target.value)} placeholder="Source lead, if any" inputMode="numeric" /></div>
+            <div className="space-y-2"><Label>Offer Price (optional)</Label><Input value={offerPrice} onChange={(e) => setOfferPrice(e.target.value)} placeholder="Defaults to opportunity offer/MAO" inputMode="numeric" /></div>
+          </div>
+          <p className="text-xs text-muted-foreground">Owner name and mailing address come from the opportunity record. If the mailing address is missing (no data), queueing fails instead of guessing.</p>
+          <Button onClick={() => queueMutation.mutate()} disabled={(!opportunityId.trim() && !leadId.trim()) || queueMutation.isPending} data-testid="button-queue-mailer">
+            {queueMutation.isPending && <Loader2 className="h-4 w-4 animate-spin mr-1" />}Queue Offer Letter
+          </Button>
+        </CardContent>
+      </Card>
+      <Card><CardHeader><CardTitle>Mailer Enrollments</CardTitle></CardHeader>
+        <CardContent>
+          {isLoading ? <div className="flex items-center gap-2 text-muted-foreground py-6"><Loader2 className="h-4 w-4 animate-spin" />Loading…</div>
+          : enrollments.length === 0 ? <p className="text-sm text-muted-foreground py-6 text-center">No mailers queued yet.</p>
+          : (
+            <div className="rounded-md border overflow-x-auto"><table className="w-full text-sm">
+              <thead><tr className="border-b bg-muted/50">
+                <th className="p-3 text-left font-medium">Property</th><th className="p-3 text-left font-medium">Owner / Mailing</th>
+                <th className="p-3 text-left font-medium">Offer</th><th className="p-3 text-left font-medium">Status</th>
+                <th className="p-3 text-right font-medium">Actions</th></tr></thead>
+              <tbody>{enrollments.map((e) => (
+                <tr key={e.id} className="border-b last:border-0 hover:bg-muted/30">
+                  <td className="p-3 font-medium">{e.propertyAddress || "no data"}{e.opportunityId ? <span className="text-muted-foreground"> (O-{e.opportunityId})</span> : null}</td>
+                  <td className="p-3">{e.ownerName || "no data"}<div className="text-xs text-muted-foreground">{e.mailingAddress || "no data"}</div></td>
+                  <td className="p-3">{e.offerPrice ? "$" + Number(e.offerPrice).toLocaleString() : "no data"}</td>
+                  <td className="p-3"><Badge className={MAILER_STATUS[e.status] || MAILER_STATUS.queued}>{e.status.replace("_", " ")}</Badge></td>
+                  <td className="p-3"><div className="flex justify-end gap-1 flex-wrap">
+                    <Button variant="outline" size="sm" asChild><a href={`/api/mailer/enrollments/${e.id}/pdf`} target="_blank" rel="noreferrer">PDF</a></Button>
+                    {(e.status === "queued" || e.status === "scheduled") && <Button size="sm" onClick={() => mark(e, "sent")} disabled={markMutation.isPending}>Mark sent</Button>}
+                    {(e.status === "sent" || e.status === "delivered") && <>
+                      <Button variant="outline" size="sm" onClick={() => mark(e, "returned")} disabled={markMutation.isPending}>Returned</Button>
+                      <Button variant="outline" size="sm" onClick={() => mark(e, "replied")} disabled={markMutation.isPending}>Replied</Button>
+                    </>}
+                    {!["replied", "opted_out", "stopped"].includes(e.status) && <Button variant="ghost" size="sm" onClick={() => mark(e, "opted_out")} disabled={markMutation.isPending}>Opt-out</Button>}
+                  </div></td>
+                </tr>))}</tbody>
+            </table></div>
+          )}
+        </CardContent>
+      </Card>
+    </div>
   );
 }

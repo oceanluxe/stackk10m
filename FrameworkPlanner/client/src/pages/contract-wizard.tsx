@@ -1,3 +1,4 @@
+import { contractPreviewText } from "@shared/contract-merge";
 import { useState, useEffect, useMemo, useRef } from "react";
 import { Layout } from "@/components/layout/Layout";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -693,7 +694,7 @@ export default function ContractWizard() {
             <DialogHeader>
               <DialogTitle>Document Preview</DialogTitle>
             </DialogHeader>
-            <div className="prose prose-sm max-w-none" dangerouslySetInnerHTML={{ __html: previewContent || "<p>No content</p>" }} />
+            <pre className="whitespace-pre-wrap text-sm font-serif">{previewContent ? contractPreviewText(previewContent, {}) : "No content generated yet."}</pre>
           </DialogContent>
         </Dialog>
       </div>

@@ -22,6 +22,7 @@ export type SmsReadiness = {
   configured: boolean;
   reachable: boolean;
   messagingProfilePresent: boolean;
+  probed: boolean;
   defaultFromNumber: string | null;
   blocker?: string;
 };
@@ -210,7 +211,8 @@ function checkSms(): SmsReadiness {
 
   return {
     configured,
-    reachable: configured,
+    reachable: configured, // legacy overall-status input; probed=false means never render Ready
+    probed: false,
     messagingProfilePresent: Boolean(messagingProfileId),
     defaultFromNumber: defaultFrom,
     blocker,
@@ -419,6 +421,8 @@ function checkFeatureFlags(): Record<string, boolean> {
     buyer_match: parseBoolFlag(process.env.FEATURE_BUYER_MATCH),
     voice_playground: parseBoolFlag(process.env.FEATURE_VOICE_PLAYGROUND),
     ai_assistant: parseBoolFlag(process.env.FEATURE_AI_ASSISTANT),
+    mailer: parseBoolFlag(process.env.FEATURE_MAILER),
+    ai_enrichment: parseBoolFlag(process.env.FEATURE_AI_ENRICHMENT),
   };
 }
 
@@ -468,4 +472,12 @@ export async function getProviderReadiness(): Promise<ProviderReadiness> {
     overallStatus,
     checkedAt: new Date().toISOString(),
   };
+}
+
+/** Slice 6: Ready only when configured AND reachable/probed AND no blocker AND flag on. */
+export function readinessLabel(r:{configured?:boolean;reachable?:boolean;blocker?:string}|undefined, flagOn=true):"Ready"|"Issues"|"Not configured"|"Disabled"{
+  if(!flagOn) return "Disabled";
+  if(!r?.configured) return "Not configured";
+  if(r.blocker || r.reachable!==true) return "Issues";
+  return "Ready";
 }

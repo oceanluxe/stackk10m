@@ -13,6 +13,9 @@ import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { useLocation } from "wouter";
 import { computeDealMetrics } from "@/lib/deal-metrics";
+import { useTruthfulCounts, serverOr } from "@/hooks/useTruthfulCounts";
+import { useActiveProgramConfig } from "@/lib/programConfig";
+import { programLabel } from "@shared/programs";
 
 interface ActivityLog {
   id: number;
@@ -75,16 +78,20 @@ function formatTimeAgo(dateString: string | null): string {
 
 export default function Dashboard() {
   const [, setLocation] = useLocation();
+  const { slug: activeProgram, garden, program } = useActiveProgramConfig();
   const { data: leadsResp, isLoading: leadsLoading } = useQuery<any>({
-    queryKey: ['/api/leads?limit=500'],
+    queryKey: [`/api/leads?limit=500&program=${encodeURIComponent(activeProgram)}`],
   });
   const leads = Array.isArray(leadsResp?.items) ? leadsResp.items : [];
 
   // True DB counts for widgets that would otherwise be capped by list fetches.
   const { data: stats } = useQuery<any>({
-    queryKey: ['/api/dashboard/stats'],
+    queryKey: [`/api/dashboard/stats?program=${encodeURIComponent(activeProgram)}`],
   });
 
+  // Gap 1: headline counts from the full dataset (TEST/archived excluded);
+  // locally loaded rows are only the loading/error fallback.
+  const { counts: truthful } = useTruthfulCounts();
   // Single-call dashboard summary — replaces 9 separate queries for KPIs
   const { data: summary } = useQuery<any>({
     queryKey: ['/api/dashboard/summary'],
@@ -100,9 +107,10 @@ export default function Dashboard() {
     p.set("status", "open");
     p.set("includeCompleted", "false");
     p.set("limit", "200");
+    p.set("program", activeProgram);
     p.set("dueTo", todayEnd.toISOString());
     return `/api/tasks?${p.toString()}`;
-  }, []);
+  }, [activeProgram]);
 
   const { data: tasksResp } = useQuery<any>({
     queryKey: [tasksKey],
@@ -110,11 +118,11 @@ export default function Dashboard() {
   const tasks = Array.isArray(tasksResp?.items) ? tasksResp.items : [];
 
   const { data: properties = [], isLoading: propertiesLoading } = useQuery<any[]>({
-    queryKey: ['/api/properties'],
+    queryKey: [`/api/opportunities?program=${encodeURIComponent(activeProgram)}`],
   });
 
   const { data: contracts = [], isLoading: contractsLoading } = useQuery<any[]>({
-    queryKey: ['/api/contracts'],
+    queryKey: [`/api/contracts?program=${encodeURIComponent(activeProgram)}`],
   });
 
   const { data: contractDocuments = [] } = useQuery<any[]>({
@@ -225,18 +233,18 @@ export default function Dashboard() {
       staleCutoffYmd,
       staleLeadsCount: typeof stats?.staleLeadsCount === "number" ? stats.staleLeadsCount : staleLeads.length,
       staleLeadsTop,
-      overdueTasksCount: overdueTasks.length,
+      overdueTasksCount: serverOr(truthful?.tasksOverdue, overdueTasks.length),
       overdueTasksTop,
-      followUpsDueCount: followUpsDue.length,
+      followUpsDueCount: serverOr(truthful?.tasksFollowUpsDueToday, followUpsDue.length),
       followUpsDueTop,
-      inFlightContractsCount: inFlightContracts.length,
+      inFlightContractsCount: serverOr(truthful?.contractDocumentsInFlight, inFlightContracts.length),
       inFlightContractsTop,
       expiringSoonCount: expiringSoon.length,
       expiringSoonTop,
       expiredContractsCount: expiredContracts.length,
       expiredContractsTop,
     };
-  }, [leads, tasks, contractDocuments, contracts, stats]);
+  }, [leads, tasks, contractDocuments, contracts, stats, truthful]);
 
   const kpiData = useMemo(() => {
     // Use summary endpoint when available (1 query vs 9) — fall back to client calc
@@ -251,40 +259,50 @@ export default function Dashboard() {
     // opportunities rows the pipeline board counts (stage === 'closed') —
     // the KPI and /opportunities can no longer disagree. Revenue stays
     // ledger-derived above.
-    const closedDeals = useSummary
-      ? Number(summary.properties.closed || 0)
-      : properties.filter((p: any) => String(p.stage || "") === "closed").length;
-
-    const activeLeads = useSummary
-      ? Number(summary.leads.active || 0)
-      : typeof stats?.activeLeads === "number"
-        ? stats.activeLeads
-        : leads.filter((lead: any) =>
-            lead.status === 'new' || lead.status === 'contacted' || lead.status === 'qualified'
-          ).length;
-
-    const dealsInPipeline = contractDocuments.filter(doc => 
-      doc.status === 'draft' || doc.status === 'sent' || doc.status === 'executed'
+    // Truthful full-dataset counts first, then main's summary endpoint,
+    // then locally loaded rows.
+    const closedDeals = serverOr(
+      truthful?.opportunitiesByStage?.closed,
+      useSummary ? Number(summary.properties.closed || 0) : properties.filter((p: any) => String(p.stage || "") === "closed").length,
     );
 
+    const activeLeads = serverOr(
+      truthful?.leadsActive,
+      useSummary
+        ? Number(summary.leads.active || 0)
+        : typeof stats?.activeLeads === "number"
+          ? stats.activeLeads
+          : leads.filter((lead: any) =>
+              lead.status === 'new' || lead.status === 'contacted' || lead.status === 'qualified'
+            ).length,
+    );
+
+    const dealsInPipeline = serverOr(truthful?.contractDocumentsInFlight, contractDocuments.filter(doc =>
+      doc.status === 'draft' || doc.status === 'sent' || doc.status === 'executed'
+    ).length);
+    const dealsInPipelineCount = dealsInPipeline;
+
     // Pipeline value: use summary when available, else client-side calc
+    // over the in-flight contract documents.
     const pipelineValue = useSummary
       ? Number(summary.contracts.pipelineValue || 0)
-      : dealsInPipeline.reduce((sum: number, doc: any) => {
-      try {
-        const md = doc.mergeData
-          ? typeof doc.mergeData === "string"
-            ? JSON.parse(doc.mergeData)
-            : doc.mergeData
-          : {};
-        const fee = parseFloat(String(md?.closingData?.assignmentFee ?? md?.assignmentFee ?? doc.assignmentFee ?? "0"));
-        return sum + (Number.isFinite(fee) ? fee : 0);
-      } catch {
-        return sum;
-      }
-    }, 0);
+      : contractDocuments
+          .filter(doc => doc.status === 'draft' || doc.status === 'sent' || doc.status === 'executed')
+          .reduce((sum: number, doc: any) => {
+            try {
+              const md = doc.mergeData
+                ? typeof doc.mergeData === "string"
+                  ? JSON.parse(doc.mergeData)
+                  : doc.mergeData
+                : {};
+              const fee = parseFloat(String(md?.closingData?.assignmentFee ?? md?.assignmentFee ?? doc.assignmentFee ?? "0"));
+              return sum + (Number.isFinite(fee) ? fee : 0);
+            } catch {
+              return sum;
+            }
+          }, 0);
 
-    const totalLeads = typeof stats?.activeLeads === "number" ? stats.activeLeads : leads.length;
+    const totalLeads = serverOr(truthful?.leadsTotal, typeof stats?.activeLeads === "number" ? stats.activeLeads : leads.length);
     const conversionRate = totalLeads > 0 
       ? ((closedDeals / totalLeads) * 100).toFixed(1)
       : "0.0";
@@ -313,8 +331,8 @@ export default function Dashboard() {
       },
       {
         title: "Deals in Pipeline",
-        value: dealsInPipeline.length.toString(),
-        change: pipelineValue > 0 ? `$${pipelineValue.toLocaleString()} potential` : `${contractDocuments.length} total contracts`,
+        value: dealsInPipelineCount.toString(),
+        change: pipelineValue > 0 ? `$${pipelineValue.toLocaleString()} potential` : `${serverOr(truthful?.contractDocumentsTotal, contractDocuments.length)} total contracts`,
         trend: "neutral",
         icon: Briefcase,
         description: "",
@@ -323,7 +341,7 @@ export default function Dashboard() {
       {
         title: "Pipeline Value",
         value: pipelineValue > 0 ? `$${pipelineValue.toLocaleString()}` : "$0",
-        change: dealsInPipeline.length > 0 ? `${dealsInPipeline.length} active deals` : "No active deals",
+        change: dealsInPipelineCount > 0 ? `${dealsInPipelineCount} active deals` : "No active deals",
         trend: "up",
         icon: DollarSign,
         description: "",
@@ -339,7 +357,7 @@ export default function Dashboard() {
         href: "/analytics",
       }
     ];
-  }, [leads, properties, contracts, contractDocuments, stats, dealLedger]);
+  }, [leads, properties, contracts, contractDocuments, stats, dealLedger, truthful, summary]);
 
   const groupedActivityLogs = useMemo((): ActivityLog[] => {
     const windowMs = 15 * 60 * 1000;
@@ -419,8 +437,8 @@ export default function Dashboard() {
       <Layout>
         <MotivationalBanner />
         <div className="flex flex-col gap-2">
-          <h1 className="text-3xl font-bold tracking-tight text-foreground" data-testid="page-title">Dashboard</h1>
-          <p className="text-muted-foreground">Overview of your wholesaling operations and performance metrics.</p>
+          <h1 className="text-3xl font-bold tracking-tight text-foreground" data-testid="page-title">{garden ? "All Programs (Garden)" : programLabel(program, "dashboard")}</h1>
+          <p className="text-muted-foreground">{garden ? "Every program, one garden view." : `Overview of ${program.name} operations and performance metrics.`}</p>
         </div>
         <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-4">
           {[1, 2, 3, 4].map(i => (
@@ -445,8 +463,8 @@ export default function Dashboard() {
       <PendingDocsBanner />
       <PipelineBar />
       <div className="flex flex-col gap-2">
-        <h1 className="text-3xl font-bold tracking-tight text-foreground" data-testid="page-title">Dashboard</h1>
-        <p className="text-muted-foreground">Overview of your wholesaling operations and performance metrics.</p>
+        <h1 className="text-3xl font-bold tracking-tight text-foreground" data-testid="page-title">{garden ? "All Programs (Garden)" : programLabel(program, "dashboard")}</h1>
+        <p className="text-muted-foreground">{garden ? "Every program, one garden view." : `Overview of ${program.name} operations and performance metrics.`}</p>
       </div>
 
       <div className="flex flex-wrap items-center gap-2">
@@ -911,24 +929,24 @@ export default function Dashboard() {
           <CardContent>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div className="text-center p-4 bg-muted/30 rounded-lg min-w-0">
-                <p className="text-3xl font-bold break-words">{properties.length}</p>
+                <p className="text-3xl font-bold break-words">{serverOr(truthful?.opportunitiesTotal, properties.length)}</p>
                 <p className="text-sm text-muted-foreground">Total Properties</p>
               </div>
               <div className="text-center p-4 bg-green-500/10 rounded-lg min-w-0">
                 <p className="text-3xl font-bold text-green-600 break-words">
-                  {properties.filter((p: any) => p.status === 'active').length}
+                  {serverOr(truthful?.opportunitiesByStatus?.active, properties.filter((p: any) => p.status === 'active').length)}
                 </p>
                 <p className="text-sm text-muted-foreground">Active</p>
               </div>
               <div className="text-center p-4 bg-blue-500/10 rounded-lg min-w-0">
                 <p className="text-3xl font-bold text-blue-600 break-words">
-                  {properties.filter((p: any) => p.status === 'under_contract').length}
+                  {serverOr(truthful?.opportunitiesByStage?.under_contract, properties.filter((p: any) => p.status === 'under_contract').length)}
                 </p>
                 <p className="text-sm text-muted-foreground">Under Contract</p>
               </div>
               <div className="text-center p-4 bg-purple-500/10 rounded-lg min-w-0">
                 <p className="text-3xl font-bold text-purple-600 break-words">
-                  {properties.filter((p: any) => p.status === 'sold').length}
+                  {serverOr(truthful?.opportunitiesByStage?.sold, properties.filter((p: any) => p.status === 'sold').length)}
                 </p>
                 <p className="text-sm text-muted-foreground">Sold</p>
               </div>

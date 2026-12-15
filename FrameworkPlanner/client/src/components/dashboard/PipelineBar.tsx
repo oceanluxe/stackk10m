@@ -2,6 +2,7 @@ import { Card, CardContent } from "@/components/ui/card";
 import { useQuery } from "@tanstack/react-query";
 import { Users, Handshake, FileText, CheckCircle2, Ban } from "lucide-react";
 import { useLocation } from "wouter";
+import { useTruthfulCounts, serverOr } from "@/hooks/useTruthfulCounts";
 import { OPPORTUNITY_STAGE_GROUPS, normalizeStage } from "@shared/pipeline-stages";
 
 /**
@@ -39,10 +40,24 @@ export function PipelineBar() {
     ).length;
   };
 
+  // Gap 1 + Ticket 7: canonical stage groups (main), counted from the
+  // full-dataset truthful counts (relas) when available; locally loaded
+  // rows are only the loading/error fallback.
+  const { counts: truthful } = useTruthfulCounts();
+  const truthfulCountFor = (stages: readonly string[]): number | undefined => {
+    if (!truthful?.opportunitiesByStage) return undefined;
+    const set = new Set<string>(stages);
+    let total = 0;
+    for (const [stage, count] of Object.entries(truthful.opportunitiesByStage)) {
+      if (set.has(normalizeStage("opportunity", stage))) total += Number(count || 0);
+    }
+    return total;
+  };
+
   const groups = OPPORTUNITY_STAGE_GROUPS.map((g) => ({
     id: g.id,
     label: g.label,
-    count: countFor(g.stages),
+    count: serverOr(truthfulCountFor(g.stages), countFor(g.stages)),
     meta: GROUP_META[g.id] ?? GROUP_META.lead,
     // The deals board reads `statusIn` and matches it against a canonical stage.
     href: `/opportunities?statusIn=${g.stages.join(",")}`,

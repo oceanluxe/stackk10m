@@ -8,6 +8,8 @@ export const featureEnvVars = {
   buyer_match: "FEATURE_BUYER_MATCH",
   voice_playground: "FEATURE_VOICE_PLAYGROUND",
   public_listings: "FEATURE_PUBLIC_LISTINGS",
+  mailer: "FEATURE_MAILER",
+  ai_enrichment: "FEATURE_AI_ENRICHMENT",
 } as const;
 
 export type FeatureFlagKey = keyof typeof featureEnvVars;

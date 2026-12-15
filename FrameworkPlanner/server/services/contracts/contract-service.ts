@@ -9,6 +9,10 @@ export type MergeFieldContext = {
   contact?: any;
   company?: any;
   opportunity?: any;
+  assignor?: any;
+  assignee?: any;
+  contractor?: any;
+  referrer?: any;
   date?: Record<string, string>;
   currency?: Record<string, string>;
 };
@@ -20,8 +24,10 @@ function numberOrZero(v: any): string {
 
 function fmtCurrency(v: any): string {
   const n = parseFloat(v);
-  return Number.isFinite(n) ? `$${n.toLocaleString("en-US", { minimumFractionDigits: 2 })}` : "$0.00";
+  return Number.isFinite(n) ? `$${n.toLocaleString("en-US", { minimumFractionDigits: 2 })}` : "";
 }
+function dateStr(v:any):string{ if(!v) return ""; const d=new Date(v); return Number.isFinite(d.getTime())?d.toISOString().split("T")[0]:""; }
+function party(p:any){ return { name:p?.name||p?.fullName||"", company:p?.company||"", email:p?.email||"", phone:p?.phone||"", address:p?.address||"" }; }
 
 export function buildMergeData(ctx: MergeFieldContext): Record<string, any> {
   const now = new Date();
@@ -38,11 +44,15 @@ export function buildMergeData(ctx: MergeFieldContext): Record<string, any> {
   const property = ctx.property || {};
   const lead = ctx.lead || {};
   const company = ctx.company || {};
+  const opp = ctx.opportunity || property || {};
+  // Assignment parties: assignor = original buyer (us), assignee = end buyer, seller = reference only.
+  const assignor = party(ctx.assignor || company || {});
+  const assignee = party(ctx.assignee || buyer || {});
 
   return {
     seller: {
-      name: seller.name || seller.fullName || contact.name || "",
-      address: seller.address || contact.address || "",
+      name: seller.name || seller.fullName || property.ownerName || lead.ownerName || contact.name || "",
+      address: seller.address || property.ownerMailingAddress || lead.ownerMailingAddress || contact.address || "",
       email: seller.email || contact.email || "",
       phone: seller.phone || contact.phone || "",
     },
@@ -59,11 +69,11 @@ export function buildMergeData(ctx: MergeFieldContext): Record<string, any> {
       zip: property.zipCode || lead.zipCode || "",
     },
     contract: {
-      purchasePrice: fmtCurrency(property.price || property.arv || property.soldPrice || ""),
-      earnestMoney: fmtCurrency(property.arv ? property.arv * 0.01 : ""),
-      closingDate: property.soldDate ? new Date(property.soldDate).toISOString().split("T")[0] : "",
-      inspectionDeadline: "",
-      assignmentFee: fmtCurrency(""),
+      purchasePrice: fmtCurrency(opp.offerPrice || opp.mao || property.price || ""),
+      earnestMoney: fmtCurrency(opp.earnestMoney || ""),
+      closingDate: dateStr(opp.closingDate),
+      inspectionDeadline: dateStr(opp.inspectionDeadline),
+      assignmentFee: fmtCurrency(opp.assignmentFee ?? 10000),
       paymentMethod: "Wire Transfer",
       commissionRate: "3%",
       commissionBasis: "gross sale price",
@@ -72,16 +82,16 @@ export function buildMergeData(ctx: MergeFieldContext): Record<string, any> {
       endDate: "",
     },
     offer: {
-      amount: fmtCurrency(property.price || property.arv || ""),
-      earnestMoney: fmtCurrency(property.arv ? property.arv * 0.01 : ""),
-      closingDate: property.soldDate ? new Date(property.soldDate).toISOString().split("T")[0] : "",
+      amount: fmtCurrency(opp.offerPrice || opp.mao || property.price || ""),
+      earnestMoney: fmtCurrency(opp.earnestMoney || ""),
+      closingDate: dateStr(opp.closingDate),
     },
-    assignor: buyer,
-    assignee: buyer,
-    party1: buyer,
-    party2: buyer,
-    contractor: buyer,
-    referrer: buyer,
+    assignor,
+    assignee,
+    party1: assignor,
+    party2: assignee,
+    contractor: party(ctx.contractor || {}),
+    referrer: party(ctx.referrer || {}),
     company: {
       name: company.name || "",
       address: company.address || "",

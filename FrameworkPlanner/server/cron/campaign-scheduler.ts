@@ -155,7 +155,9 @@ export function startCampaignScheduler(intervalMs = 60_000) {
         let providerId: string | null = null;
         let error: string | null = null;
 
-        const gate = channel === "sms" || channel === "email"
+        const gate = channel === "mail"
+          ? { allowed: true as const }
+          : channel === "sms" || channel === "email"
           ? evaluateCampaignRecipient(channel, {
               ownerPhone: r.owner_phone,
               ownerEmail: r.owner_email,
@@ -192,6 +194,13 @@ export function startCampaignScheduler(intervalMs = 60_000) {
             deliveryStatus = "failed";
             error = String(e?.message || e);
           }
+        } else if (channel === "mail") {
+          // Slice 5 Mailer: manual send only. Queue for a human; never sends.
+          deliveryStatus = "queued";
+          error = "Manual send only — awaiting human mailing";
+        } else {
+          deliveryStatus = "failed";
+          error = `Unknown channel: ${channel}`;
         }
 
         const sentAt = deliveryStatus === "sent" ? new Date() : null;

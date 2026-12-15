@@ -2,6 +2,7 @@ import { storage } from "../../storage.js";
 import type { Lead, Property, SkipTraceJob, SkipTraceResult, LeadScoreSnapshot } from "../../shared-schema.js";
 import { getSkipTraceProvider, resolveJobSkipTraceProvider, normalizeProviderName, isPaidSkipTraceProvider, type SkipTraceOutput } from "./provider.js";
 import { computeLeadScore } from "../leadScoring/engine.js";
+import { deriveRelasInput } from "../leadScoring/derive.js";
 import { getPublicResearchRunner, type PublicResearchRunner } from "./publicResearch/runner.js";
 import { validatePhones, isValidationEnabled } from "./validation.js";
 import { checkSpendAllowed, estimatePaidLookupCostCents } from "./spend.js";
@@ -22,12 +23,6 @@ class HttpError extends Error {
 
 function skipTraceCacheKey(input: { ownerName: string; address: string; city: string; state: string; zipCode: string }) {
   return `${input.ownerName}|${input.address}|${input.city}|${input.state}|${input.zipCode}`.trim().toLowerCase();
-}
-
-function toFiniteInt(v: unknown): number | null {
-  const n = typeof v === "number" ? v : typeof v === "string" ? Number(v) : NaN;
-  if (!Number.isFinite(n)) return null;
-  return Math.trunc(n);
 }
 
 function clamp(n: number, min: number, max: number) {
@@ -221,16 +216,16 @@ async function persistLeadScoreSnapshot(input: {
   const hasEmail =
     Boolean(String(leadAny?.ownerEmail || "").trim()) ||
     (input.providerResult ? safeParseJsonArrayCount((input.providerResult as any).emailsJson) > 0 : false);
-  const motivationScore = toFiniteInt(leadAny?.relasScore);
-  const nextTouchAt = leadAny?.nextTouchAt ?? null;
-
+  // RELAS wiring: derive factors from the record itself. The stored
+  // relasScore is the OUTPUT of scoring, never an input (the old code
+  // fed it back in as "motivation").
+  const derived = deriveRelasInput(leadAny || {});
   const r = computeLeadScore(
     {
-      motivationScore,
+      ...derived.input,
       tags,
       hasPhone,
       hasEmail,
-      nextTouchAt,
     },
     {},
   );

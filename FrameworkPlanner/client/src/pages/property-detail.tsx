@@ -13,6 +13,8 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Textarea } from "@/components/ui/textarea";
 import { Checkbox } from "@/components/ui/checkbox";
 import { DealCalculator, type DealCalculatorValues } from "@/components/deals/DealCalculator";
+import { useActiveProgramConfig } from "@/lib/programConfig";
+import { CustomFields } from "@/components/crm/CustomFields";
 import { CommissionCalculator } from "@/components/deals/CommissionCalculator";
 import { EntityTasksWidget } from "@/components/tasks/EntityTasksWidget";
 import { SkipTraceJobPanel } from "@/components/skipTrace/SkipTraceJobPanel";
@@ -131,13 +133,15 @@ function photoUploadErrorTitle(e: any) {
   const status = Number(e?.status);
   const msg = String(e?.message || "");
   if (status === 503 || msg.includes("storage is not configured")) {
-    return "Photo storage isn't configured on the server yet — add PROPERTY_PHOTOS_BUCKET and PROPERTY_PHOTOS_REGION to the environment (Settings → System).";
+    return "Photo storage error on the server — uploads fall back to database storage, so check Settings → System provider readiness (photoStorage) if this persists.";
   }
+  if (status === 422) return msg || "That photo format is not supported (JPEG, PNG, WebP, GIF, HEIC, AVIF).";
   if (status === 413) return "Upload too large — photos were auto-compressed; please try again with fewer photos.";
   return msg || "Upload failed";
 }
 
 export default function PropertyDetail() {
+  const { program: activeProgramConfig } = useActiveProgramConfig();
   const [, params] = useRoute("/opportunities/:id");
   const [, setLocation] = useLocation();
   const queryClient = useQueryClient();
@@ -1423,34 +1427,49 @@ export default function PropertyDetail() {
               <CardHeader className="pb-2">
                 <CardTitle className="flex items-center justify-between">
                   <span>RELAS Score</span>
-                  <Badge className="bg-accent hover:bg-accent/90 text-xl px-3 py-1">{lead?.relasScore ?? "—"}</Badge>
+                  <Badge className="bg-accent hover:bg-accent/90 text-xl px-3 py-1">{property?.relasScore ?? lead?.relasScore ?? "—"}</Badge>
                 </CardTitle>
               </CardHeader>
               <CardContent>
-                <p className="text-sm text-muted-foreground mb-4">
-                  This lead shows <strong className="text-accent-foreground">Motivation</strong> based on key factors.
-                </p>
-                <div className="space-y-3">
-                  <div className="flex items-center justify-between text-sm">
-                    <span className="flex items-center gap-2"><CheckCircle2 className="h-4 w-4 text-accent" /> Vacant Property</span>
-                    <span className="font-medium">+25</span>
-                  </div>
-                  <div className="flex items-center justify-between text-sm">
-                    <span className="flex items-center gap-2"><CheckCircle2 className="h-4 w-4 text-accent" /> Out of State Owner</span>
-                    <span className="font-medium">+20</span>
-                  </div>
-                  <div className="flex items-center justify-between text-sm">
-                    <span className="flex items-center gap-2"><CheckCircle2 className="h-4 w-4 text-accent" /> Tax Delinquent</span>
-                    <span className="font-medium">+30</span>
-                  </div>
-                  <div className="flex items-center justify-between text-sm">
-                    <span className="flex items-center gap-2"><CheckCircle2 className="h-4 w-4 text-accent" /> Quick Sale Requested</span>
-                    <span className="font-medium">+17</span>
-                  </div>
-                </div>
+                {(() => {
+                  const reasons = (Array.isArray(property?.relasReasons) ? property.relasReasons
+                    : Array.isArray(lead?.relasReasons) ? lead.relasReasons : []) as any[];
+                  const confidence = property?.relasConfidence ?? lead?.relasConfidence;
+                  if (!reasons.length) {
+                    return <p className="text-sm text-muted-foreground">No RELAS factors on file yet — score shows as no data until owner/distress data is recorded.</p>;
+                  }
+                  return (
+                    <div className="space-y-3">
+                      {reasons.map((r: any, i: number) => (
+                        <div key={r.key || i} className="flex items-center justify-between text-sm">
+                          <span className="flex items-center gap-2"><CheckCircle2 className="h-4 w-4 text-accent" /> {r.label}</span>
+                          <span className="font-medium">{r.points > 0 ? `+${r.points}` : ""}</span>
+                        </div>
+                      ))}
+                      {confidence != null && (
+                        <p className="text-xs text-muted-foreground">Confidence {Math.round(Number(confidence) * 100)}% of factors known</p>
+                      )}
+                    </div>
+                  );
+                })()}
               </CardContent>
             </Card>
 
+            <Card><CardHeader><CardTitle className="text-lg">Program fields</CardTitle></CardHeader>
+              <CardContent><CustomFields defs={activeProgramConfig.customFields} entity="opportunity" values={(property as any)?.customFields} /></CardContent></Card>
+            {(property as any)?.asset && (
+              <Card><CardHeader><CardTitle>{activeProgramConfig.labels?.asset || "Asset"}</CardTitle></CardHeader>
+              <CardContent>
+                <div className="text-sm font-medium">{(property as any).asset.label}</div>
+                <div className="text-sm text-muted-foreground">
+                  {[(property as any).asset.attributes?.beds ? `${(property as any).asset.attributes.beds} bd` : null,
+                    (property as any).asset.attributes?.baths ? `${(property as any).asset.attributes.baths} ba` : null,
+                    (property as any).asset.attributes?.sqft ? `${(property as any).asset.attributes.sqft} sqft` : null,
+                    (property as any).asset.attributes?.yearBuilt ? `built ${(property as any).asset.attributes.yearBuilt}` : null,
+                    (property as any).asset.attributes?.condition || null].filter(Boolean).join(" · ") || "No asset attributes recorded"}
+                </div>
+              </CardContent></Card>
+            )}
             <Card>
               <CardHeader>
                 <CardTitle className="text-lg">Actions</CardTitle>

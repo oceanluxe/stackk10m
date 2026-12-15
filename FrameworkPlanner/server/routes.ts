@@ -143,16 +143,30 @@ const packageJson: any = (() => {
     return {};
   }
 })();
-import { mergeTemplate } from "./services/esign/merge.js";
+import { mergeTemplate, contractPreviewText, unresolvedMergeFields, UnresolvedMergeFieldsError } from "./services/esign/merge.js";
 import { generateSignedPdfBase64 } from "./services/esign/pdf.js";
 import { buildMergeData, applyTemplateToContract, validateContractForSend } from "./services/contracts/contract-service.js";
+import { searchOpportunities, dedupeFollowUpsDryRun, truthfulCounts } from "./services/queue/daily-queue.js";
+import { pipelineValue } from "./services/deals/deal-math.js";
+import { applyVerifiedProposals, missingEnrichmentFields } from "./services/enrichment/enrichment.js";
+import { createProposal, getProposal, listProposals, markProposalReviewed, normalizeProposalInput, toApplyProposal, isMissingProposalsTable, ProposalValidationError } from "./services/enrichment/proposals.js";
+import { getResearchRunner, runResearch } from "./services/enrichment/research-runner.js";
+import { queueMailer, mailerSteps } from "./services/mailer/mailer.js";
+import { generateOfferLetterPdf } from "./services/mailer/offer-letter.js";
+import { createMailerEnrollment, getMailerEnrollment, getMailerPdfBase64, listMailerEnrollments, markMailerEnrollment } from "./services/mailer/mailer-store.js";
+import { resolveTenant, saveTenantConfig } from "./services/tenant/tenant-store.js";
+import { listPrograms, getProgram, saveProgram, cloneProgram, wizardImport } from "./services/programs/programs.js";
+import { opportunityAssetToLegacyShape, universalOpportunitiesEnabled, validateAssetInput, validateOpportunityInput } from "../shared/opportunity-asset.js";
+import { applyBackfillPlan, createAsset, createUniversalOpportunity, getUniversalOpportunity, listAssets, listUniversalOpportunities, planBackfillFromDb, updateAsset, updateUniversalOpportunity } from "./services/opportunities/universal-store.js";
+import { SEED_PROGRAMS, WIZARD_STEPS, PROGRAM_BUILD_FORBIDDEN, ALL_PROGRAMS, canBuildPrograms, canUseGardenView, isGardenScope, moduleEnabledForProgram, programFeaturesForTier, scopeByProgram, seedProgram, validateCustomFieldValues, validateProgramConfig } from "../shared/programs.js";
+import { FEATURE_LABELS, INTERNAL_ONLY_FEATURES, activationProgress, setActivationStep, tenantFeatureForApiPath, validateBranding } from "../shared/tenant.js";
 import { sendContractSigningEmail, sendContractReminderEmail } from "./services/contracts/email.js";
 import { startContractReminderWorker } from "./cron/contract-reminders.js";
-import { getPropertyPhotoSignedUrl, getPropertyPhotoContent, uploadPropertyPhoto, isPropertyPhotoStorageConfigured } from "./media/propertyPhotos.js";
+import { getPropertyPhotoSignedUrl, getPropertyPhotoContent, uploadPropertyPhoto, propertyPhotoStorageHealth } from "./media/propertyPhotos.js";
 import Stripe from "stripe";
 import { getDocumentContent, getDocumentSignedUrl, isDocumentVaultConfigured, makeDocumentStorageKey, sha256Hex, uploadDocumentObject } from "./media/documentVault.js";
 import { registerMediaRoutes } from "./media/media-routes.js";
-import { detectMimeFromMagic, maxMediaUploadBytes, maxImageUploadBytes, maxVideoUploadBytes, probeImageDimensions, validateMediaFile } from "./media/mime-guard.js";
+import { detectMimeFromMagic, maxMediaUploadBytes, maxImageUploadBytes, maxVideoUploadBytes, probeImageDimensions, validateMediaFile, validatePropertyPhotoFile, PROPERTY_PHOTO_MIME_TYPES } from "./media/mime-guard.js";
 import { getMediaAssetById, assertMediaTeam, attachMedia, setMediaDeliveryMode, listMediaByAttachments } from "./media/mediaVault.js";
 import { planMessageDelivery, linkFallbackText } from "./media/mms-plan.js";
 import { makeMediaShareUrl } from "./media/share-token.js";
@@ -566,6 +580,63 @@ async function requireActiveTeam(req: any, res: any, input?: { minRole?: "viewer
   }
   return { user, membership, teamId };
 }
+
+// Program building (create/clone/edit config) is admins/super-admins only
+// (Benji, Dec 13, 2026). Server is source of truth; clean 403 otherwise.
+// Regular members keep program switching and wizard import into existing
+// programs. A global admin/super-admin may build even without a team.
+async function requireProgramBuilder(req: any, res: any) {
+  const user = await requireAuth(req, res);
+  if (!user) return null;
+  const teamId = await getOrInitActiveTeamId(req, user.id);
+  let membership: any = null;
+  if (teamId && !user.isSuperAdmin) {
+    membership = await storage.getTeamMemberByTeamAndUser(teamId, user.id);
+    if (membership && String(membership.status || "").toLowerCase() !== "active") membership = null;
+  }
+  if (!canBuildPrograms(user, membership?.role)) {
+    res.status(403).json({ message: PROGRAM_BUILD_FORBIDDEN });
+    return null;
+  }
+  return { user, membership, teamId };
+}
+// Phase A: resolve ?program= scope. "all" = internal-only garden view;
+// external tenants get 403, never an aggregate. Absent = unscoped (legacy).
+async function resolveProgramScope(req:any, res:any, user:any): Promise<{program:string|null;garden:boolean;tier:string}|null> {
+  const raw = typeof req.query?.program === "string" ? req.query.program.trim() : "";
+  const teamId = await getOrInitActiveTeamId(req, user.id);
+  const { config } = await resolveTenant(teamId);
+  if (isGardenScope(raw)) {
+    if (!canUseGardenView(config.tier)) {
+      res.status(403).json({ code:"GARDEN_INTERNAL_ONLY", message:"All-programs view is internal only" });
+      return null;
+    }
+    return { program: ALL_PROGRAMS, garden:true, tier:config.tier };
+  }
+  return { program: raw || null, garden:false, tier:config.tier };
+}
+async function requireProgramModule(req:any, res:any, user:any, module:any): Promise<boolean> {
+  const raw = typeof req.query?.program === "string" ? req.query.program.trim()
+    : typeof req.body?.programSlug === "string" ? req.body.programSlug.trim() : "";
+  if (!raw || isGardenScope(raw)) return true;
+  const teamId = await getOrInitActiveTeamId(req, user.id);
+  const { config } = await resolveTenant(teamId);
+  const program = await getProgram(raw, teamId);
+  if (program && !moduleEnabledForProgram(program, config.tier, module)) {
+    res.status(403).json({ code:"MODULE_NOT_IN_PROGRAM", module, program:raw,
+      message:`${module} module is not enabled for program ${raw}` });
+    return false;
+  }
+  return true;
+}
+async function validateRecordCustomFields(req:any, user:any, entity:"lead"|"opportunity", programSlug:string, values:any, res:any): Promise<any|null|undefined> {
+  if (values === undefined) return undefined;
+  const teamId = await getOrInitActiveTeamId(req, user.id);
+  const program = await getProgram(programSlug || "wholesaling", teamId);
+  const checked = validateCustomFieldValues(program?.customFields || [], entity, values);
+  if (!checked.ok) { res.status(422).json({ message:(checked as any).error }); return null; }
+  return checked.values;
+}
 function makeInviteCode() {
   return crypto.randomBytes(6).toString("hex");
 }
@@ -809,6 +880,21 @@ function checkInquiryRateLimit(ip: string): boolean {
   inquiryRateLimiter.set(ip, valid);
   return true;
 }
+// Gap 6: strict merge failures surface cleanly (422 + field list), never a
+// raw 500 or a document with {{placeholders}} left in it.
+function mergeFieldsErrorResponse(res: any, error: any): boolean {
+  if (error instanceof UnresolvedMergeFieldsError) {
+    res.status(422).json({
+      code: "UNRESOLVED_MERGE_FIELDS", fields: error.fields,
+      message: `Missing contract fields: ${error.fields.join(", ")}. Fill them in before exporting or sending.`,
+    });
+    return true;
+  }
+  return false;
+}
+function parseMergeData(doc: any): any {
+  try { return doc?.mergeData ? JSON.parse(String(doc.mergeData)) : {}; } catch { return {}; }
+}
 export async function registerRoutes(
   app: Express,
   opts?: { mode?: "server" | "serverless" },
@@ -831,6 +917,9 @@ export async function registerRoutes(
         "image/png",
         "image/gif",
         "image/webp",
+        "image/heic",
+        "image/heif",
+        "image/avif",
       ]);
       if (allowed.has(file.mimetype)) {
         cb(null, true);
@@ -859,6 +948,25 @@ export async function registerRoutes(
     }
   });
   app.use("/api/v1/telecom/webhooks/telnyx", createTelnyxWebhookRouter());
+  // Gap 5: tenant tier guard. External ($50) tenants do not get dialer / RVM /
+  // skip-trace APIs; internal tenants get everything. Unauthenticated requests
+  // fall through to each route's own auth. Webhooks are not tier-gated.
+  app.use("/api", async (req, res, next) => {
+    try {
+      const feature = tenantFeatureForApiPath(String(req.originalUrl || req.url || ""));
+      if (!feature) return next();
+      const userId = typeof req.session?.userId === "number" ? req.session.userId : null;
+      if (!userId) return next();
+      const teamId = await getOrInitActiveTeamId(req, userId);
+      const { config } = await resolveTenant(teamId);
+      if (config.features[feature] === true) return next();
+      return res.status(403).json({
+        code: "FEATURE_NOT_IN_TIER", feature, tier: config.tier,
+        message: `${FEATURE_LABELS[feature] || feature} is not included in the ${config.tier} plan.`,
+        action: "This feature is internal-only. Contact support about plan options.",
+      });
+    } catch { return next(); }
+  });
   reg("get", "/api/crm/fields"); app.get("/api/crm/fields", async (req, res) => {
     const user = await requireAuth(req, res);
     if (!user) return;
@@ -3737,6 +3845,7 @@ export async function registerRoutes(
     try {
       const user = await requireAuth(req, res);
       if (!user) return;
+      const scope = await resolveProgramScope(req, res, user); if (!scope) return;
       const cutoff = new Date();
       cutoff.setHours(0, 0, 0, 0);
       cutoff.setDate(cutoff.getDate() - 14);
@@ -3746,16 +3855,26 @@ export async function registerRoutes(
           count(*) filter (where last_touch_at is null or last_touch_at < ${cutoff.toISOString()})::int as stale
         from leads
         where archived_at is null and status not in ('dead','voided','closed')
+          and (${scope.program}::text is null or ${scope.garden} or coalesce(program_slug,'wholesaling') = ${scope.program})
       `);
       const staleTop = await db.execute(sql`
         select id, address, city, state, last_touch_at as "lastTouchAt"
         from leads
         where archived_at is null and status not in ('dead','voided','closed')
+          and (${scope.program}::text is null or ${scope.garden} or coalesce(program_slug,'wholesaling') = ${scope.program})
           and (last_touch_at is null or last_touch_at < ${cutoff.toISOString()})
         order by last_touch_at asc nulls first
         limit 5
       `);
+      let byProgram:any[] = [];
+      if (scope.garden) {
+        try { const bp:any = await db.execute(sql`
+          select coalesce(program_slug,'wholesaling') as program, count(*)::int as leads
+          from leads where archived_at is null group by 1 order by 2 desc`);
+          byProgram = bp.rows || []; } catch {}
+      }
       res.json({
+        program: scope.program, garden: scope.garden, byProgram,
         activeLeads: Number(leadCount.rows?.[0]?.active || 0),
         staleLeadsCount: Number(leadCount.rows?.[0]?.stale || 0),
         staleLeadsTop: staleTop.rows || [],
@@ -3849,7 +3968,9 @@ export async function registerRoutes(
         const d = new Date(nextFollowUpToRaw);
         if (!Number.isNaN(d.getTime())) nextFollowUpTo = d;
       }
+      const leadScope = await resolveProgramScope(req, res, user); if (!leadScope) return;
       const { items, total } = await storage.listLeads({
+        programSlug: leadScope.garden ? undefined : (leadScope.program || undefined),
         q,
         status,
         statusIn,
@@ -5520,8 +5641,9 @@ export async function registerRoutes(
       const user = await requireAuth(req, res);
       if (!user) return;
       if (!(await isFeatureEnabled(user.id, "campaigns", isFeatureBypassUser(user)))) return res.status(404).json({ message: "Not found" });
+      const scope = await resolveProgramScope(req, res, user); if (!scope) return;
       const rows = await storage.getCampaigns(user.id);
-      res.json(rows);
+      res.json(scopeByProgram(rows as any, scope.program));
     } catch (error: any) {
       res.status(500).json({ message: error.message });
     }
@@ -5531,10 +5653,10 @@ export async function registerRoutes(
       const user = await requireAuth(req, res);
       if (!user) return;
       if (!(await isFeatureEnabled(user.id, "campaigns", isFeatureBypassUser(user)))) return res.status(404).json({ message: "Not found" });
-      const schema = z.object({ name: z.string().trim().min(1).max(120) });
+      const schema = z.object({ name: z.string().trim().min(1).max(120), programSlug: z.string().trim().max(60).optional() });
       const payload = schema.parse(req.body || {});
       // New campaigns start as "draft": build -> activate (M20 SMS gate) -> scheduler executes.
-      const row = await storage.createCampaign({ userId: user.id, name: payload.name, status: "draft" } as any);
+      const row = await storage.createCampaign({ userId: user.id, name: payload.name, status: "draft", programSlug: payload.programSlug || "wholesaling" } as any);
       res.status(201).json(row);
     } catch (error: any) {
       res.status(400).json({ message: error.message });
@@ -6184,6 +6306,7 @@ export async function registerRoutes(
       const user = await requireAuth(req, res);
       if (!user) return;
       if (!(await isFeatureEnabled(user.id, "field_mode", isFeatureBypassUser(user)))) return res.status(404).json({ message: "Not found" });
+      if (!(await requireProgramModule(req, res, user, "field_capture"))) return;
       const schema = z.object({
         actions: z.array(
           z.object({
@@ -6271,6 +6394,8 @@ export async function registerRoutes(
       const user = await requireAuth(req, res);
       if (!user) return;
       const validated = insertLeadSchema.parse(req.body) as InsertLead;
+      const cfValues = await validateRecordCustomFields(req, user, "lead", (validated as any).programSlug, (validated as any).customFields, res);
+      if (cfValues === null) return; if (cfValues !== undefined) (validated as any).customFields = cfValues;
       const source = String((validated as any).source || "").trim();
       if (!source || source === "__custom__") {
         return res.status(400).json({ message: "Lead source is required" });
@@ -6333,6 +6458,8 @@ export async function registerRoutes(
       const user = await requireAuth(req, res);
       if (!user) return;
       const partial = insertLeadSchema.partial().parse(req.body) as Partial<InsertLead>;
+      const cfValues = await validateRecordCustomFields(req, user, "lead", (partial as any).programSlug, (partial as any).customFields, res);
+      if (cfValues === null) return; if (cfValues !== undefined) (partial as any).customFields = cfValues;
       const id = parseInt(req.params.id);
       const assignedTo = (partial as any).assignedTo;
       if (typeof assignedTo === "number") {
@@ -6540,7 +6667,22 @@ export async function registerRoutes(
       const { limit, offset } = parseLimitOffset(req.query);
       const assignedToRaw = typeof req.query?.assignedTo === "string" ? req.query.assignedTo : "";
       const assignedTo = assignedToRaw ? parseInt(assignedToRaw, 10) : undefined;
-      const allProperties = await storage.getProperties(limit, offset, assignedTo);
+      const q = typeof req.query?.q === "string" ? req.query.q.trim() : "";
+      // Search must find by address / O-id across the full set, not just page 1.
+      const oppScope = await resolveProgramScope(req, res, user); if (!oppScope) return;
+      const program = oppScope.garden ? "" : (oppScope.program || "");
+      // Phase B cutover flag (default off = legacy properties, unchanged).
+      if (universalOpportunitiesEnabled(process.env)) {
+        const universal = await listUniversalOpportunities(program || null, oppScope.garden, limit || 50, offset);
+        const shaped = await Promise.all(universal.map(async (o:any) => {
+          const detail = await getUniversalOpportunity(o.id);
+          return opportunityAssetToLegacyShape(o, detail?.assets?.[0] || null);
+        }));
+        return res.json(shaped);
+      }
+      const fetched = (q || program) ? await storage.getProperties(undefined, 0, assignedTo) : await storage.getProperties(limit, offset, assignedTo);
+      const scoped = program ? scopeByProgram(fetched || [], program) : (fetched || []);
+      const allProperties = q ? searchOpportunities(scoped, q).slice(offset, offset + (limit || 50)) : (program ? scoped.slice(offset, offset + (limit || 50)) : fetched);
       res.json(
         (allProperties || []).map((p: any) => ({
           ...p,
@@ -6555,11 +6697,466 @@ export async function registerRoutes(
       res.status(500).json({ message: error.message });
     }
   });
+
+  // Slice 3: single-source truthful counts (TEST excluded) + pipeline value from MAO
+  reg("get", "/api/metrics/truthful-counts"); app.get("/api/metrics/truthful-counts", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res); if (!user) return;
+      // Optional task scope so the Tasks page badges count the same assignee
+      // slice its list shows; omitted = every task (dashboard/contracts).
+      const assignedRaw = typeof req.query?.assignedToUserId === "string" ? parseInt(req.query.assignedToUserId, 10) : NaN;
+      const assignedToUserId = Number.isFinite(assignedRaw) && assignedRaw > 0 ? assignedRaw : null;
+      const [opps, leadRows, taskRows, contractRows, contractDocRows, campaignRows] = await Promise.all([
+        storage.getProperties(undefined, 0),
+        db.execute(sql`SELECT id,status,address,owner_name AS "ownerName",source,archived_at AS "archivedAt" FROM leads`).catch(()=>({rows:[]})),
+        assignedToUserId
+          ? db.execute(sql`SELECT id,title,type,status,due_at AS "dueAt",completed_at AS "completedAt",related_entity_type AS "relatedEntityType",related_entity_id AS "relatedEntityId",created_at AS "createdAt" FROM tasks WHERE assigned_to_user_id = ${assignedToUserId}`)
+          : db.execute(sql`SELECT id,title,type,status,due_at AS "dueAt",completed_at AS "completedAt",related_entity_type AS "relatedEntityType",related_entity_id AS "relatedEntityId",created_at AS "createdAt" FROM tasks`),
+        db.execute(sql`SELECT id, COALESCE(title,'') AS title, status, archived_at AS "archivedAt" FROM contracts`).catch(()=>({rows:[]})),
+        db.execute(sql`SELECT id,title,status FROM contract_documents`).catch(()=>({rows:[]})),
+        db.execute(sql`SELECT id,name,status FROM campaigns`).catch(()=>({rows:[]})),
+      ]);
+      const counts = truthfulCounts({ leads:(leadRows as any).rows||[], opportunities: opps as any, tasks: (taskRows as any).rows||[], contracts:(contractRows as any).rows||[], contractDocuments:(contractDocRows as any).rows||[], campaigns:(campaignRows as any).rows||[] });
+      res.json({ ...counts, pipelineValue: pipelineValue(opps as any), taskScopeAssignedToUserId: assignedToUserId, followUpDedupeDryRun: dedupeFollowUpsDryRun((taskRows as any).rows||[]) });
+    } catch (error:any) { res.status(500).json({ message: error.message }); }
+  });
+  // Slice 4: apply human-verified AI enrichment proposals; rescore happens in storage write
+  reg("post", "/api/opportunities/:id/enrichment/apply"); app.post("/api/opportunities/:id/enrichment/apply", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res); if (!user) return;
+      const id = parseInt(req.params.id, 10);
+      const opp:any = await storage.getPropertyById(id);
+      if (!opp) return res.status(404).json({ message: "Opportunity not found" });
+      const proposals = Array.isArray(req.body?.proposals) ? req.body.proposals : [];
+      const patch = applyVerifiedProposals(opp, proposals);
+      if (!Object.keys(patch).length) return res.status(422).json({ message: "No verified proposals to apply", missing: missingEnrichmentFields(opp) });
+      const updated = await storage.updateProperty(id, patch as any);
+      res.json({ property: updated, applied: Object.keys(patch), missing: missingEnrichmentFields(updated as any) });
+    } catch (error:any) { res.status(422).json({ message: error.message }); }
+  });
+  // Gap 3: enrichment proposal persistence + review queue. Proposals are
+  // evidence-backed and pending until a human verifies; verify applies via
+  // applyVerifiedProposals -> storage update -> RELAS rescore.
+  const proposalError = (res:any, error:any) => {
+    if (error instanceof ProposalValidationError) return res.status(422).json({ message: error.message, errors: error.errors });
+    if (isMissingProposalsTable(error)) return res.status(503).json({ message: "Enrichment proposals table missing — apply migration 0112_enrichment_proposals.sql" });
+    return res.status(500).json({ message: error.message });
+  };
+  const loadProposalEntity = async (entityType:string, entityId:number) =>
+    entityType === "opportunity" ? storage.getPropertyById(entityId) : storage.getLeadById(entityId);
+
+  reg("get", "/api/enrichment/proposals"); app.get("/api/enrichment/proposals", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res); if (!user) return;
+      const statusRaw = String(req.query?.status || "pending").toLowerCase();
+      const status = ["pending","verified","rejected","all"].includes(statusRaw) ? statusRaw as any : "pending";
+      const entityTypeRaw = String(req.query?.entityType || "").toLowerCase();
+      const entityIdRaw = parseInt(String(req.query?.entityId || ""), 10);
+      const proposals = await listProposals({
+        status,
+        entityType: entityTypeRaw === "opportunity" || entityTypeRaw === "lead" ? entityTypeRaw : undefined,
+        entityId: Number.isFinite(entityIdRaw) && entityIdRaw > 0 ? entityIdRaw : undefined,
+        limit: parseInt(String(req.query?.limit || "100"), 10) || 100,
+      });
+      res.json({ proposals, count: proposals.length });
+    } catch (error:any) { proposalError(res, error); }
+  });
+  reg("post", "/api/enrichment/proposals"); app.post("/api/enrichment/proposals", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res); if (!user) return;
+      const items = Array.isArray(req.body?.proposals) ? req.body.proposals : [req.body];
+      if (!items.length || items.length > 50) return res.status(422).json({ message: "Provide 1-50 proposals" });
+      // Validate everything (incl. entity existence) before writing any.
+      const inputs = [];
+      for (const item of items) {
+        const input = normalizeProposalInput(item);
+        const entity:any = await loadProposalEntity(input.entityType, input.entityId);
+        if (!entity) return res.status(404).json({ message: `${input.entityType} ${input.entityId} not found` });
+        if (input.currentValue == null) {
+          const current = entity[input.field];
+          input.currentValue = current == null || current === "" ? null : String(current);
+        }
+        inputs.push(input);
+      }
+      const results = [];
+      for (const input of inputs) results.push(await createProposal(input));
+      res.status(201).json({
+        proposals: results.map(r => r.proposal),
+        created: results.filter(r => r.created).length,
+        deduped: results.filter(r => !r.created).length,
+      });
+    } catch (error:any) { proposalError(res, error); }
+  });
+  reg("post", "/api/enrichment/proposals/:id/verify"); app.post("/api/enrichment/proposals/:id/verify", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res); if (!user) return;
+      const id = parseInt(req.params.id, 10);
+      const proposal = await getProposal(id);
+      if (!proposal) return res.status(404).json({ message: "Proposal not found" });
+      if (proposal.status !== "pending") return res.status(409).json({ message: `Proposal already ${proposal.status}` });
+      const entity:any = await loadProposalEntity(proposal.entityType, proposal.entityId);
+      if (!entity) return res.status(404).json({ message: `${proposal.entityType} ${proposal.entityId} not found` });
+      // Existing apply path: verified-only, AI-sourced provenance, rescore in storage write.
+      const patch = applyVerifiedProposals(entity, [{ ...toApplyProposal(proposal), status: "verified" }]);
+      const updated:any = proposal.entityType === "opportunity"
+        ? await storage.updateProperty(proposal.entityId, patch as any)
+        : await storage.updateLead(proposal.entityId, patch as any);
+      const reviewed = await markProposalReviewed(id, "verified", user.id, req.body?.note ? String(req.body.note) : null);
+      res.json({
+        proposal: reviewed || { ...proposal, status: "verified" },
+        applied: Object.keys(patch),
+        entity: updated,
+        relasScore: updated?.relasScore ?? null,
+        missing: missingEnrichmentFields(updated || {}),
+      });
+    } catch (error:any) { proposalError(res, error); }
+  });
+  reg("post", "/api/enrichment/proposals/:id/reject"); app.post("/api/enrichment/proposals/:id/reject", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res); if (!user) return;
+      const id = parseInt(req.params.id, 10);
+      const proposal = await getProposal(id);
+      if (!proposal) return res.status(404).json({ message: "Proposal not found" });
+      if (proposal.status !== "pending") return res.status(409).json({ message: `Proposal already ${proposal.status}` });
+      const reviewed = await markProposalReviewed(id, "rejected", user.id, req.body?.note ? String(req.body.note) : null);
+      res.json({ proposal: reviewed });
+    } catch (error:any) { proposalError(res, error); }
+  });
+  // Research runner: manual/no-op by default — reports missing fields and
+  // free public sources to check, proposes nothing without evidence.
+  reg("post", "/api/enrichment/research"); app.post("/api/enrichment/research", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res); if (!user) return;
+      const entityType = String(req.body?.entityType || "").toLowerCase();
+      const entityId = Number(req.body?.entityId);
+      if (entityType !== "opportunity" && entityType !== "lead") return res.status(422).json({ message: "entityType must be 'opportunity' or 'lead'" });
+      if (!Number.isInteger(entityId) || entityId <= 0) return res.status(422).json({ message: "entityId must be a positive integer" });
+      const entity:any = await loadProposalEntity(entityType, entityId);
+      if (!entity) return res.status(404).json({ message: `${entityType} ${entityId} not found` });
+      const runner = getResearchRunner(req.body?.runner);
+      const outcome = await runResearch(runner, { entityType, entityId, record: entity }, createProposal);
+      res.json(outcome);
+    } catch (error:any) { proposalError(res, error); }
+  });
+  // Gap 5: tenant / white-label config + activation checklist.
+  reg("get", "/api/tenant/config"); app.get("/api/tenant/config", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res); if (!user) return;
+      const teamId = await getOrInitActiveTeamId(req, user.id);
+      const resolved = await resolveTenant(teamId);
+      res.json({ teamId, source: resolved.source, ...resolved.config,
+        featureLabels: FEATURE_LABELS, internalOnlyFeatures: INTERNAL_ONLY_FEATURES,
+        activation: resolved.activation, activationProgress: activationProgress(resolved.activation) });
+    } catch (error: any) { res.status(500).json({ message: error.message }); }
+  });
+  reg("patch", "/api/tenant/config"); app.patch("/api/tenant/config", async (req, res) => {
+    try {
+      const ctx = await requireActiveTeam(req, res, { minRole: "admin" }); if (!ctx) return;
+      const tier = req.body?.tier;
+      if (tier !== undefined && tier !== "internal" && tier !== "external")
+        return res.status(422).json({ message: "tier must be 'internal' or 'external'" });
+      let branding: any = undefined;
+      if (req.body?.branding !== undefined) {
+        const checked = validateBranding(req.body.branding || {});
+        if (!checked.ok) return res.status(422).json({ message: checked.error });
+        branding = checked.branding;
+      }
+      const resolved = await saveTenantConfig({ teamId: ctx.teamId, updatedBy: ctx.user.id, tier, branding });
+      res.json({ teamId: ctx.teamId, source: resolved.source, ...resolved.config,
+        activation: resolved.activation, activationProgress: activationProgress(resolved.activation) });
+    } catch (error: any) { res.status(500).json({ message: error.message }); }
+  });
+  // Activation step state only — the AI assistant step records setup; it does
+  // NOT create any external account.
+  reg("post", "/api/tenant/activation/:step"); app.post("/api/tenant/activation/:step", async (req, res) => {
+    try {
+      const ctx = await requireActiveTeam(req, res, { minRole: "admin" }); if (!ctx) return;
+      const current = await resolveTenant(ctx.teamId);
+      let activation;
+      try {
+        activation = setActivationStep(current.activation, String(req.params.step), Boolean(req.body?.done), {
+          note: req.body?.note ?? undefined,
+          aiAssistantEmail: req.body?.aiAssistantEmail ?? undefined,
+        });
+      } catch (e: any) { return res.status(422).json({ message: e.message }); }
+      const resolved = await saveTenantConfig({ teamId: ctx.teamId, updatedBy: ctx.user.id, activation });
+      res.json({ activation: resolved.activation, activationProgress: activationProgress(resolved.activation),
+        aiAssistantAccountCreated: false });
+    } catch (error: any) { res.status(500).json({ message: error.message }); }
+  });
+
+
+  // Phase B universal Opportunity/Asset API. Program-scoped; garden view
+  // internal-only via resolveProgramScope; assets module enforced per
+  // program (off for SoFi); custom fields validated against program defs.
+  reg("get", "/api/universal/opportunities"); app.get("/api/universal/opportunities", async (req, res) => {
+    try { const user = await requireAuth(req, res); if (!user) return;
+      const scope = await resolveProgramScope(req, res, user); if (!scope) return;
+      const { limit, offset } = parseLimitOffset(req.query);
+      const items = await listUniversalOpportunities(scope.garden ? null : scope.program, scope.garden, limit || 50, offset);
+      const byProgram: Record<string, number> = {};
+      if (scope.garden) for (const o of items as any[]) byProgram[o.programSlug] = (byProgram[o.programSlug] || 0) + 1;
+      res.json({ opportunities: items, program: scope.program, garden: scope.garden, ...(scope.garden ? { byProgram } : {}) });
+    } catch (e:any) { res.status(500).json({ message:e.message }); }
+  });
+  reg("post", "/api/universal/opportunities"); app.post("/api/universal/opportunities", async (req, res) => {
+    try { const user = await requireAuth(req, res); if (!user) return;
+      const teamId = await getOrInitActiveTeamId(req, user.id);
+      const program = await getProgram(String(req.body?.programSlug || "wholesaling"), teamId);
+      const v = validateOpportunityInput(req.body || {}, program?.pipelineStages);
+      if (!v.ok) return res.status(422).json({ message:(v as any).error });
+      if (!v.value.title) return res.status(422).json({ message:"Opportunity title required" });
+      const cf = await validateRecordCustomFields(req, user, "opportunity", v.value.programSlug || "wholesaling", req.body?.customFields, res);
+      if (cf === null) return; if (cf !== undefined) v.value.customFields = cf;
+      const opportunity = await createUniversalOpportunity(v.value, Number(req.body?.assetId) || null);
+      res.status(201).json({ opportunity });
+    } catch (e:any) { res.status(500).json({ message:e.message }); }
+  });
+  reg("patch", "/api/universal/opportunities/:id"); app.patch("/api/universal/opportunities/:id", async (req, res) => {
+    try { const user = await requireAuth(req, res); if (!user) return;
+      const teamId = await getOrInitActiveTeamId(req, user.id);
+      const program = await getProgram(String(req.body?.programSlug || "wholesaling"), teamId);
+      const v = validateOpportunityInput(req.body || {}, program?.pipelineStages);
+      if (!v.ok) return res.status(422).json({ message:(v as any).error });
+      const cf = await validateRecordCustomFields(req, user, "opportunity", v.value.programSlug || "wholesaling", req.body?.customFields, res);
+      if (cf === null) return; if (cf !== undefined) v.value.customFields = cf;
+      const opportunity = await updateUniversalOpportunity(parseInt(req.params.id, 10), v.value);
+      if (!opportunity) return res.status(404).json({ message:"Opportunity not found" });
+      res.json({ opportunity });
+    } catch (e:any) { res.status(500).json({ message:e.message }); }
+  });
+  reg("get", "/api/universal/assets"); app.get("/api/universal/assets", async (req, res) => {
+    try { const user = await requireAuth(req, res); if (!user) return;
+      if (!(await requireProgramModule(req, res, user, "assets"))) return;
+      const scope = await resolveProgramScope(req, res, user); if (!scope) return;
+      const { limit, offset } = parseLimitOffset(req.query);
+      res.json({ assets: await listAssets(scope.garden ? null : scope.program, scope.garden, limit || 50, offset),
+        program: scope.program, garden: scope.garden });
+    } catch (e:any) { res.status(500).json({ message:e.message }); }
+  });
+  reg("post", "/api/universal/assets"); app.post("/api/universal/assets", async (req, res) => {
+    try { const user = await requireAuth(req, res); if (!user) return;
+      if (!(await requireProgramModule(req, res, user, "assets"))) return;
+      const v = validateAssetInput(req.body || {});
+      if (!v.ok) return res.status(422).json({ message:(v as any).error });
+      if (!v.value.label) return res.status(422).json({ message:"Asset label required" });
+      res.status(201).json({ asset: await createAsset(v.value) });
+    } catch (e:any) { res.status(500).json({ message:e.message }); }
+  });
+  reg("patch", "/api/universal/assets/:id"); app.patch("/api/universal/assets/:id", async (req, res) => {
+    try { const user = await requireAuth(req, res); if (!user) return;
+      if (!(await requireProgramModule(req, res, user, "assets"))) return;
+      const v = validateAssetInput(req.body || {});
+      if (!v.ok) return res.status(422).json({ message:(v as any).error });
+      const asset = await updateAsset(parseInt(req.params.id, 10), v.value);
+      if (!asset) return res.status(404).json({ message:"Asset not found" });
+      res.json({ asset });
+    } catch (e:any) { res.status(500).json({ message:e.message }); }
+  });
+  // Backfill: admins/super-admins only, dry-run by default. Apply requires
+  // explicit dryRun:false; idempotent on legacy_property_id.
+  reg("post", "/api/admin/opportunity-asset-backfill"); app.post("/api/admin/opportunity-asset-backfill", async (req, res) => {
+    try { const ctx = await requireProgramBuilder(req, res); if (!ctx) return;
+      const plan = await planBackfillFromDb();
+      const summary = { sourceCount:plan.sourceCount, alreadyMigrated:plan.alreadyMigrated,
+        toCreate:plan.toCreate, byProgram:plan.byProgram, byStage:plan.byStage,
+        reconciliation:plan.reconciliation };
+      if (req.body?.dryRun !== false) return res.json({ dryRun:true, ...summary });
+      const applied = await applyBackfillPlan(plan);
+      res.json({ dryRun:false, ...summary, applied });
+    } catch (e:any) { res.status(500).json({ message:e.message }); }
+  });
+
+  // BMAD multi-program sales tool: public picker catalog (pre-sign-in),
+  // program CRUD/clone (snapshot config-only), setup-wizard import.
+  reg("get", "/api/public/programs"); app.get("/api/public/programs", async (_req, res) => {
+    res.json({ programs: SEED_PROGRAMS.map(p => ({ slug:p.slug, name:p.name, sells:p.sells, audience:p.audience,
+      offer:p.offer, monthlyPriceUsd:50, whiteLabel:true, aiAssistantIncluded:true, aiAssistantSetupAtActivation:true,
+      commissionRule:p.commissionRule, pipelineStages:p.pipelineStages })) });
+  });
+  reg("get", "/api/programs"); app.get("/api/programs", async (req, res) => {
+    try { const user = await requireAuth(req, res); if (!user) return;
+      const teamId = await getOrInitActiveTeamId(req, user.id);
+      const { config } = await resolveTenant(teamId);
+      const programs = await listPrograms(teamId);
+      let membership: any = null;
+      if (teamId && !user.isSuperAdmin) {
+        membership = await storage.getTeamMemberByTeamAndUser(teamId, user.id);
+        if (membership && String(membership.status || "").toLowerCase() !== "active") membership = null;
+      }
+      res.json({ tier: config.tier, canBuildPrograms: canBuildPrograms(user, membership?.role),
+        gardenViewAvailable: canUseGardenView(config.tier),
+        programs: programs.map(p => ({ ...p, features: programFeaturesForTier(p, config.tier) })) });
+    } catch (e:any) { res.status(500).json({ message:e.message }); }
+  });
+  reg("post", "/api/programs"); app.post("/api/programs", async (req, res) => {
+    try { const ctx = await requireProgramBuilder(req, res); if (!ctx) return;
+      const { config } = await resolveTenant(ctx.teamId);
+      const v = validateProgramConfig(req.body || {}, { tier: config.tier }); if (!v.ok) return res.status(422).json({ message:v.error });
+      res.json({ program: await saveProgram({ program:v.program, teamId:ctx.teamId, userId:ctx.user.id }) });
+    } catch (e:any) { res.status(500).json({ message:e.message }); }
+  });
+  reg("post", "/api/programs/:slug/clone"); app.post("/api/programs/:slug/clone", async (req, res) => {
+    try { const ctx = await requireProgramBuilder(req, res); if (!ctx) return;
+      const program = await cloneProgram({ sourceSlug:String(req.params.slug), name:String(req.body?.name||""),
+        slug:req.body?.slug, teamId:ctx.teamId, userId:ctx.user.id });
+      res.json({ program, contactsCopied:false });
+    } catch (e:any) { res.status(422).json({ message:e.message }); }
+  });
+  reg("patch", "/api/programs/:slug"); app.patch("/api/programs/:slug", async (req, res) => {
+    try { const ctx = await requireProgramBuilder(req, res); if (!ctx) return;
+      const slug = String(req.params.slug);
+      const existing = await getProgram(slug, ctx.teamId);
+      if (!existing) return res.status(404).json({ message:"Program not found" });
+      const { config } = await resolveTenant(ctx.teamId);
+      const v = validateProgramConfig({ ...existing, ...(req.body || {}), slug }, { tier: config.tier });
+      if (!v.ok) return res.status(422).json({ message:v.error });
+      res.json({ program: await saveProgram({ program:v.program, teamId:ctx.teamId, userId:ctx.user.id }) });
+    } catch (e:any) { res.status(500).json({ message:e.message }); }
+  });
+  reg("post", "/api/programs/:slug/wizard/import"); app.post("/api/programs/:slug/wizard/import", async (req, res) => {
+    try { const ctx = await requireActiveTeam(req, res, { minRole:"member" }); if (!ctx) return;
+      const slug = String(req.params.slug);
+      if (!(await getProgram(slug, ctx.teamId))) return res.status(404).json({ message:"Program not found" });
+      res.json(await wizardImport({ programSlug:slug, csv:String(req.body?.csv||""), dryRun:Boolean(req.body?.dryRun) }));
+    } catch (e:any) { res.status(500).json({ message:e.message }); }
+  });
+  reg("get", "/api/programs/wizard/steps"); app.get("/api/programs/wizard/steps", async (req, res) => {
+    const user = await requireAuth(req, res); if (!user) return;
+    res.json({ steps: WIZARD_STEPS });
+  });
+  // Gap 4: queue a mailer (manual send only — nothing sends here). Enrollment
+  // is keyed to the opportunity; a source lead is optional (fixes the old
+  // 422 lead-only path). Generates the offer-letter PDF and attaches it via
+  // the document vault; if vault storage is unavailable the PDF is kept as
+  // base64 on the enrollment and returned, never lost.
+  reg("post", "/api/mailer/queue"); app.post("/api/mailer/queue", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res); if (!user) return;
+      const oppId = Number(req.body?.opportunityId || 0);
+      const opp: any = oppId ? await storage.getPropertyById(oppId) : null;
+      if (oppId && !opp) return res.status(404).json({ message: "Opportunity not found" });
+      const leadId = Number(req.body?.leadId || opp?.sourceLeadId || 0);
+      const lead: any = leadId ? await storage.getLeadById(leadId) : null;
+      if (req.body?.leadId && !lead) return res.status(404).json({ message: "Lead not found" });
+      if (!opp && !lead) return res.status(422).json({ message: "Mailer queue needs an opportunityId (preferred) or a leadId" });
+      const src: any = opp || lead;
+      const mailingParts = [src?.ownerMailingAddress, src?.ownerMailingCity, src?.ownerMailingState, src?.ownerMailingZip]
+        .map((v: any) => String(v || "").trim()).filter(Boolean);
+      const queued = queueMailer({ opportunityId: oppId || undefined, leadId: leadId || undefined,
+        ownerName: req.body?.ownerName || src?.ownerName || lead?.ownerName || null,
+        mailingAddress: req.body?.mailingAddress || (mailingParts.length ? mailingParts.join(", ") : null),
+        propertyAddress: req.body?.propertyAddress || src?.address || "",
+        offerPrice: req.body?.offerPrice ?? (opp?.offerPrice ? Number(opp.offerPrice) : opp?.mao ? Number(opp.mao) : null) });
+      const pdf = await generateOfferLetterPdf({
+        ownerName: queued.ownerName, mailingAddress: String(queued.mailingAddress),
+        propertyAddress: queued.propertyAddress,
+        propertyCity: req.body?.propertyCity || src?.city || null,
+        propertyState: req.body?.propertyState || src?.state || null,
+        propertyZip: req.body?.propertyZip || src?.zipCode || null,
+        offerPrice: queued.offerPrice,
+        senderName: req.body?.senderName || (user as any)?.name || null,
+        senderCompany: req.body?.senderCompany || null,
+        senderPhone: req.body?.senderPhone || null,
+        senderEmail: req.body?.senderEmail || (user as any)?.email || null,
+      });
+      // Attach via the existing document/media path when a team is available.
+      let pdfDocumentId: number | null = null;
+      let pdfStorageKey: string | null = null;
+      let pdfBase64: string | null = null;
+      let storageNote: string | null = null;
+      try {
+        const teamId = await getOrInitActiveTeamId(req, user.id);
+        if (!teamId) throw new Error("no active team for document vault");
+        pdfStorageKey = makeDocumentStorageKey({ teamId, originalName: pdf.filename });
+        await uploadDocumentObject({ storageKey: pdfStorageKey, contentType: "application/pdf", body: pdf.bytes });
+        const doc: any = await storage.createDocument({
+          teamId, title: `Offer letter — ${queued.propertyAddress}`, kind: "offer_letter",
+          mimeType: "application/pdf", sizeBytes: pdf.bytes.length,
+          storageKey: pdfStorageKey, sha256: pdf.sha256, isPrivate: false, createdBy: user.id,
+        } as any);
+        pdfDocumentId = doc?.id ?? null;
+        if (pdfDocumentId) {
+          await storage.createDocumentLink({
+            teamId, documentId: pdfDocumentId,
+            entityType: opp ? "opportunity" : "lead",
+            entityId: opp ? oppId : leadId, relation: "offer_letter",
+          } as any);
+        }
+      } catch (e: any) {
+        pdfDocumentId = null; pdfStorageKey = null;
+        pdfBase64 = pdf.bytes.toString("base64");
+        storageNote = `Document vault unavailable (${e?.message || e}); PDF stored as base64 on the enrollment.`;
+      }
+      const campaign: any = await storage.createCampaign({ userId: user.id, name: `Mailer — ${queued.propertyAddress}`, status: "active" } as any);
+      await storage.replaceCampaignSteps(campaign.id, mailerSteps().map(st => ({ campaignId: campaign.id, stepOrder: st.stepOrder, channel: "mail", offsetDays: st.offsetDays, templateText: String(req.body?.templateText || "Offer letter — manual mail") })) as any);
+      const enrollment = await createMailerEnrollment({
+        campaignId: campaign.id, opportunityId: oppId || null, leadId: leadId || null,
+        ownerName: queued.ownerName, mailingAddress: String(queued.mailingAddress),
+        propertyAddress: queued.propertyAddress, offerPrice: queued.offerPrice,
+        pdfDocumentId, pdfStorageKey, pdfSha256: pdf.sha256, pdfBase64,
+      });
+      res.json({ campaignId: campaign.id, enrollment, queued, manualSendOnly: true,
+        pdf: { filename: pdf.filename, sha256: pdf.sha256, sizeBytes: pdf.bytes.length,
+          documentId: pdfDocumentId, storage: pdfBase64 ? "base64_fallback" : "document_vault",
+          ...(pdfBase64 ? { base64: pdfBase64 } : {}), ...(storageNote ? { note: storageNote } : {}) } });
+    } catch (error: any) { res.status(422).json({ message: error.message }); }
+  });
+  reg("get", "/api/mailer/enrollments"); app.get("/api/mailer/enrollments", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res); if (!user) return;
+      res.json(await listMailerEnrollments(user.id, Number(req.query?.limit || 100)));
+    } catch (error: any) { res.status(500).json({ message: error.message }); }
+  });
+  // Human marking only: sent = "I printed and mailed it". System never mails.
+  reg("post", "/api/mailer/enrollments/:id/mark"); app.post("/api/mailer/enrollments/:id/mark", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res); if (!user) return;
+      const id = parseInt(req.params.id, 10);
+      const existing = await getMailerEnrollment(id);
+      if (!existing || existing.userId !== user.id) return res.status(404).json({ message: "Mailer enrollment not found" });
+      const event = String(req.body?.event || "").trim().toLowerCase();
+      const note = req.body?.note ? String(req.body.note).slice(0, 500) : null;
+      const enrollment = await markMailerEnrollment(id, event, note);
+      res.json({ enrollment, manualSendOnly: true });
+    } catch (error: any) { res.status(error.statusCode || 422).json({ message: error.message }); }
+  });
+  reg("get", "/api/mailer/enrollments/:id/pdf"); app.get("/api/mailer/enrollments/:id/pdf", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res); if (!user) return;
+      const id = parseInt(req.params.id, 10);
+      const enrollment = await getMailerEnrollment(id);
+      if (!enrollment || enrollment.userId !== user.id) return res.status(404).json({ message: "Mailer enrollment not found" });
+      let bytes: Buffer | null = null;
+      if (enrollment.pdfStorageKey) {
+        const content = await getDocumentContent({ storageKey: enrollment.pdfStorageKey }).catch(() => null);
+        if (content) bytes = content.body;
+      }
+      if (!bytes && enrollment.hasPdfBase64) {
+        const b64 = await getMailerPdfBase64(id);
+        if (b64) bytes = Buffer.from(b64, "base64");
+      }
+      if (!bytes) return res.status(404).json({ message: "Offer-letter PDF not stored for this enrollment (no data)" });
+      res.setHeader("Content-Type", "application/pdf");
+      res.setHeader("Content-Disposition", `attachment; filename="offer-letter-${id}.pdf"`);
+      res.setHeader("X-Content-Type-Options", "nosniff");
+      if (enrollment.pdfSha256) res.setHeader("X-Pdf-Sha256", enrollment.pdfSha256);
+      res.send(bytes);
+    } catch (error: any) { res.status(500).json({ message: error.message }); }
+  });
   reg("get", "/api/opportunities/:id"); app.get("/api/opportunities/:id", async (req, res) => {
     try {
       const user = await requireAuth(req, res);
       if (!user) return;
       const id = parseInt(req.params.id);
+      if (universalOpportunitiesEnabled(process.env)) {
+        const detail = await getUniversalOpportunity(id);
+        if (!detail) return res.status(404).json({ message: "Opportunity not found" });
+        const shaped:any = opportunityAssetToLegacyShape(detail.opportunity, detail.assets?.[0] || null);
+        let universalLead:any = null;
+        if (detail.opportunity.leadId) { try { universalLead = await storage.getLeadById(detail.opportunity.leadId); } catch {} }
+        return res.json({ property: shaped, lead: universalLead, asset: shaped.asset, assets: detail.assets });
+      }
       const property = await storage.getPropertyById(id);
       if (!property) return res.status(404).json({ message: "Opportunity not found" });
       let lead: any = null;
@@ -6657,14 +7254,20 @@ export async function registerRoutes(
       if (!user) return;
       const key = decodeURIComponent(String(req.params.key || ""));
       if (!key) return res.status(400).json({ message: "Missing photo key" });
-      // Prefer S3 (signed redirect). Fall back to the DB blob store (stream).
+      // Gap 7: DB/S3 content first (fallback-written photos keep serving);
+      // signed redirect only if streaming found nothing.
+      const content = await getPropertyPhotoContent(key);
+      if (content) {
+        const safeType = content.contentType && PROPERTY_PHOTO_MIME_TYPES.has(content.contentType)
+          ? content.contentType : "application/octet-stream";
+        res.setHeader("Content-Type", safeType);
+        res.setHeader("X-Content-Type-Options", "nosniff");
+        res.setHeader("Cache-Control", "private, max-age=31536000, immutable");
+        return res.end(content.body);
+      }
       const url = await getPropertyPhotoSignedUrl(key);
       if (url) return res.redirect(url);
-      const content = await getPropertyPhotoContent(key);
-      if (!content) return res.status(404).json({ message: "Not found" });
-      if (content.contentType) res.setHeader("Content-Type", content.contentType);
-      res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
-      return res.end(content.body);
+      return res.status(404).json({ message: "Not found" });
     } catch (error: any) {
       res.status(500).json({ message: error.message });
     }
@@ -6678,19 +7281,34 @@ export async function registerRoutes(
       if (!property) return res.status(404).json({ message: "Opportunity not found" });
       const files = Array.isArray((req as any).files) ? ((req as any).files as any[]) : [];
       if (!files.length) return res.status(400).json({ message: "No files uploaded" });
+      // Gap 7: magic-byte validation for every file BEFORE storing any, so a
+      // bad file in a batch cannot leave orphaned uploads or partial state.
+      const validated: { file: any; mime: string }[] = [];
+      for (const f of files) {
+        const v = validatePropertyPhotoFile({
+          fileName: String(f.originalname || "photo"),
+          declaredMime: String(f.mimetype || ""),
+          buffer: Buffer.from(f.buffer || []),
+        });
+        if (!v.ok) return res.status(422).json({ message: `${f.originalname || "photo"}: ${v.error}`, code: v.code });
+        validated.push({ file: f, mime: v.mime });
+      }
       const existingRaw = Array.isArray((property as any).images) ? (property as any).images.filter(Boolean) : [];
       const uploaded: string[] = [];
-      for (const f of files) {
+      const backends: string[] = [];
+      for (const { file: f, mime } of validated) {
         const out = await uploadPropertyPhoto({
           opportunityId,
-          contentType: String(f.mimetype || "application/octet-stream"),
+          contentType: mime,
           body: f.buffer,
           originalName: String(f.originalname || "photo"),
         });
         uploaded.push(`property-photo:${out.storageKey}`);
+        backends.push(out.backend);
       }
       const updated = await storage.updateProperty(opportunityId, { images: [...uploaded, ...existingRaw] } as any);
-      res.json({ property: { ...(updated as any), images: resolvePropertyImages((updated as any).images) } });
+      res.json({ property: { ...(updated as any), images: resolvePropertyImages((updated as any).images) },
+        uploaded: uploaded.length, storageBackends: backends });
     } catch (error: any) {
       res.status(400).json({ message: error.message });
     }
@@ -6983,6 +7601,8 @@ export async function registerRoutes(
       const user = await requireAuth(req, res);
       if (!user) return;
       const validated = insertPropertySchema.parse(req.body);
+      const cfValues = await validateRecordCustomFields(req, user, "opportunity", (validated as any).programSlug, (validated as any).customFields, res);
+      if (cfValues === null) return; if (cfValues !== undefined) (validated as any).customFields = cfValues;
       const dedupeKey = computeOpportunityDedupeKey(validated as any);
       const assignedTo = (validated as any).assignedTo;
       if (typeof assignedTo === "number") {
@@ -7048,6 +7668,8 @@ export async function registerRoutes(
       const user = await requireAuth(req, res);
       if (!user) return;
       const partial = insertPropertySchema.partial().parse(req.body);
+      const cfValues = await validateRecordCustomFields(req, user, "opportunity", (partial as any).programSlug, (partial as any).customFields, res);
+      if (cfValues === null) return; if (cfValues !== undefined) (partial as any).customFields = cfValues;
       const id = parseInt(req.params.id);
       const assignedTo = (partial as any).assignedTo;
       if (typeof assignedTo === "number") {
@@ -7770,6 +8392,8 @@ export async function registerRoutes(
   });
 
   reg("get", "/api/opportunities/:id/listings"); app.get("/api/opportunities/:id/listings", async (req, res) => {
+      const _u = await requireAuth(req, res); if (!_u) return;
+      if (!(await requireProgramModule(req, res, _u, "listings"))) return;
     try {
       const user = await requireAuth(req, res);
       if (!user) return;
@@ -7788,6 +8412,8 @@ export async function registerRoutes(
     }
   });
   reg("post", "/api/opportunities/:id/listings"); app.post("/api/opportunities/:id/listings", async (req, res) => {
+      const _u = await requireAuth(req, res); if (!_u) return;
+      if (!(await requireProgramModule(req, res, _u, "listings"))) return;
     try {
       const user = await requireAuth(req, res);
       if (!user) return;
@@ -8063,9 +8689,11 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
     try {
       const user = await requireAuth(req, res);
       if (!user) return;
+      const scope = await resolveProgramScope(req, res, user); if (!scope) return;
       const { limit, offset } = parseLimitOffset(req.query);
-      const allProperties = await storage.getProperties(limit, offset);
-      res.json(allProperties);
+      const allProperties = await storage.getProperties(scope.program && !scope.garden ? undefined : limit, scope.program && !scope.garden ? 0 : offset);
+      const scopedProps = scopeByProgram(allProperties as any, scope.program);
+      res.json(scope.program && !scope.garden ? scopedProps.slice(offset, offset + (limit || 50)) : scopedProps);
     } catch (error: any) {
       res.status(500).json({ message: error.message });
     }
@@ -10824,7 +11452,7 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
       const user = await requireAuth(req, res);
       if (!user) return;
       const readiness = await getProviderReadiness();
-      return res.json(readiness);
+      return res.json({ ...readiness, photoStorage: propertyPhotoStorageHealth() });
     } catch (error: any) {
       console.error("Provider readiness check failed:", error);
       res.status(500).json({ error: error?.message || "Internal error" });
@@ -11336,6 +11964,8 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
     try {
       const actor = await requireAuth(req, res);
       if (!actor) return;
+      const scope = await resolveProgramScope(req, res, actor); if (!scope) return;
+      if (!(await requireProgramModule(req, res, actor, "documents"))) return;
       const propertyId = req.query.propertyId ? parseInt(req.query.propertyId as string) : undefined;
       // M50: the Deal Room filters by opportunity; legacy rows carry
       // property_id, canonical rows carry opportunity_id (both point at the
@@ -11354,8 +11984,9 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
         }
         return res.json(byProp);
       }
-      const items = await storage.getContracts(limit, offset, { includeArchived });
-      res.json(items);
+      const items = await storage.getContracts(scope.program && !scope.garden ? undefined : limit, scope.program && !scope.garden ? 0 : offset, { includeArchived });
+      const scopedItems = scopeByProgram(items as any, scope.program);
+      res.json(scope.program && !scope.garden ? scopedItems.slice(offset, offset + (limit || 50)) : scopedItems);
     } catch (error: any) {
       res.status(500).json({ message: error.message });
     }
@@ -11813,7 +12444,10 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
       const doc = await storage.getContractDocumentById(parseInt(req.params.id));
       if (!doc) return res.status(404).json({ message: "Document not found" });
       const content = String((doc as any).content ?? "");
-      res.json({ id: doc.id, title: doc.title, documentType: (doc as any).documentType, content });
+      const mergeData = parseMergeData(doc);
+      res.json({ id: doc.id, title: doc.title, documentType: (doc as any).documentType, content,
+        previewText: contractPreviewText(content, mergeData),
+        unresolvedFields: unresolvedMergeFields(content, mergeData) });
     } catch (error: any) {
       res.status(500).json({ message: error.message });
     }
@@ -11833,31 +12467,30 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
     if (line) out.push(line.trim());
     return out;
   }
-  // Phase 6: generate a printable PDF from a contract document using pdf-lib.
+  // Phase 6 + Gap 6: printable PDF via strict merge + contractPreviewText.
+  // Unresolved {{fields}} fail cleanly with 422 instead of printing raw
+  // placeholders/HTML; long contracts paginate onto new pages.
   reg("get", "/api/contract-documents/:id/pdf"); app.get("/api/contract-documents/:id/pdf", async (req, res) => {
     try {
       const actor = await requireAuth(req, res);
       if (!actor) return;
       const doc = await storage.getContractDocumentById(parseInt(req.params.id));
       if (!doc) return res.status(404).json({ message: "Document not found" });
+      const merged = mergeTemplate(String((doc as any).content ?? ""), parseMergeData(doc));
+      const text = contractPreviewText(merged, {});
       const pdfLib = await import("pdf-lib");
       const pdf = await pdfLib.PDFDocument.create();
-      const lines = String((doc as any).content ?? "").split(/\r?\n/);
-      const page = pdf.addPage([612, 792]);
       const helvetica = await pdf.embedFont(pdfLib.StandardFonts.Helvetica);
+      let page = pdf.addPage([612, 792]);
       let y = 750;
-      for (const raw of lines) {
-        const line = String(raw).trim();
-        if (!line) { y -= 14; continue; }
-        const cleaned = line.replace(/[\u0000-\b\u000b\f\u000e-\u001f]/g, "");
-        try {
-          const wrapped = wrapTextLines(cleaned, 95);
-          for (const seg of wrapped) {
-            if (y < 40) { y = 750; }
-            page.drawText(seg, { x: 50, y: y, size: 10, font: helvetica });
-            y -= 14;
-          }
-        } catch {}
+      for (const raw of text.split(/\r?\n/)) {
+        const line = String(raw).trim().replace(/[^\x20-\x7E\xA0-\xFF]/g, "");
+        if (!line) { y -= 14; if (y < 40) { page = pdf.addPage([612, 792]); y = 750; } continue; }
+        for (const seg of wrapTextLines(line, 95)) {
+          if (y < 40) { page = pdf.addPage([612, 792]); y = 750; }
+          try { page.drawText(seg, { x: 50, y, size: 10, font: helvetica }); } catch {}
+          y -= 14;
+        }
       }
       const bytes = await pdf.save();
       res.setHeader("Content-Type", "application/pdf");
@@ -11865,6 +12498,7 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
       res.setHeader("X-Content-Type-Options", "nosniff");
       res.send(Buffer.from(bytes));
     } catch (error: any) {
+      if (mergeFieldsErrorResponse(res, error)) return;
       res.status(500).json({ message: error.message });
     }
   });
@@ -12192,7 +12826,7 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
       } catch {
         mergeData = {};
       }
-      const merged = mergeTemplate(String((doc as any).content || ""), mergeData);
+      const merged = contractPreviewText(mergeTemplate(String((doc as any).content || ""), mergeData), {});
       res.json({
         envelope: {
           id: env.id,
@@ -12208,6 +12842,7 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
         document: { id: doc.id, title: doc.title, content: merged },
       });
     } catch (error: any) {
+      if (mergeFieldsErrorResponse(res, error)) return;
       res.status(500).json({ message: error.message });
     }
   });
@@ -12285,7 +12920,7 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
       } catch {
         mergeData = {};
       }
-      const merged = mergeTemplate(String((doc as any).content || ""), mergeData);
+      const merged = contractPreviewText(mergeTemplate(String((doc as any).content || ""), mergeData), {});
       const audit = (() => {
         try {
           const parsed = JSON.parse(String((env as any).auditJson || "[]"));
@@ -12335,6 +12970,7 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
       } catch {}
       res.json({ ok: true, signedPdfBase64 });
     } catch (error: any) {
+      if (mergeFieldsErrorResponse(res, error)) return;
       res.status(400).json({ message: error.message });
     }
   });
@@ -12374,7 +13010,7 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
           let mergeData: any = {};
           try { mergeData = (doc as any).mergeData ? JSON.parse(String((doc as any).mergeData)) : {}; } catch { mergeData = {}; }
           const fallback = (contract as any).mergeDataSnapshot || {};
-          const merged = mergeTemplate(String((doc as any).content || ""), { ...fallback, ...mergeData });
+          const merged = contractPreviewText(mergeTemplate(String((doc as any).content || ""), { ...fallback, ...mergeData }), {});
           docContent = merged;
         }
       }
@@ -12394,6 +13030,7 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
         document: { title: docTitle, content: docContent },
       });
     } catch (error: any) {
+      if (mergeFieldsErrorResponse(res, error)) return;
       res.status(500).json({ message: error.message });
     }
   });
@@ -12467,7 +13104,7 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
           let mergeData: any = {};
           try { mergeData = (doc as any).mergeData ? JSON.parse(String((doc as any).mergeData)) : {}; } catch { mergeData = {}; }
           const fallback = (contract as any).mergeDataSnapshot || {};
-          docContent = mergeTemplate(String((doc as any).content || ""), { ...fallback, ...mergeData });
+          docContent = contractPreviewText(mergeTemplate(String((doc as any).content || ""), { ...fallback, ...mergeData }), {});
         }
       }
       const auditLines = [
@@ -12507,6 +13144,7 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
       });
       res.json({ ok: true, signedPdfBase64 });
     } catch (error: any) {
+      if (mergeFieldsErrorResponse(res, error)) return;
       res.status(400).json({ message: error.message });
     }
   });
@@ -15295,6 +15933,7 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
         type: z.string().trim().min(1).optional(),
         priority: z.string().trim().min(1).optional(),
         relatedEntityType: z.string().trim().min(1).optional(),
+        program: z.string().trim().min(1).max(60).optional(),
         relatedEntityId: z.coerce.number().int().positive().optional(),
         dueFrom: z.coerce.date().optional(),
         dueTo: z.coerce.date().optional(),
@@ -15306,6 +15945,7 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
         offset: z.coerce.number().int().min(0).optional(),
       });
       const q = schema.parse(req.query || {});
+      const taskScope = await resolveProgramScope(req, res, user); if (!taskScope) return;
       if (typeof q.assignedToUserId === "number") {
         const ok = await requireAssigneeInActiveTeam(req, res, user, q.assignedToUserId);
         if (!ok) return;
@@ -15319,6 +15959,7 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
           type: q.type,
           priority: q.priority,
           relatedEntityType: q.relatedEntityType,
+          programSlug: taskScope.garden ? undefined : (q as any).program,
           relatedEntityId: q.relatedEntityId,
           dueFrom: q.dueFrom,
           dueTo: q.dueTo,
@@ -16968,11 +17609,15 @@ reg("post", "/api/buyer-offers/:id/counter"); app.post("/api/buyer-offers/:id/co
       const { limit, offset } = parseLimitOffset(req.query);
       // A list UI that never paginates must not silently cap: only apply the
       // server default when the caller explicitly passes ?limit=.
+      const scope = await resolveProgramScope(req, res, user); if (!scope) return;
       const buyers = await storage.getBuyers(
-        req.query?.limit ? parseLimitOffset(req.query).limit : undefined,
-        req.query?.offset ? parseLimitOffset(req.query).offset : 0,
+        scope.program && !scope.garden ? undefined : (req.query?.limit ? parseLimitOffset(req.query).limit : undefined),
+        scope.program && !scope.garden ? 0 : (req.query?.offset ? parseLimitOffset(req.query).offset : 0),
       );
-      res.json(buyers);
+      const scopedBuyers = scopeByProgram(buyers as any, scope.program);
+      res.json(scope.program && !scope.garden && req.query?.limit
+        ? scopedBuyers.slice(parseLimitOffset(req.query).offset, parseLimitOffset(req.query).offset + parseLimitOffset(req.query).limit)
+        : scopedBuyers);
     } catch (error: any) {
       res.status(500).json({ message: error.message });
     }
