@@ -102,7 +102,7 @@ describe("Phase B Opportunity/Asset split", () => {
     expect(detail).toContain("labels?.asset");
   });
   it("migration 0079 is additive, idempotent, properties untouched", () => {
-    const mig = readFileSync(new URL("../migrations/0117_opportunity_asset_split.sql", import.meta.url), "utf8");
+    const mig = readFileSync(new URL("../migrations/parked-2026-12-15/0117_opportunity_asset_split.sql", import.meta.url), "utf8");
     for (const t of ["opportunities", "assets", "opportunity_assets"])
       expect(mig).toContain(`CREATE TABLE IF NOT EXISTS ${t}`);
     expect(mig).toContain("legacy_property_id integer UNIQUE");

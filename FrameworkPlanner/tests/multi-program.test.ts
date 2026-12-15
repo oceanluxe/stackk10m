@@ -186,7 +186,7 @@ describe("Phase A universal program framework", () => {
     expect(validateCustomFieldValues(defs, "lead", { product_interest:"Banking" }).ok).toBe(true);
     expect(validateCustomFieldValues(defs, "lead", { product_interest:"Nope" }).ok).toBe(false);
     expect(validateCustomFieldValues(defs, "lead", { unknown:1 }).ok).toBe(false);
-    const mig = readFileSync(new URL("../migrations/0116_universal_program_phase_a.sql", import.meta.url), "utf8");
+    const mig = readFileSync(new URL("../migrations/parked-2026-12-15/0116_universal_program_phase_a.sql", import.meta.url), "utf8");
     for (const t of ["buyers","contracts","campaigns"]) expect(mig).toContain(`ALTER TABLE ${t} ADD COLUMN IF NOT EXISTS program_slug`);
     expect(mig).toContain("custom_fields jsonb");
     const builder = readFileSync(new URL("../client/src/pages/programs.tsx", import.meta.url), "utf8");
