@@ -4,6 +4,8 @@
 // Closed = paid, per program pay path. Unknown = no-data, never invented.
 import { EXTERNAL_FEATURES, INTERNAL_FEATURES, type TenantTier } from "./tenant.js";
 import { SEED_PROGRAM_DEFINITIONS, tbdProgramDefinition, type ProgramDefinition } from "./program-definitions.js";
+import { PROGRAM_DEPTH, mainPipeline, type ProgramDepth } from "./program-depth.js";
+export { PROGRAM_DEPTH, SOFI_LANES, SOFI_CONFLICTS, SOFI_STACK_ORDER, depthForProgram, mainPipeline, validateStageAdvance, countByProgramStage, sofiBankingEstimate, type ProgramDepth } from "./program-depth.js";
 export { PROGRAM_DEFINITION_POINTS, programDefinitionCompleteness, type ProgramDefinition, type ProgramPointKey } from "./program-definitions.js";
 
 // ── Phase A universal framework (Dec 14, 2026) ─────────────────────────────
@@ -21,13 +23,14 @@ export const UNIVERSAL_LABELS: ProgramLabels = {
   settings:"Settings", contacts:"Contacts", scripts:"Scripts", automations:"Automations", enrichment:"Enrichment",
   lead:"Lead", opportunity:"Opportunity", partner:"Partner", asset:"Asset", contact:"Contact", value:"Value", score:"Score",
 };
-export const PROGRAM_MODULES = ["dialer","field_capture","listings","calculator","assets","documents","payments"] as const;
+export const PROGRAM_MODULES = ["dialer","field_capture","listings","calculator","assets","documents","payments","campaigns","enrichment","inventory"] as const;
 export type ProgramModule = typeof PROGRAM_MODULES[number];
 export type ProgramModules = Record<ProgramModule,boolean>;
 // Payments page is a Phase E placeholder: off for every program until then.
-export const DEFAULT_MODULES: ProgramModules = { dialer:true, field_capture:false, listings:false, calculator:true, assets:true, documents:true, payments:false };
+export const DEFAULT_MODULES: ProgramModules = { dialer:true, field_capture:false, listings:false, calculator:true, assets:true, documents:true, payments:false, campaigns:false, enrichment:true, inventory:false };
 const MODULE_TIER_FEATURE: Partial<Record<ProgramModule,string>> = {
   dialer:"dialer", field_capture:"field_mode", calculator:"playground", documents:"contracts",
+  campaigns:"campaigns", enrichment:"ai_enrichment",
 };
 export type CustomFieldType = "text"|"number"|"money"|"date"|"select"|"boolean"|"phone"|"email";
 export type CustomFieldEntity = "lead"|"opportunity";
@@ -50,6 +53,10 @@ export type ProgramConfig = {
   definition: ProgramDefinition;
   labels: ProgramLabels; modules: ProgramModules;
   customFields: CustomFieldDef[]; calculator: CalculatorConfig;
+  /** Deep config: pipelines/dispositions/documents/approvals/intake/dashboard/money. */
+  depth: ProgramDepth | null;
+  /** Owner-set retail markup % by inventory SKU (Tech & Devices). Empty = not set. */
+  inventoryMarkups: Record<string, number>;
 };
 const cf = (entity:CustomFieldEntity,key:string,label:string,type:CustomFieldType,extra:Partial<CustomFieldDef>={}):CustomFieldDef =>
   ({ entity,key,label,type,showInList:true,showInDetail:true,...extra });
@@ -57,45 +64,50 @@ const cf = (entity:CustomFieldEntity,key:string,label:string,type:CustomFieldTyp
 const SEED_UNIVERSAL: Record<string,{labels?:Partial<ProgramLabels>;modules?:Partial<ProgramModules>;customFields?:CustomFieldDef[];calculator?:CalculatorConfig}> = {
   "wholesaling": { labels:{ leads:"Seller Leads", pipeline:"Opportunities", partners:"Buyers", documents:"Contracts", calculator:"Playground / MAO", contacts:"Sellers",
       lead:"Seller Lead", opportunity:"Opportunity", partner:"Cash Buyer", asset:"Property", contact:"Seller", value:"Assignment Fee", score:"RELAS" },
-    modules:{ dialer:true, field_capture:true, listings:true, calculator:true, assets:true, documents:true },
+    modules:{ dialer:true, field_capture:true, listings:true, calculator:true, assets:true, documents:true, campaigns:true, enrichment:true, inventory:false },
     customFields:[ cf("lead","absentee_owner","Absentee Owner","boolean"), cf("lead","years_owned","Years Owned","number"),
       cf("opportunity","arv","ARV","money"), cf("opportunity","repair_estimate","Repair Estimate","money") ],
     calculator:{ formulaKey:"mao", inputs:["arv","repairs","assignment_fee"], outputs:["mao","offer_price"] } },
   "working-pros": { labels:{ leads:"Job Leads", pipeline:"Jobs Pipeline", partners:"Pros", documents:"Pro Agreements", calculator:"Job Quote", contacts:"Homeowners",
       lead:"Job Lead", opportunity:"Job", partner:"Pro", asset:"Job Site", contact:"Homeowner", value:"Job Value" },
-    modules:{ dialer:true, field_capture:false, listings:false, calculator:true, assets:true, documents:true },
+    modules:{ dialer:true, field_capture:false, listings:false, calculator:true, assets:true, documents:true, campaigns:false, enrichment:true, inventory:false },
     customFields:[ cf("lead","trade","Trade","text"), cf("lead","job_type","Job Type","text"), cf("opportunity","service_area","Service Area","text") ],
     calculator:{ formulaKey:"job_quote", inputs:["job_value","lead_fee"], outputs:["quote","pro_payout"] } },
   "solar": { labels:{ leads:"Homeowner Leads", pipeline:"Solar Pipeline", partners:"Solar Partner", documents:"Partner Paperwork", calculator:"Solar Estimate", contacts:"Homeowners",
       lead:"Homeowner Lead", opportunity:"Solar Deal", partner:"Solar Partner", asset:"Roof / Home", contact:"Homeowner", value:"Commission" },
-    modules:{ dialer:true, field_capture:true, listings:false, calculator:true, assets:true, documents:true },
+    modules:{ dialer:true, field_capture:true, listings:false, calculator:true, assets:true, documents:true, campaigns:false, enrichment:true, inventory:false },
     customFields:[ cf("lead","utility_bill","Monthly Utility Bill","money"), cf("lead","roof_age_years","Roof Age (years)","number") ],
     calculator:{ formulaKey:"solar_estimate", inputs:["utility_bill","system_size_kw"], outputs:["savings_estimate","commission_estimate"] } },
   "sofi-referrals": { labels:{ leads:"Referral Leads", pipeline:"Referral Pipeline", partners:"SoFi (Platform)", documents:"Referral Disclosures", calculator:"Bonus Estimate", contacts:"Friends",
       lead:"Referral Lead", opportunity:"Referral", partner:"Platform", asset:"Asset", contact:"Friend", value:"Referral Bonus" },
-    modules:{ dialer:false, field_capture:false, listings:false, calculator:true, assets:false, documents:true },
-    customFields:[ cf("lead","product_interest","Product Interest","select",{options:["Coach","Banking","Invest","Crypto","Loan"]}),
+    modules:{ dialer:false, field_capture:false, listings:false, calculator:true, assets:false, documents:true, campaigns:false, enrichment:true, inventory:false },
+    customFields:[ cf("lead","product_interest","Product Interest","select",{options:["Banking","Coach","Invest","Crypto","Medical/Dental Refi","Student Refi","Personal Loan","Private Student Loan"]}),
       cf("opportunity","funded_from_own_bank","Funded From Own Bank","boolean") ],
     calculator:{ formulaKey:"referral_bonus", inputs:["product","deposit_amount"], outputs:["bonus_estimate"] } },
   "tech-devices": { labels:{ leads:"Repair Inquiries", pipeline:"Repair Pipeline", partners:"Supplier", documents:"Repair Terms", calculator:"Repair Quote", contacts:"Customers",
       lead:"Repair Inquiry", opportunity:"Repair / Order", partner:"Supplier", asset:"Device", contact:"Customer", value:"Ticket Value" },
-    modules:{ dialer:false, field_capture:false, listings:true, calculator:true, assets:true, documents:true },
+    modules:{ dialer:false, field_capture:false, listings:true, calculator:true, assets:true, documents:true, campaigns:false, enrichment:true, inventory:true },
     customFields:[ cf("lead","device_model","Device Model","text"), cf("lead","issue","Issue","text"),
       cf("opportunity","screen_by_model","Screen (by model)","text") ],
     calculator:{ formulaKey:"repair_quote", inputs:["labor_hours","parts_cost"], outputs:["quote"] } },
   "merchant-world": { labels:{ leads:"Merchant Leads", pipeline:"Merchant Pipeline", partners:"Merchants", documents:"Merchant Agreements", calculator:"Margin / Commission", contacts:"Customers",
       lead:"Merchant Lead", opportunity:"Order", partner:"Merchant", asset:"Listing", contact:"Customer", value:"Order Value" },
-    modules:{ dialer:false, field_capture:false, listings:true, calculator:true, assets:true, documents:true },
+    modules:{ dialer:false, field_capture:false, listings:true, calculator:true, assets:true, documents:true, campaigns:true, enrichment:true, inventory:false },
     customFields:[ cf("lead","category","Category","text"), cf("opportunity","sku","SKU","text"), cf("opportunity","margin_percent","Margin %","number") ],
+    calculator:{ formulaKey:"merchant_margin", inputs:["sale_price","cost"], outputs:["margin","commission_10pct"] } },
+  "wear-goods": { labels:{ leads:"Merchant Leads", pipeline:"Wear & Goods Pipeline", partners:"Merchants", documents:"Merchant Agreements", calculator:"Margin / Commission", contacts:"Customers",
+      lead:"Merchant Lead", opportunity:"Order", partner:"Merchant", asset:"Item", contact:"Customer", value:"Order Value" },
+    modules:{ dialer:false, field_capture:false, listings:true, calculator:true, assets:true, documents:true, campaigns:true, enrichment:true, inventory:false },
+    customFields:[ cf("lead","category","Category","text"), cf("opportunity","grade","Condition Grade","select",{options:["DS","VNDS","9/10","8/10","Used"]}), cf("opportunity","size","Size","text") ],
     calculator:{ formulaKey:"merchant_margin", inputs:["sale_price","cost"], outputs:["margin","commission_10pct"] } },
   "home-build": { labels:{ leads:"Job Leads", pipeline:"Jobs Pipeline", partners:"Skilled Providers", documents:"Job Agreements", calculator:"Job Quote", contacts:"Homeowners",
       lead:"Job Lead", opportunity:"Job", partner:"Skilled Provider", asset:"Job Site", contact:"Homeowner", value:"Job Value" },
-    modules:{ dialer:true, field_capture:true, listings:false, calculator:true, assets:true, documents:true },
+    modules:{ dialer:true, field_capture:true, listings:false, calculator:true, assets:true, documents:true, campaigns:false, enrichment:true, inventory:false },
     customFields:[ cf("lead","trade","Trade","text"), cf("lead","scope","Scope","text"), cf("opportunity","provider_match","Provider Match","text") ],
     calculator:{ formulaKey:"job_quote", inputs:["job_value","materials"], outputs:["quote","affiliate_split"] } },
   "digital-services": { labels:{ leads:"Business Leads", pipeline:"Projects Pipeline", partners:"Contractors", documents:"Service Agreements", calculator:"Project Quote", contacts:"Clients",
       lead:"Business Lead", opportunity:"Project", partner:"Contractor", asset:"Project / Site", contact:"Client", value:"Project Value" },
-    modules:{ dialer:false, field_capture:false, listings:false, calculator:true, assets:true, documents:true },
+    modules:{ dialer:false, field_capture:false, listings:false, calculator:true, assets:true, documents:true, campaigns:false, enrichment:true, inventory:false },
     customFields:[ cf("lead","current_site","Current Site","text"), cf("lead","need","Need","text"), cf("opportunity","budget","Budget","money") ],
     calculator:{ formulaKey:"project_quote", inputs:["base_price","addons"], outputs:["quote","deposit"] } },
 };
@@ -106,6 +118,10 @@ function universalFor(slug:string, input:any, base?:ProgramConfig|null) {
     modules: { ...DEFAULT_MODULES, ...(seed.modules||{}), ...(base?.modules||{}), ...(input?.modules||{}), payments:false } as ProgramModules,
     customFields: (Array.isArray(input?.customFields) ? input.customFields : (base?.customFields ?? seed.customFields ?? [])) as CustomFieldDef[],
     calculator: { formulaKey:"generic_quote", inputs:[], outputs:[], ...(seed.calculator||{}), ...(base?.calculator||{}), ...(input?.calculator||{}) } as CalculatorConfig,
+    depth: (input?.depth && typeof input.depth==="object") ? input.depth : (base?.depth ?? PROGRAM_DEPTH[slug] ?? null),
+    inventoryMarkups: (input?.inventoryMarkups && typeof input.inventoryMarkups==="object" && !Array.isArray(input.inventoryMarkups))
+      ? Object.fromEntries(Object.entries(input.inventoryMarkups).filter(([,v])=>Number.isFinite(Number(v))).map(([k,v])=>[String(k),Number(v)]))
+      : { ...(base?.inventoryMarkups || {}) },
   };
 }
 export function programLabel(p:ProgramConfig, key:keyof ProgramLabels):string {
@@ -122,13 +138,15 @@ export function moduleEnabledForProgram(p:ProgramConfig, tier:TenantTier, module
 export const NAV_PROGRAM_PAGE_BY_HREF: Record<string,{page?:UniversalPage;module?:ProgramModule}> = {
   "/":{page:"dashboard"}, "/leads":{page:"leads"}, "/opportunities":{page:"pipeline"},
   "/properties":{page:"pipeline"}, "/buyers":{page:"partners"}, "/tasks":{page:"tasks"},
-  "/today":{page:"tasks"}, "/campaigns":{page:"campaigns"}, "/contracts":{page:"documents",module:"documents"},
+  "/today":{page:"tasks"}, "/contracts":{page:"documents",module:"documents"},
   "/documents":{page:"documents",module:"documents"}, "/lois":{page:"documents",module:"documents"},
   "/calculator":{page:"calculator",module:"calculator"}, "/playground":{page:"calculator",module:"calculator"},
   "/analytics":{page:"metrics"}, "/settings":{page:"settings"}, "/contacts":{page:"contacts"},
-  "/scripts":{page:"scripts"}, "/automations":{page:"automations"}, "/enrichment-review":{page:"enrichment"},
+  "/scripts":{page:"scripts"}, "/automations":{page:"automations"},
   "/phone":{module:"dialer"}, "/dialer":{module:"dialer"}, "/dialer-workspace":{module:"dialer"},
   "/dialer/workspace":{module:"dialer"}, "/field":{module:"field_capture"},
+  "/campaigns":{page:"campaigns",module:"campaigns"}, "/enrichment-review":{page:"enrichment",module:"enrichment"},
+  "/inventory":{module:"inventory"}, "/disposition":{module:"listings"},
 };
 export function programNavVisible(p:ProgramConfig, tier:TenantTier, href:string):boolean {
   const m = NAV_PROGRAM_PAGE_BY_HREF[href];
@@ -202,14 +220,15 @@ export function validateCustomFieldValues(defs:CustomFieldDef[], entity:CustomFi
   return {ok:true,values:out};
 }
 const baseRelas = { absentee:30, outOfState:10, yearsOwned10Plus:25, yearsOwned5Plus:15, yearsOwned2Plus:5, preForeclosure:20, probate:15, taxDelinquent:15, vacancy:10, highEquity:15, codeViolations:10, distressedSale:10 };
-function prog(p: Partial<ProgramConfig> & Pick<ProgramConfig,"slug"|"name"|"sells"|"audience"|"offer"|"pipelineStages"|"commissionRule">): ProgramConfig {
-  return { scripts:[], relasWeights:{...baseRelas}, channels:["mailer","campaigns"], features:{...INTERNAL_FEATURES}, monthlyPriceUsd:50, aiAssistantIncluded:true, definition: SEED_PROGRAM_DEFINITIONS[p.slug] ?? tbdProgramDefinition(p.name), ...universalFor(p.slug, p), ...p };
+function prog(p: Partial<ProgramConfig> & Pick<ProgramConfig,"slug"|"name"|"sells"|"audience"|"offer"|"commissionRule"> & {pipelineStages?:string[]}): ProgramConfig {
+  const depth = PROGRAM_DEPTH[p.slug] || null;
+  const pipelineStages = depth ? mainPipeline(depth).stages.map(st=>st.key) : (p.pipelineStages || []);
+  return { scripts:[], relasWeights:{...baseRelas}, channels:["mailer","campaigns"], features:{...INTERNAL_FEATURES}, monthlyPriceUsd:50, aiAssistantIncluded:true, definition: SEED_PROGRAM_DEFINITIONS[p.slug] ?? tbdProgramDefinition(p.name), ...universalFor(p.slug, p), ...p, pipelineStages };
 }
 export const DEFAULT_PROGRAM_SLUG = "wholesaling";
 export const SEED_PROGRAMS: ProgramConfig[] = [
   prog({ slug:"wholesaling", name:"Wholesaling / Ocean Luxe", sells:"Distressed-property seller deals, assigned to cash buyers", audience:"Wholesalers and acquisition teams",
-    offer:"Cash as-is offer, assignment fee at closing", pipelineStages:["lead","contacted","qualified","negotiating","under_contract","disposition","closed_paid","dead"],
-    scripts:[
+    offer:"Cash as-is offer, assignment fee at closing", scripts:[
       {key:"seller_intro",label:"DRAFT Seller intro",body:"DRAFT: Hi, this is Benjamin — I buy houses as-is for cash. Is selling something you'd consider if the number worked?"},
       {key:"qualification",label:"DRAFT Qualification",body:"DRAFT: What is your timeline, the condition/repairs needed, and the price that would make selling easy?"},
       {key:"offer",label:"DRAFT Offer",body:"DRAFT: Based on condition and comparable sales, I can offer cash as-is with no repairs. I may assign the contract to a buyer and profit — is that acceptable if the price works?"},
@@ -218,26 +237,29 @@ export const SEED_PROGRAMS: ProgramConfig[] = [
       {key:"voicemail_mail",label:"DRAFT Voicemail/mail",body:"DRAFT: Short callback + mailer follow-up referencing cash as-is offer; stop on opt-out."}],
     commissionRule:{closedDefinition:"Assignment fee paid at closing",payPath:"Title company disbursement",rateLabel:"Assignment fee; founding agents 70/30"}, channels:["mailer","campaigns","field_mode","contracts"] }),
   prog({ slug:"working-pros", name:"Working Pros", sells:"Homeowner job leads routed to local pros", audience:"Home-service pros and lead operators",
-    offer:"Pro membership / lead routing", pipelineStages:["new","contacted","quoted","booked","completed","closed_paid","dead"],
-    commissionRule:{closedDefinition:"Pro subscription or job paid",payPath:"Working Pros affiliate payout",rateLabel:"$3/mo affiliate residual per pro"} }),
+    offer:"Pro membership $9.99/mo list / lead routing to vetted pros",
+    commissionRule:{closedDefinition:"Job payment cleared (membership + residuals are separate ledgers)",payPath:"Homeowner/pro payment + affiliate payout",rateLabel:"$3/mo affiliate residual per pro, 30-day hold"} }),
   prog({ slug:"solar", name:"Solar", sells:"Solar appointments and installs", audience:"Solar setters and closers",
-    offer:"Solar consultation / appointment", pipelineStages:["door","contacted","appointment_set","sat","proposal","closed_paid","dead"],
+    offer:"Solar consultation / appointment via partner; fulfillment tracked survey→PTO after signing",
     commissionRule:{closedDefinition:"Install/commission paid by solar partner",payPath:"Solar partner commission",rateLabel:"Hourly + commission (partner terms)"}, channels:["field_mode","campaigns"] }),
-  prog({ slug:"sofi-referrals", name:"SoFi Referrals", sells:"SoFi Coach, Banking, Invest and Crypto referrals", audience:"Referral partners with a warm network",
-    offer:"Referral guidance, friend funds from own bank (P2P not eligible)", pipelineStages:["lead","qualified","coach_started","banking_started","funded","closed_paid","dead"],
+  prog({ slug:"sofi-referrals", name:"SoFi Referrals", sells:"Guided SoFi product starts, warm network only (Banking/Coach/Invest/Crypto + loan lanes)", audience:"Referral partners with a warm network",
+    offer:"8 sub-pipelines (Banking, Coach, Invest, Crypto, 4 loan lanes); friend funds from own bank (P2P/FedNow not eligible); disclose before link",
     commissionRule:{closedDefinition:"Referral bonus paid by SoFi",payPath:"SoFi referral program",rateLabel:"Per SoFi program terms; disclose connection, no self-referral"} }),
   prog({ slug:"tech-devices", name:"Tech & Devices", sells:"iPhone repair and phones/devices (dropship, no inventory)", audience:"Phone repair and device sellers",
-    offer:"iPhone repair $45/hr, screen by model; devices via supplier", pipelineStages:["inquiry","quoted","booked","in_repair","ready","closed_paid","dead"],
+    offer:"iPhone repair $45/hr, screen priced by model; devices/parts dropshipped via Logical Wireless, no inventory held",
     commissionRule:{closedDefinition:"Repair/device payment received",payPath:"Customer payment",rateLabel:"Repair $45/hr; device margin per order"} }),
-  prog({ slug:"merchant-world", name:"Merchant World / Wear & Goods", sells:"Streetwear, sneakers and merchant goods", audience:"Merchants and resellers",
-    offer:"Merchant storefront and BST lead routing", pipelineStages:["merchant_lead","onboarded","listed","order","shipped","closed_paid","dead"],
+  prog({ slug:"merchant-world", name:"Merchant World", sells:"Merchant storefront and BST lead routing (merchants supply items/photos; no own products)", audience:"Merchants and resellers",
+    offer:"Merchant storefront and BST lead routing; 10% commission, payout hold 7→5→3 days by rank",
     commissionRule:{closedDefinition:"Order paid and payout released",payPath:"Marketplace payout",rateLabel:"10% commission default"} }),
+  prog({ slug:"wear-goods", name:"Wear & Goods", sells:"Streetwear, sneakers and clothing, merchant-supplied, content-driven (Instagram BST)", audience:"Merchants, resellers and BST buyers",
+    offer:"Authenticated, graded listings with escrow-style payout hold; authentication + grading are hard stages",
+    commissionRule:{closedDefinition:"Payout released after authentication, delivery and rank hold",payPath:"Marketplace payout",rateLabel:"10% commission default; hold 7→5→3 days by rank"} }),
   prog({ slug:"home-build", name:"Home & Build", sells:"Skilled trades and home services (15 trades)", audience:"Tradespeople and home-service operators",
-    offer:"Job routing to skilled providers, affiliate fulfilment", pipelineStages:["job_lead","matched","quoted","scheduled","completed","closed_paid","dead"],
+    offer:"Job routing to skilled providers (15 trades), affiliate fulfilment; development track DRAFT/TBD alongside",
     commissionRule:{closedDefinition:"Job paid; affiliate bonus if routed",payPath:"Customer/provider payment",rateLabel:"Per-job / affiliate bonus, agreed before routing"} }),
   prog({ slug:"digital-services", name:"Digital Services", sells:"Web design, content and AI receptionist services", audience:"Local businesses and agencies",
-    offer:"Web design $250, content and AI services", pipelineStages:["lead","discovery","proposal","deposit","delivery","closed_paid","dead"],
-    commissionRule:{closedDefinition:"Client payment received",payPath:"Client payment",rateLabel:"Web design $250; other services per proposal"} }),
+    offer:"Website design $50 deposit / $250 full build; AI receptionist + content creation pricing OPEN",
+    commissionRule:{closedDefinition:"Final payment cleared (no launch/file release before final payment)",payPath:"Client payment",rateLabel:"Website $50 deposit + $200 balance ($250 total, confirm); AI/content pricing open"} }),
 ];
 export function seedProgram(slug: string): ProgramConfig | null {
   return SEED_PROGRAMS.find(p => p.slug === slug) || null;

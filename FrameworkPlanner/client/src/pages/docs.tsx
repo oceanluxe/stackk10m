@@ -12,6 +12,7 @@ import { useAuth } from "@/contexts/AuthContext";
 import { apiRequest } from "@/lib/queryClient";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { useLocation } from "wouter";
+import { useActiveProgramConfig } from "@/lib/programConfig";
 import { BookOpen, ChevronRight, FileText, Pencil, Plus, Search, Trash2, X, FolderOpen, Eye } from "lucide-react";
 import { toast } from "sonner";
 
@@ -35,6 +36,23 @@ export default function DocsPage() {
   const [searchInput, setSearchInput] = useState(initialParams.get("q") || "");
   const [searchTerm, setSearchTerm] = useState(initialParams.get("q") || "");
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  // Program-scoped playbook: defaults to the active program (garden = all).
+  const { slug: activeProgram, garden } = useActiveProgramConfig();
+  const [playbookKind, setPlaybookKind] = useState<"playbook" | "training">("playbook");
+  const [playbookOpen, setPlaybookOpen] = useState(true);
+  const { data: playbookList } = useQuery<any>({
+    queryKey: ["/api/docs/playbooks", activeProgram],
+    queryFn: async () => (await apiRequest("GET", `/api/docs/playbooks?program=${encodeURIComponent(activeProgram)}`)).json(),
+    retry: false,
+  });
+  const [playbookSlug, setPlaybookSlug] = useState<string | null>(null);
+  const effectivePlaybookSlug = playbookSlug || playbookList?.playbooks?.[0]?.programSlug || (garden ? null : activeProgram);
+  const { data: playbook } = useQuery<any>({
+    queryKey: ["/api/docs/playbooks/detail", effectivePlaybookSlug, playbookKind],
+    enabled: !!effectivePlaybookSlug && playbookOpen,
+    queryFn: async () => (await apiRequest("GET", `/api/docs/playbooks/${playbookKind}-${effectivePlaybookSlug}`)).json(),
+    retry: false,
+  });
 
   useEffect(() => {
     const t = setTimeout(() => setSearchTerm(searchInput.trim()), 350);
@@ -272,6 +290,35 @@ export default function DocsPage() {
             </Button>
             {page && <span className="text-sm font-medium truncate">{page.title}</span>}
           </div>
+
+          <section aria-label="Program playbook" className="border-b border-border bg-muted/10">
+            <div className="mx-auto flex max-w-3xl flex-wrap items-center gap-2 p-3 lg:px-8">
+              <BookOpen className="h-4 w-4 shrink-0" />
+              <strong className="min-w-0 flex-1 truncate text-sm">
+                {garden ? "Program playbooks (garden)" : "Program playbook"}
+              </strong>
+              {(playbookList?.playbooks || []).length > 1 && (
+                <select aria-label="Playbook program" className="min-h-11 max-w-[12rem] rounded-md border bg-background px-2 text-sm"
+                  value={effectivePlaybookSlug || ""} onChange={e => setPlaybookSlug(e.target.value)}>
+                  {playbookList.playbooks.map((pb: any) => (
+                    <option key={pb.programSlug} value={pb.programSlug}>{pb.name}</option>
+                  ))}
+                </select>
+              )}
+              <Button size="sm" variant={playbookKind === "playbook" ? "default" : "outline"} className="min-h-11"
+                onClick={() => { setPlaybookKind("playbook"); setPlaybookOpen(true); }}>Playbook</Button>
+              <Button size="sm" variant={playbookKind === "training" ? "default" : "outline"} className="min-h-11"
+                onClick={() => { setPlaybookKind("training"); setPlaybookOpen(true); }}>Training sheet</Button>
+              <Button size="sm" variant="ghost" className="min-h-11" onClick={() => setPlaybookOpen(!playbookOpen)}>
+                {playbookOpen ? "Hide" : "Show"}
+              </Button>
+            </div>
+            {playbookOpen && playbook?.body && (
+              <div className="mx-auto max-w-3xl overflow-x-auto p-4 pt-0 lg:px-8">
+                <MarkdownView source={playbook.body} />
+              </div>
+            )}
+          </section>
 
           {editing ? (
             <div className="max-w-5xl mx-auto p-4 lg:p-8">

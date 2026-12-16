@@ -11,17 +11,22 @@ export default function ProgramsPage() {
     queryFn: async () => (await apiRequest("GET","/api/public/programs")).json() });
   const programs = data?.programs?.length ? data.programs : SEED_PROGRAMS;
   return (
-    <main style={{maxWidth:1100,margin:"0 auto",padding:32}}>
+    <main style={{maxWidth:1100,margin:"0 auto",padding:"clamp(16px,4vw,32px)",boxSizing:"border-box",width:"100%"}}>
       <h1>Luxe RM — pick your sales program</h1>
       <p>One selling foundation, organised by sales program. $50/month per program,
         white label optional, AI assistant included and set up with you at activation.
         Closed means paid — every program shows its pay path.</p>
-      <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fill,minmax(260px,1fr))",gap:16}}>
+      <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fill,minmax(min(260px,100%),1fr))",gap:16}}>
         {programs.map((p:any)=>(
           <article key={p.slug} style={{border:"1px solid #ddd",borderRadius:12,padding:16}}>
             <h2>{p.name}</h2><p>{p.sells}</p><p><strong>For:</strong> {p.audience}</p>
             <p><strong>Offer:</strong> {p.offer}</p>
             <p><strong>Closed =</strong> {p.commissionRule?.closedDefinition} ({p.commissionRule?.rateLabel})</p>
+            {(() => { const seed = seedProgram(p.slug); const depth = seed?.depth; if (!depth) return null; return (
+              <p style={{fontSize:13}}><strong>{depth.pipelines.length} pipeline{depth.pipelines.length===1?"":"s"}</strong>
+                {" · "}{depth.pipelines.map((pl:any)=>pl.label).join(" · ")}
+                <br/><strong>Pre-closed:</strong> {depth.money.preClosedGate}
+                <br/><strong>Modules:</strong> {Object.entries(seed.modules).filter(([,v])=>v).map(([k])=>k.replace(/_/g," ")).join(", ")}</p>); })()}
             <p><strong>$50/month</strong> · White label optional · AI assistant included</p>
             <Link href={`/signup?program=${p.slug}`}>Start with {p.name}</Link>
           </article>))}
@@ -91,7 +96,7 @@ export function SetupWizardPage() {
       setResult(await res.json()); } catch(e:any){ setError(e?.message||"Import failed"); }
   }
   return (
-    <main style={{maxWidth:800,margin:"0 auto",padding:32}}>
+    <main style={{maxWidth:800,margin:"0 auto",padding:"clamp(16px,4vw,32px)",boxSizing:"border-box",width:"100%"}}>
       <h1>Set up your sales program</h1>
       <ol>{WIZARD_STEPS.map((s,i)=><li key={s.key} style={{fontWeight:i===step?700:400}}>{s.label}</li>)}</ol>
       {step===0 && <div><label>Program <select value={slug} onChange={e=>setSlug(e.target.value)}>
@@ -114,7 +119,7 @@ export function SetupWizardPage() {
         <h2>Program builder</h2>
         {canBuild ? <div>
           <p>Create, clone, or edit program config (stages, offer, commission, scoring). Admins and super admins only.</p>
-          <label>Program name <input value={buildName} onChange={e=>setBuildName(e.target.value)} placeholder="New program name" /></label>{" "}
+          <label>Program name <input style={{width:"100%",minHeight:44,boxSizing:"border-box"}} value={buildName} onChange={e=>setBuildName(e.target.value)} placeholder="New program name" /></label>{" "}
           <label>Sells <input value={buildSells} onChange={e=>setBuildSells(e.target.value)} /></label>{" "}
           <label>Offer <input value={buildOffer} onChange={e=>setBuildOffer(e.target.value)} /></label>{" "}
           <label>Pipeline stages (comma-separated) <input value={buildStages} onChange={e=>setBuildStages(e.target.value)} placeholder="lead, contacted, closed_paid" /></label>

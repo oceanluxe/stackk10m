@@ -68,6 +68,7 @@ const primaryNavigation = [
   { name: "Investor Approvals", href: "/admin/investors", icon: UserCheck },
   { name: "Disposition", href: "/disposition", icon: Handshake },
   { name: "Contracts", href: "/contracts", icon: FileText },
+  { name: "Inventory", href: "/inventory", icon: Briefcase },
 ];
 
 const menuGroups = [
