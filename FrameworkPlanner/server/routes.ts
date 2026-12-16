@@ -159,6 +159,9 @@ import { listPrograms, getProgram, saveProgram, cloneProgram, wizardImport } fro
 import { opportunityAssetToLegacyShape, universalOpportunitiesEnabled, validateAssetInput, validateOpportunityInput } from "../shared/opportunity-asset.js";
 import { applyBackfillPlan, createAsset, createUniversalOpportunity, getUniversalOpportunity, listAssets, listUniversalOpportunities, planBackfillFromDb, updateAsset, updateUniversalOpportunity } from "./services/opportunities/universal-store.js";
 import { SEED_PROGRAMS, WIZARD_STEPS, PROGRAM_BUILD_FORBIDDEN, ALL_PROGRAMS, canBuildPrograms, canUseGardenView, isGardenScope, moduleEnabledForProgram, programFeaturesForTier, scopeByProgram, seedProgram, validateCustomFieldValues, validateProgramConfig } from "../shared/programs.js";
+import { PROGRAM_DEPTH, SOFI_LANES, countByProgramStage, depthForProgram, mainPipeline, sofiBankingEstimate, validateStageAdvance } from "../shared/program-depth.js";
+import { buildPlaybookMarkdown, buildTrainingSheetMarkdown } from "../shared/program-playbooks.js";
+import { INVENTORY_ITEMS, inventoryBySku, inventorySummary, repairQuote, retailPrice, searchInventory } from "../shared/inventory.js";
 import { FEATURE_LABELS, INTERNAL_ONLY_FEATURES, activationProgress, setActivationStep, tenantFeatureForApiPath, validateBranding } from "../shared/tenant.js";
 import { sendContractSigningEmail, sendContractReminderEmail } from "./services/contracts/email.js";
 import { startContractReminderWorker } from "./cron/contract-reminders.js";
@@ -615,9 +618,10 @@ async function resolveProgramScope(req:any, res:any, user:any): Promise<{program
   }
   return { program: raw || null, garden:false, tier:config.tier };
 }
-async function requireProgramModule(req:any, res:any, user:any, module:any): Promise<boolean> {
-  const raw = typeof req.query?.program === "string" ? req.query.program.trim()
-    : typeof req.body?.programSlug === "string" ? req.body.programSlug.trim() : "";
+async function requireProgramModule(req:any, res:any, user:any, module:any, defaultProgram?: string): Promise<boolean> {
+  const raw = typeof req.query?.program === "string" && req.query.program.trim() ? req.query.program.trim()
+    : typeof req.body?.programSlug === "string" && req.body.programSlug.trim() ? req.body.programSlug.trim()
+    : (defaultProgram || "");
   if (!raw || isGardenScope(raw)) return true;
   const teamId = await getOrInitActiveTeamId(req, user.id);
   const { config } = await resolveTenant(teamId);
@@ -5641,6 +5645,7 @@ export async function registerRoutes(
       const user = await requireAuth(req, res);
       if (!user) return;
       if (!(await isFeatureEnabled(user.id, "campaigns", isFeatureBypassUser(user)))) return res.status(404).json({ message: "Not found" });
+      if (!(await requireProgramModule(req, res, user, "campaigns"))) return;
       const scope = await resolveProgramScope(req, res, user); if (!scope) return;
       const rows = await storage.getCampaigns(user.id);
       res.json(scopeByProgram(rows as any, scope.program));
@@ -5655,6 +5660,7 @@ export async function registerRoutes(
       if (!(await isFeatureEnabled(user.id, "campaigns", isFeatureBypassUser(user)))) return res.status(404).json({ message: "Not found" });
       const schema = z.object({ name: z.string().trim().min(1).max(120), programSlug: z.string().trim().max(60).optional() });
       const payload = schema.parse(req.body || {});
+      if (!(await requireProgramModule(req, res, user, "campaigns"))) return;
       // New campaigns start as "draft": build -> activate (M20 SMS gate) -> scheduler executes.
       const row = await storage.createCampaign({ userId: user.id, name: payload.name, status: "draft", programSlug: payload.programSlug || "wholesaling" } as any);
       res.status(201).json(row);
@@ -6920,6 +6926,10 @@ export async function registerRoutes(
       if (!v.ok) return res.status(422).json({ message:(v as any).error });
       const cf = await validateRecordCustomFields(req, user, "opportunity", v.value.programSlug || "wholesaling", req.body?.customFields, res);
       if (cf === null) return; if (cf !== undefined) v.value.customFields = cf;
+      if (v.value.stage) {
+        const gate = validateStageAdvance(v.value.programSlug || "wholesaling", v.value.stage, req.body?.stageEvidence || {});
+        if (!gate.ok) return res.status(422).json({ code:"STAGE_GATE_BLOCKED", message: gate.blockers.join("; "), blockers: gate.blockers });
+      }
       const opportunity = await updateUniversalOpportunity(parseInt(req.params.id, 10), v.value);
       if (!opportunity) return res.status(404).json({ message:"Opportunity not found" });
       res.json({ opportunity });
@@ -7024,6 +7034,221 @@ export async function registerRoutes(
   reg("get", "/api/programs/wizard/steps"); app.get("/api/programs/wizard/steps", async (req, res) => {
     const user = await requireAuth(req, res); if (!user) return;
     res.json({ steps: WIZARD_STEPS });
+  });
+  // ── Deep programs (Dec 16, 2026): per-program pipeline read path with
+  // truthful counts, stage-gate checks, playbooks, inventory, intake.
+  // Counts come from real rows; legacy stages map onto program stages and
+  // anything unmapped is reported explicitly, never dropped or invented.
+  async function programPipelineCounts(slug: string) {
+    const depth = depthForProgram(slug);
+    let leadStages: Array<string|null> = []; let oppStages: Array<string|null> = [];
+    let leadsAvailable = true; let oppsAvailable = true;
+    try {
+      const r: any = await db.execute(sql`SELECT status FROM leads WHERE program_slug = ${slug} AND archived_at IS NULL`);
+      leadStages = (r?.rows || []).map((x: any) => x.status);
+    } catch { leadsAvailable = false; }
+    try {
+      const r: any = await db.execute(sql`SELECT stage FROM properties WHERE program_slug = ${slug}`);
+      oppStages = (r?.rows || []).map((x: any) => x.stage);
+    } catch { oppsAvailable = false; }
+    return {
+      leads: { available: leadsAvailable, ...countByProgramStage(slug, leadStages) },
+      opportunities: { available: oppsAvailable, ...countByProgramStage(slug, oppStages) },
+      mainStages: depth ? mainPipeline(depth).stages : [],
+    };
+  }
+  reg("get", "/api/programs/:slug/pipeline"); app.get("/api/programs/:slug/pipeline", async (req, res) => {
+    try { const user = await requireAuth(req, res); if (!user) return;
+      const slug = String(req.params.slug);
+      const teamId = await getOrInitActiveTeamId(req, user.id);
+      const program = await getProgram(slug, teamId);
+      if (!program) return res.status(404).json({ message: "Program not found" });
+      const depth = depthForProgram(slug);
+      const counts = await programPipelineCounts(slug);
+      res.json({ program: { slug: program.slug, name: program.name, labels: program.labels, modules: program.modules,
+          pipelineStages: program.pipelineStages, commissionRule: program.commissionRule },
+        depth, counts, dashboardWidgets: depth?.dashboardWidgets || [],
+        closedDefinition: "Closed = paid" });
+    } catch (e:any) { res.status(500).json({ message:e.message }); }
+  });
+  reg("get", "/api/programs/pipeline-summary"); app.get("/api/programs/pipeline-summary", async (req, res) => {
+    try { const user = await requireAuth(req, res); if (!user) return;
+      const scope = await resolveProgramScope(req, res, user); if (!scope) return;
+      const slugs = scope.garden ? Object.keys(PROGRAM_DEPTH) : [scope.program || "wholesaling"];
+      const summary: Record<string, any> = {};
+      for (const slug of slugs) summary[slug] = await programPipelineCounts(slug);
+      res.json({ garden: scope.garden, programs: summary });
+    } catch (e:any) { res.status(500).json({ message:e.message }); }
+  });
+  reg("post", "/api/programs/:slug/stage-check"); app.post("/api/programs/:slug/stage-check", async (req, res) => {
+    try { const user = await requireAuth(req, res); if (!user) return;
+      const slug = String(req.params.slug);
+      if (!depthForProgram(slug)) return res.status(404).json({ message: "Program not found" });
+      const gate = validateStageAdvance(slug, String(req.body?.toStage || ""), req.body?.evidence || {});
+      res.status(gate.ok ? 200 : 422).json({ ok: gate.ok, blockers: gate.blockers, stage: gate.stage });
+    } catch (e:any) { res.status(500).json({ message:e.message }); }
+  });
+  reg("get", "/api/programs/sofi/lanes"); app.get("/api/programs/sofi/lanes", async (req, res) => {
+    try { const user = await requireAuth(req, res); if (!user) return;
+      res.json({ lanes: SOFI_LANES.map(l => ({ key:l.key, label:l.label, currency:l.currency,
+        referrerPayout:l.referrerPayout, friendPayout:l.friendPayout, clock:l.clock,
+        qualification:l.qualification, clawback:l.clawback, linkStatus:l.linkStatus,
+        stages:l.pipeline.stages.map(st=>st.key) })),
+        capUsdPerYear: 10000, verifiedAt: "2026-11-15",
+        warning: "Re-verify current SoFi terms before quoting. Cash/points/SOFID/stock are separate ledgers." });
+    } catch (e:any) { res.status(500).json({ message:e.message }); }
+  });
+  reg("post", "/api/programs/sofi/banking-estimate"); app.post("/api/programs/sofi/banking-estimate", async (req, res) => {
+    try { const user = await requireAuth(req, res); if (!user) return;
+      res.json(sofiBankingEstimate({ depositUsd: Number(req.body?.depositUsd || 0),
+        boosted: Boolean(req.body?.boosted), fundingChannel: req.body?.fundingChannel,
+        holdMaintainedUsd: req.body?.holdMaintainedUsd === undefined ? undefined : Number(req.body.holdMaintainedUsd) }));
+    } catch (e:any) { res.status(500).json({ message:e.message }); }
+  });
+  // Program-scoped playbooks in Docs (generated from live config; garden = all).
+  reg("get", "/api/docs/playbooks"); app.get("/api/docs/playbooks", async (req, res) => {
+    try { const user = await requireAuth(req, res); if (!user) return;
+      const scope = await resolveProgramScope(req, res, user); if (!scope) return;
+      const teamId = await getOrInitActiveTeamId(req, user.id);
+      const programs = await listPrograms(teamId);
+      const wanted = scope.garden ? programs : programs.filter(p => p.slug === (scope.program || "wholesaling"));
+      res.json({ garden: scope.garden, playbooks: wanted.filter(p => depthForProgram(p.slug)).map(p => ({
+        programSlug: p.slug, name: p.name,
+        title: `${p.name} — Playbook`, slug: `playbook-${p.slug}`,
+        trainingSlug: `training-${p.slug}`,
+      })) });
+    } catch (e:any) { res.status(500).json({ message:e.message }); }
+  });
+  reg("get", "/api/docs/playbooks/:slug"); app.get("/api/docs/playbooks/:slug", async (req, res) => {
+    try { const user = await requireAuth(req, res); if (!user) return;
+      const raw = String(req.params.slug).replace(/^(playbook|training)-/, "");
+      const training = String(req.params.slug).startsWith("training-");
+      const teamId = await getOrInitActiveTeamId(req, user.id);
+      const program = await getProgram(raw, teamId);
+      const depth = depthForProgram(raw);
+      if (!program || !depth) return res.status(404).json({ message: "Playbook not found" });
+      res.json({ programSlug: raw, name: program.name, training,
+        title: training ? `${program.name} — Training Sheet` : `${program.name} — Playbook`,
+        body: training ? buildTrainingSheetMarkdown(program as any, depth) : buildPlaybookMarkdown(program as any, depth) });
+    } catch (e:any) { res.status(500).json({ message:e.message }); }
+  });
+  // Tech & Devices inventory (module-gated; seed = verified public list only).
+  reg("get", "/api/inventory"); app.get("/api/inventory", async (req, res) => {
+    try { const user = await requireAuth(req, res); if (!user) return;
+      if (!(await requireProgramModule(req, res, user, "inventory", "tech-devices"))) return;
+      const teamId = await getOrInitActiveTeamId(req, user.id);
+      const program = await getProgram("tech-devices", teamId);
+      const markups = program?.inventoryMarkups || {};
+      const { limit, offset } = parseLimitOffset(req.query);
+      const found = searchInventory({ q: String(req.query.q || ""), category: String(req.query.category || ""),
+        limit: limit || 100, offset });
+      res.json({ ...found, summary: inventorySummary(markups),
+        items: found.items.map(i => ({ ...i, retailMarkupPercent: markups[i.sku] ?? i.retailMarkupPercent,
+          retail: retailPrice(i, markups[i.sku] ?? null) })) });
+    } catch (e:any) { res.status(500).json({ message:e.message }); }
+  });
+  reg("get", "/api/inventory/:sku"); app.get("/api/inventory/:sku", async (req, res) => {
+    try { const user = await requireAuth(req, res); if (!user) return;
+      if (!(await requireProgramModule(req, res, user, "inventory", "tech-devices"))) return;
+      const item = inventoryBySku(String(req.params.sku));
+      if (!item) return res.status(404).json({ message: "Inventory item not found (UNVERIFIED prices are flagged, not seeded)" });
+      const teamId = await getOrInitActiveTeamId(req, user.id);
+      const program = await getProgram("tech-devices", teamId);
+      const markup = program?.inventoryMarkups?.[item.sku] ?? null;
+      res.json({ item: { ...item, retailMarkupPercent: markup }, retail: retailPrice(item, markup) });
+    } catch (e:any) { res.status(500).json({ message:e.message }); }
+  });
+  reg("post", "/api/inventory/repair-quote"); app.post("/api/inventory/repair-quote", async (req, res) => {
+    try { const user = await requireAuth(req, res); if (!user) return;
+      if (!(await requireProgramModule(req, res, user, "inventory", "tech-devices"))) return;
+      const quote = repairQuote({ model: String(req.body?.model || ""),
+        laborHours: Number(req.body?.laborHours ?? 1),
+        partCostUsd: req.body?.partCostUsd === undefined ? null : Number(req.body.partCostUsd) });
+      res.status(quote.ok ? 200 : 422).json(quote);
+    } catch (e:any) { res.status(500).json({ message:e.message }); }
+  });
+  // Retail markup is owner-set: program builders (admins/super admins) only.
+  reg("patch", "/api/inventory/markup"); app.patch("/api/inventory/markup", async (req, res) => {
+    try { const ctx = await requireProgramBuilder(req, res); if (!ctx) return;
+      const sku = String(req.body?.sku || "").trim();
+      const markup = req.body?.markupPercent === null ? null : Number(req.body?.markupPercent);
+      if (!inventoryBySku(sku)) return res.status(404).json({ message: "Inventory item not found" });
+      if (markup !== null && (!Number.isFinite(markup) || markup < 0 || markup > 1000))
+        return res.status(422).json({ message: "markupPercent must be 0-1000 or null to clear" });
+      const program = await getProgram("tech-devices", ctx.teamId);
+      if (!program) return res.status(404).json({ message: "Program not found" });
+      const inventoryMarkups = { ...(program.inventoryMarkups || {}) };
+      if (markup === null) delete inventoryMarkups[sku]; else inventoryMarkups[sku] = markup;
+      try {
+        await saveProgram({ program: { ...program, inventoryMarkups }, teamId: ctx.teamId, userId: ctx.user.id });
+      } catch (e:any) {
+        return res.status(503).json({ message: "Markup not persisted: programs table unavailable (migrations parked). " + e.message, persisted: false });
+      }
+      res.json({ sku, markupPercent: markup, persisted: true,
+        retail: retailPrice(inventoryBySku(sku)!, markup) });
+    } catch (e:any) { res.status(500).json({ message:e.message }); }
+  });
+  // Radar → CRM intake. Radars authenticate with an lxrm_ API key (or a
+  // session) and POST here; Discord stays the notification layer. Intake
+  // validates per-program required fields, dedupes on source+externalId,
+  // and never auto-contacts anyone. Shared lead ID = returned lead id.
+  reg("post", "/api/intake/leads"); app.post("/api/intake/leads", async (req, res) => {
+    try { const user = await requireAuth(req, res); if (!user) return;
+      const body = req.body || {};
+      const programSlug = String(body.programSlug || "").trim();
+      const source = String(body.source || "").trim();
+      const externalId = String(body.externalId || body.postId || "").trim();
+      if (!programSlug || !depthForProgram(programSlug))
+        return res.status(422).json({ message: "programSlug must be one of: " + Object.keys(PROGRAM_DEPTH).join(", ") });
+      if (!source) return res.status(422).json({ message: "source is required on every intake record" });
+      if (!externalId) return res.status(422).json({ message: "externalId (post ID / dedupe key) is required" });
+      const teamId = await getOrInitActiveTeamId(req, user.id);
+      const program = await getProgram(programSlug, teamId);
+      const cf = await validateRecordCustomFields(req, user, "lead", programSlug, body.customFields, res);
+      if (cf === null) return;
+      const depth = depthForProgram(programSlug)!;
+      const provided = new Set([...Object.keys(body), ...Object.keys(cf || {})]);
+      const fieldAliases: Record<string,string[]> = {
+        address:["address"], city:["city"], state:["state"], zipCode:["zipCode","zip"], ownerName:["ownerName","name","title"],
+        trade:["trade"], serviceArea:["serviceArea","area"], permalink:["permalink","url"], homeownerName:["homeownerName","name","title"],
+        utility:["utility"], monthlyBill:["monthlyBill"], friendName:["friendName","name","title"],
+        directRelationshipBasis:["directRelationshipBasis"], productFit:["productFit","product_interest"],
+        disclosureGiven:["disclosureGiven"], existingSofiProductCheck:["existingSofiProductCheck"],
+        deviceModel:["deviceModel","device_model"], issue:["issue"], contact:["contact","ownerPhone","phone","ownerEmail","email"],
+        merchantIdentity:["merchantIdentity","name","title"], category:["category"], inventoryPhotos:["inventoryPhotos","photos"],
+        pricing:["pricing","price"], fulfilmentMethod:["fulfilmentMethod"], photos:["photos","inventoryPhotos"],
+        size:["size"], grade:["grade"], price:["price","pricing"], authenticityEvidence:["authenticityEvidence"],
+        scope:["scope"], area:["area","serviceArea"], timeline:["timeline"], budget:["budget"],
+        businessName:["businessName","name","title"], decisionMaker:["decisionMaker"],
+        currentWebPresence:["currentWebPresence","current_site"], need:["need"], budgetSignal:["budgetSignal","budget"],
+      };
+      const missing = depth.intake.requiredFields.filter(f =>
+        !(fieldAliases[f] || [f]).some(a => provided.has(a) && String(body[a] ?? (cf || {})[a] ?? "").trim() !== ""));
+      if (missing.length)
+        return res.status(422).json({ message: "Missing required intake fields for " + programSlug + ": " + missing.join(", "), missing });
+      const dedupeKey = "intake:" + programSlug + ":" + source + ":" + externalId;
+      try {
+        const dup: any = await db.execute(sql`SELECT id FROM leads WHERE dedupe_key = ${dedupeKey} LIMIT 1`);
+        if ((dup as any).rows?.length)
+          return res.status(409).json({ message: "Duplicate intake lead", leadId: (dup as any).rows[0].id, dedupeKey });
+      } catch {}
+      const lead = await storage.createLead({
+        address: String(body.address || body.title || body.name || "Intake lead (no address supplied)").slice(0, 255),
+        city: String(body.city || "Unknown").slice(0, 100),
+        state: String(body.state || "FL").slice(0, 2).toUpperCase(),
+        zipCode: String(body.zipCode || body.zip || "00000").slice(0, 10),
+        ownerName: String(body.ownerName || body.name || body.title || "Unknown").slice(0, 255),
+        ownerPhone: body.ownerPhone || body.phone || null,
+        ownerEmail: body.ownerEmail || body.email || null,
+        source, programSlug, dedupeKey,
+        status: "new",
+        customFields: cf || {},
+        notes: JSON.stringify({ intake: true, externalId, permalink: body.permalink || body.url || null,
+          score: body.score ?? null, programSlug, source }),
+      } as any);
+      res.status(201).json({ leadId: lead.id, programSlug, source, externalId, dedupeKey,
+        sharedLeadId: lead.id, autoContacted: false });
+    } catch (e:any) { res.status(500).json({ message:e.message }); }
   });
   // Gap 4: queue a mailer (manual send only — nothing sends here). Enrollment
   // is keyed to the opportunity; a source lead is optional (fixes the old
@@ -7677,6 +7902,26 @@ export async function registerRoutes(
         if (!ok) return;
       }
       const before = await storage.getPropertyById(id);
+      // Deep programs: a program-stage move (status or stage carrying a
+      // program stage key) is gate-checked and stored on stage so the
+      // per-program board read path is truthful. Document/approval gates
+      // block advance; closed_paid needs payment evidence.
+      // Legacy wholesaling status vocabulary (status:"under_contract") is
+      // not a program-stage move; wholesaling stage moves go through the
+      // validated stage-change endpoint. Gate explicit stage moves for
+      // every program, plus board status moves for non-wholesaling programs.
+      const explicitStageMove = String((partial as any).stage || "").trim();
+      const programStageMove = explicitStageMove || String((partial as any).status || "").trim();
+      const recordProgram = String((partial as any).programSlug || (before as any)?.programSlug || "wholesaling");
+      const recordDepth = depthForProgram(recordProgram);
+      if (programStageMove && (explicitStageMove || recordProgram !== "wholesaling") && recordDepth && recordDepth.pipelines.some(pl => pl.stages.some(st => st.key === programStageMove))
+          && programStageMove !== String((before as any)?.stage || "")
+          && programStageMove !== String((before as any)?.status || "")) {
+        const gate = validateStageAdvance(recordProgram, programStageMove, (req.body as any)?.stageEvidence || {});
+        if (!gate.ok) return res.status(422).json({ code:"STAGE_GATE_BLOCKED", message: gate.blockers.join("; "), blockers: gate.blockers });
+        (partial as any).stage = programStageMove;
+        (partial as any).stageChangedAt = new Date();
+      }
       if (before) {
         const merged: any = { ...(before as any), ...(partial as any) };
         if (merged.address && merged.city && merged.state && merged.zipCode) {

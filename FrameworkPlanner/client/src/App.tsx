@@ -89,6 +89,7 @@ const AuditPage = React.lazy(() => import("@/pages/audit"));
 const AuditLogPage = React.lazy(() => import("@/pages/audit-log"));
 const EnrichmentReviewPage = React.lazy(() => import("@/pages/enrichment-review"));
 const ProgramsPage = React.lazy(() => import("@/pages/programs"));
+const InventoryPage = React.lazy(() => import("@/pages/inventory"));
 const SetupWizardPage = React.lazy(() => import("@/pages/programs").then(m => ({ default: m.SetupWizardPage })));
 const TeamPulsePage = React.lazy(() => import("@/pages/team-pulse"));
 // INVESTOR-PORTAL-P2: separate investor UI shell (flag-gated inside the module).
@@ -286,6 +287,7 @@ function Router() {
       <Route path="/companies" component={() => <ProtectedRoute component={CompaniesPage} />} />
       <Route path="/documents" component={() => <ProtectedRoute component={DocumentsPage} />} />
       <Route path="/docs" component={() => <ProtectedRoute component={DocsPage} />} />
+      <Route path="/inventory" component={() => <ProtectedRoute component={InventoryPage} />} />
       <Route path="/automations" component={() => <ProtectedRoute component={AutomationsPage} />} />
       <Route path="/audit" component={() => <ProtectedRoute component={AuditPage} />} />
       <Route path="/audit-log" component={() => <ProtectedRoute component={AuditLogPage} />} />

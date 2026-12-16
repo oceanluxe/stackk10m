@@ -7,6 +7,7 @@ import { useMemo } from "react";
 import { MotivationalBanner } from "@/components/dashboard/MotivationalBanner";
 import { PendingDocsBanner } from "@/components/onboarding/PendingDocsBanner";
 import { PipelineBar } from "@/components/dashboard/PipelineBar";
+import { ProgramPipelinePanel } from "@/components/dashboard/ProgramPipelinePanel";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Button } from "@/components/ui/button";
@@ -462,6 +463,7 @@ export default function Dashboard() {
       <MotivationalBanner />
       <PendingDocsBanner />
       <PipelineBar />
+      <ProgramPipelinePanel />
       <div className="flex flex-col gap-2">
         <h1 className="text-3xl font-bold tracking-tight text-foreground" data-testid="page-title">{garden ? "All Programs (Garden)" : programLabel(program, "dashboard")}</h1>
         <p className="text-muted-foreground">{garden ? "Every program, one garden view." : `Overview of ${program.name} operations and performance metrics.`}</p>

@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { OPPORTUNITY_PIPELINE_COLUMNS } from "@shared/pipeline-stages";
+import { depthForProgram, mainPipeline, mapLegacyStage } from "@shared/program-depth";
 import { Layout } from "@/components/layout/Layout";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -792,6 +793,12 @@ export default function Opportunities() {
     OPPORTUNITY_PIPELINE_COLUMNS;
   const canonicalStageValues = new Set(CANONICAL_OPPORTUNITY_STAGES.map((s) => s.value));
   const pipelineColumns = useMemo(() => {
+    // Deep programs: non-wholesaling programs board on their own pipeline
+    // stages (entry/exit gates in program config), not wholesaling columns.
+    if (activeProgram && activeProgram !== "wholesaling" && activeProgram !== "all") {
+      const depth = depthForProgram(activeProgram);
+      if (depth) return mainPipeline(depth).stages.map(st => ({ value: st.key, label: st.label }));
+    }
     const cols = (opportunityPipelineConfig as any)?.columns;
     if (Array.isArray(cols) && cols.length) {
       const mapped = cols
@@ -800,7 +807,7 @@ export default function Opportunities() {
       if (mapped.some((c: any) => canonicalStageValues.has(c.value))) return mapped;
     }
     return CANONICAL_OPPORTUNITY_STAGES;
-  }, [opportunityPipelineConfig]);
+  }, [opportunityPipelineConfig, activeProgram]);
   const statusFilterToStage = (value: string): string | null => {
     const map: Record<string, string> = { active: "lead", negotiation: "negotiating", pending: "in_disposition", withdrawn: "dead" };
     return map[value] ?? value;
@@ -1236,10 +1243,16 @@ export default function Opportunities() {
         <TabsContent value="pipeline" className="mt-4">
           <PipelineBoard
             columns={pipelineColumns}
-            columnCounts={!searchQuery && statusFilter === "all" && statusInFilter.length === 0 && dealTypeFilter === "all" ? truthful?.opportunitiesByStage ?? null : null}
+            columnCounts={activeProgram === "wholesaling" && !searchQuery && statusFilter === "all" && statusInFilter.length === 0 && dealTypeFilter === "all" ? truthful?.opportunitiesByStage ?? null : null}
             items={filteredProperties}
             getId={(p: any) => p.id}
-            getStatus={(p: any) => (p.stage ? String(p.stage) : p.status ? statusFilterToStage(String(p.status)) : null)}
+            getStatus={(p: any) => {
+              if (activeProgram && activeProgram !== "wholesaling" && activeProgram !== "all") {
+                const depth = depthForProgram(activeProgram);
+                if (depth) return mapLegacyStage(depth, p.stage) || mapLegacyStage(depth, p.status);
+              }
+              return p.stage ? String(p.stage) : p.status ? statusFilterToStage(String(p.status)) : null;
+            }}
             emptyText="No opportunities"
             onMoveItem={(p: any, stage) => quickUpdatePropertyMutation.mutate({ id: p.id, data: { status: stage } })}
             renderItem={(p: any) => (
