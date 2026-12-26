@@ -26,6 +26,8 @@ import {
   leads,
   parcelKeyFor,
 } from "../shared-schema.js";
+// PARKED-COLUMNS-HOTFIX: prod-existing column subsets (see parked-columns-hotfix.ts)
+import { leadsProd } from "../parked-columns-hotfix.js";
 import { emitAutomationEvent } from "../routes/automation.js";
 
 const SCORE_WEIGHTS: Record<string, number> = {
@@ -109,7 +111,7 @@ export async function promoteParcelToLead(
   // sortKey=highest_score / scoreMin filters prioritize distressed parcels
   // in the Intake work queue. The lead-scoring engine may refine it later.
   const [lead] = await db
-    .insert(leads)
+    .insert(leadsProd)
     .values({
       address: parcel.address,
       city: parcel.city,

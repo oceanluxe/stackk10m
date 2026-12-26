@@ -18,6 +18,8 @@ import {
   properties,
   users,
 } from "../shared-schema.js";
+// PARKED-COLUMNS-HOTFIX: prod-existing column subsets (see parked-columns-hotfix.ts)
+import { leadsProd, propertiesProd, buyersProd } from "../parked-columns-hotfix.js";
 import type { InsertBuyer, InsertContact, InsertLead, InsertProperty } from "../shared-schema.js";
 import type { ImportApprovalStatus } from "./import-approval.js";
 
@@ -1180,16 +1182,16 @@ export async function processImportJob(jobId: number, limits: JobRunLimits = {})
 
         if (keys.length) {
           if (entityType === "lead") {
-            const existing = await tx.select().from(leads).where(inArray(leads.dedupeKey, keys));
+            const existing = await tx.select().from(leadsProd).where(inArray(leads.dedupeKey, keys));
             for (const e of existing) existingByKey.set(String(e.dedupeKey || ""), e);
           } else if (entityType === "opportunity") {
-            const existing = await tx.select().from(properties).where(inArray(properties.dedupeKey, keys));
+            const existing = await tx.select().from(propertiesProd).where(inArray(properties.dedupeKey, keys));
             for (const e of existing) existingByKey.set(String(e.dedupeKey || ""), e);
           } else if (entityType === "contact") {
             const existing = await tx.select().from(contacts).where(inArray(contacts.dedupeKey, keys));
             for (const e of existing) existingByKey.set(String((e as any).dedupeKey || ""), e);
           } else {
-            const existing = await tx.select().from(buyers).where(inArray(buyers.dedupeKey, keys));
+            const existing = await tx.select().from(buyersProd).where(inArray(buyers.dedupeKey, keys));
             for (const e of existing) existingByKey.set(String((e as any).dedupeKey || ""), e);
           }
         }
@@ -1200,13 +1202,13 @@ export async function processImportJob(jobId: number, limits: JobRunLimits = {})
           if (!existing) {
             if (!dryRun) {
               if (entityType === "lead") {
-                await tx.insert(leads).values({ ...(c.data as any), dedupeKey: c.key } as any);
+                await tx.insert(leadsProd).values({ ...(c.data as any), dedupeKey: c.key } as any);
               } else if (entityType === "opportunity") {
-                await tx.insert(properties).values({ ...(c.data as any), dedupeKey: c.key } as any);
+                await tx.insert(propertiesProd).values({ ...(c.data as any), dedupeKey: c.key } as any);
               } else if (entityType === "contact") {
                 await tx.insert(contacts).values({ ...(c.data as any), dedupeKey: c.key } as any);
               } else {
-                await tx.insert(buyers).values({ ...(c.data as any), dedupeKey: c.key } as any);
+                await tx.insert(buyersProd).values({ ...(c.data as any), dedupeKey: c.key } as any);
               }
             }
             createdCount += 1;
@@ -1242,13 +1244,13 @@ export async function processImportJob(jobId: number, limits: JobRunLimits = {})
           }
 
           if (entityType === "lead") {
-            await tx.update(leads).set(patch).where(eq(leads.id, existing.id));
+            await tx.update(leadsProd).set(patch).where(eq(leads.id, existing.id));
           } else if (entityType === "opportunity") {
-            await tx.update(properties).set(patch).where(eq(properties.id, existing.id));
+            await tx.update(propertiesProd).set(patch).where(eq(properties.id, existing.id));
           } else if (entityType === "contact") {
             await tx.update(contacts).set(patch).where(eq(contacts.id, existing.id));
           } else {
-            await tx.update(buyers).set(patch).where(eq(buyers.id, existing.id));
+            await tx.update(buyersProd).set(patch).where(eq(buyers.id, existing.id));
           }
           updatedCount += 1;
         }

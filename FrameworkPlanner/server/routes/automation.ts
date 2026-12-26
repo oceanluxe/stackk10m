@@ -33,6 +33,8 @@ import {
   SIGNAL_SEVERITIES,
   AUTOMATION_EVENTS,
 } from "../shared-schema.js";
+// PARKED-COLUMNS-HOTFIX: prod-existing column subsets (see parked-columns-hotfix.ts)
+import { leadsProd } from "../parked-columns-hotfix.js";
 import { validateApiKey } from "../services/api-keys.js";
 
 async function requireSession(req: Request, res: Response) {
@@ -362,7 +364,7 @@ export function registerAutomationRoutes(app: Express) {
               .where(eq(leads.dedupeKey, dedupeKey)).limit(1);
             if (dup) { skipped++; continue; }
           }
-          const [row] = await db.insert(leads).values({
+          const [row] = await db.insert(leadsProd).values({
             address: String(r.address).slice(0, 255),
             city: String(r.city).slice(0, 100),
             state: String(r.state).slice(0, 2),

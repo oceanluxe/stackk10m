@@ -45,8 +45,8 @@ export async function wizardImport(input: { programSlug: string; csv: string; dr
     for (const [i, r] of parsed.accepted.entries()) {
       try {
         await db.execute(sql`
-          INSERT INTO leads (address, city, state, zip_code, owner_name, owner_phone, owner_email, source, program_slug)
-          VALUES (${r.address}, ${r.city || "Unknown"}, ${r.state || "FL"}, ${r.zipCode || "00000"}, ${r.ownerName}, ${r.ownerPhone}, ${r.ownerEmail}, 'setup-wizard-import', ${input.programSlug})`);
+          INSERT INTO leads (address, city, state, zip_code, owner_name, owner_phone, owner_email, source)
+          VALUES (${r.address}, ${r.city || "Unknown"}, ${r.state || "FL"}, ${r.zipCode || "00000"}, ${r.ownerName}, ${r.ownerPhone}, ${r.ownerEmail}, 'setup-wizard-import')`); // PARKED-COLUMNS-HOTFIX: program_slug column parked; rows implicitly wholesaling
         inserted++;
       } catch (e: any) { errors.push({ line: i + 2, reason: `Insert failed: ${e?.message || "unknown"}` }); }
     }
