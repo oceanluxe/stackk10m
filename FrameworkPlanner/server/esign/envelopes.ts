@@ -22,6 +22,8 @@ import {
   contractTemplates,
   contracts,
 } from "../shared-schema.js";
+// PARKED-COLUMNS-HOTFIX: prod-existing column subsets (see parked-columns-hotfix.ts)
+import { contractsProd } from "../parked-columns-hotfix.js";
 import { mergeTemplate } from "../services/esign/merge.js";
 import {
   appendAuditEvent,
@@ -225,7 +227,7 @@ export async function createEnvelopeFromTemplate(rawInput: unknown, createdByUse
     const propertyId = Number(md.propertyId ?? md.property_id);
     if (Number.isInteger(propertyId) && propertyId > 0) {
       const [c] = await db
-        .insert(contracts)
+        .insert(contractsProd)
         .values({
           propertyId,
           title: input.title || (template as any).name || "E-sign contract",
@@ -593,7 +595,7 @@ async function finalizeEnvelope(envelopeId: number, reqMeta: { ip?: string; user
     await appendNotificationLog(envelopeId, { kind: "completion", signerId: s.id, ...n });
   }
 
-  await db.update(contracts).set({ status: "executed", executedAt: completedAt } as any)
+  await db.update(contractsProd).set({ status: "executed", executedAt: completedAt } as any)
     .where(eq(contracts.id, (env as any).contractId));
 
   return buildCertificate(envelopeId);

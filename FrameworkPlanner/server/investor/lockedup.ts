@@ -29,6 +29,8 @@ import {
   documentVersions,
   properties,
 } from "../shared-schema.js";
+// PARKED-COLUMNS-HOTFIX: prod-existing column subsets (see parked-columns-hotfix.ts)
+import { contractsProd, propertiesProd, buyersProd } from "../parked-columns-hotfix.js";
 import type { InvestorStore } from "./store.js";
 import { InvestorError, requireActiveInvestor } from "./service.js";
 import {
@@ -181,7 +183,7 @@ async function envelopeSigners(envelopeId: number): Promise<SignerRow[]> {
  */
 export async function evaluateLockedUpGate(contractId: number): Promise<LockedUpGateResult> {
   const reqs: GateRequirement[] = [];
-  const [contract] = await db.select().from(contracts).where(eq(contracts.id, contractId)).limit(1);
+  const [contract] = await db.select().from(contractsProd).where(eq(contracts.id, contractId)).limit(1);
 
   if (!contract) {
     return {
@@ -405,7 +407,7 @@ async function audit(contractId: number, eventType: string, payload: unknown, ac
 
 /** Load the CRM contract and confirm it belongs to this investor's buyer link. */
 async function investorContract(contractId: number, buyerId: number) {
-  const [contract] = await db.select().from(contracts).where(eq(contracts.id, contractId)).limit(1);
+  const [contract] = await db.select().from(contractsProd).where(eq(contracts.id, contractId)).limit(1);
   if (!contract) throw new InvestorError(404, "contract_not_found", "Contract not found.");
   if (contract.buyerId !== buyerId) {
     throw new InvestorError(403, "contract_forbidden", "This contract does not belong to your account.");
@@ -459,7 +461,7 @@ async function primaryDocumentForContract(contractId: number) {
     const [doc] = await db.select().from(contractDocuments).where(eq(contractDocuments.id, envelope.documentId)).limit(1);
     if (doc) return { doc, envelope };
   }
-  const [contract] = await db.select().from(contracts).where(eq(contracts.id, contractId)).limit(1);
+  const [contract] = await db.select().from(contractsProd).where(eq(contracts.id, contractId)).limit(1);
   if (contract?.propertyId) {
     const docs = await db
       .select()
@@ -519,10 +521,10 @@ export interface LockedUpDealDto {
 
 async function buildDealDto(row: LockedUpDealRow): Promise<LockedUpDealDto> {
   const [property] = row.property_id
-    ? await db.select().from(properties).where(eq(properties.id, row.property_id)).limit(1)
+    ? await db.select().from(propertiesProd).where(eq(properties.id, row.property_id)).limit(1)
     : [];
   const [contract] = row.contract_id
-    ? await db.select().from(contracts).where(eq(contracts.id, row.contract_id)).limit(1)
+    ? await db.select().from(contractsProd).where(eq(contracts.id, row.contract_id)).limit(1)
     : [];
 
   let contractDto: LockedUpDealDto["contract"] = null;
@@ -907,8 +909,7 @@ export function createLockedUpRouter(deps: LockedUpRouterDeps): Router {
       const ctx = await requireInvestor(req, res);
       if (!ctx) return;
       const rows = await db
-        .select()
-        .from(contracts)
+        .select().from(contractsProd)
         .where(eq(contracts.buyerId, ctx.buyer.id))
         .orderBy(desc(contracts.id))
         .limit(100);
@@ -925,7 +926,7 @@ export function createLockedUpRouter(deps: LockedUpRouterDeps): Router {
         const { doc } = await primaryDocumentForContract(contract.id);
         const stage = deriveContractStage(contract, doc, envelope, signers);
         const [property] = contract.propertyId
-          ? await db.select().from(properties).where(eq(properties.id, contract.propertyId)).limit(1)
+          ? await db.select().from(propertiesProd).where(eq(properties.id, contract.propertyId)).limit(1)
           : [];
         const dealRow = (await db.execute(
           sql`SELECT id, stage FROM locked_up_deals WHERE contract_id = ${contract.id} AND unlocked_at IS NULL LIMIT 1`,
@@ -983,7 +984,7 @@ export function createLockedUpRouter(deps: LockedUpRouterDeps): Router {
       const { doc } = await primaryDocumentForContract(id);
       const stage = deriveContractStage(contract, doc, envelope, signers);
       const [property] = contract.propertyId
-        ? await db.select().from(properties).where(eq(properties.id, contract.propertyId)).limit(1)
+        ? await db.select().from(propertiesProd).where(eq(properties.id, contract.propertyId)).limit(1)
         : [];
       const [template] = doc?.templateId
         ? await db.select().from(contractTemplates).where(eq(contractTemplates.id, doc.templateId)).limit(1)
@@ -1089,10 +1090,10 @@ export function createLockedUpRouter(deps: LockedUpRouterDeps): Router {
       const { doc } = await primaryDocumentForContract(id);
       const content = String((doc?.content as string | undefined) ?? "");
       const [property] = contract.propertyId
-        ? await db.select().from(properties).where(eq(properties.id, contract.propertyId)).limit(1)
+        ? await db.select().from(propertiesProd).where(eq(properties.id, contract.propertyId)).limit(1)
         : [];
       const [buyerRow] = contract.buyerId
-        ? await db.select().from(buyers).where(eq(buyers.id, contract.buyerId)).limit(1)
+        ? await db.select().from(buyersProd).where(eq(buyers.id, contract.buyerId)).limit(1)
         : [];
       const now = new Date();
       const mergeData = {
@@ -1205,7 +1206,7 @@ export function createLockedUpRouter(deps: LockedUpRouterDeps): Router {
       if (envelope && !["completed", "voided", "expired"].includes(envelope.status)) {
         await voidEnvelope(envelope.id, ctx.user.id, reason ?? undefined);
       }
-      await db.update(contracts)
+      await db.update(contractsProd)
         .set({ voidedAt: new Date(), voidedReason: reason, status: "voided" })
         .where(eq(contracts.id, id));
       const { doc } = await primaryDocumentForContract(id);
@@ -1226,7 +1227,7 @@ export function createLockedUpRouter(deps: LockedUpRouterDeps): Router {
       await investorContract(id, ctx.buyer.id);
       const reason = String(req.body?.reason ?? "").trim().slice(0, 1000);
       if (!reason) return res.status(400).json({ code: "reason_required", message: "A decline reason is required." });
-      await db.update(contracts).set({ status: "declined", voidedReason: reason }).where(eq(contracts.id, id));
+      await db.update(contractsProd).set({ status: "declined", voidedReason: reason }).where(eq(contracts.id, id));
       const { doc } = await primaryDocumentForContract(id);
       if (doc) await db.update(contractDocuments).set({ status: "declined" }).where(eq(contractDocuments.id, doc.id));
       await audit(id, "contract.declined", { reason }, ctx.user.id, req);
