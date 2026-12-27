@@ -38,6 +38,15 @@ export default function ContractDetail() {
   const [voidReason, setVoidReason] = useState("");
   const [voidOpen, setVoidOpen] = useState(false);
   const [deleteOpen, setDeleteOpen] = useState(false);
+  const [signingMode, setSigningMode] = useState("parallel");
+  const [newSignerRole, setNewSignerRole] = useState("signer");
+  const [newSignerOrder, setNewSignerOrder] = useState("1");
+  const [newSignerAccessCode, setNewSignerAccessCode] = useState("");
+  const [fieldType, setFieldType] = useState("signature");
+  const [fieldSignerId, setFieldSignerId] = useState("");
+  const [fieldPage, setFieldPage] = useState("1");
+  const [fieldLabel, setFieldLabel] = useState("");
+  const [fieldPos, setFieldPos] = useState({ x: 0.1, y: 0.85 });
   const [, setLocation] = useLocation();
 
   const { data: contract, isLoading } = useQuery<any>({
@@ -50,6 +59,11 @@ export default function ContractDetail() {
     enabled: Number.isFinite(contractId) && contractId > 0,
   });
 
+  const { data: fields = [] } = useQuery<any[]>({
+    queryKey: [`/api/contracts/${contractId}/fields`],
+    enabled: Number.isFinite(contractId) && contractId > 0,
+  });
+
   const { data: events = [] } = useQuery<any[]>({
     queryKey: [`/api/contracts/${contractId}/events`],
     enabled: Number.isFinite(contractId) && contractId > 0,
@@ -58,7 +72,11 @@ export default function ContractDetail() {
   const sendMutation = useMutation({
     mutationFn: async () => {
       if (!contractId) throw new Error("Missing contract");
-      const res = await fetch(`/api/contracts/${contractId}/send`, { method: "POST", credentials: "include" });
+      const res = await fetch(`/api/contracts/${contractId}/send`, {
+        method: "POST", credentials: "include",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ signingMode }),
+      });
       if (!res.ok) {
         const text = await res.text().catch(() => "");
         let msg = text;
@@ -214,6 +232,87 @@ export default function ContractDetail() {
     onError: (e: any) => toast({ title: e?.message || "Failed to resend", variant: "destructive" }),
   });
 
+  const addSignerMutation = useMutation({
+    mutationFn: async () => {
+      const res = await fetch(`/api/contracts/${contractId}/signers`, {
+        method: "POST", credentials: "include",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: signerName.trim(), email: signerEmail.trim(),
+          role: newSignerRole, signingOrder: parseInt(newSignerOrder, 10) || 0,
+          accessCode: newSignerAccessCode.trim() || undefined,
+        }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error((json as any).message || "Failed to add recipient");
+      return json;
+    },
+    onSuccess: () => {
+      toast({ title: "Recipient added" });
+      setSignerName(""); setSignerEmail(""); setNewSignerAccessCode("");
+      queryClient.invalidateQueries({ queryKey: [`/api/contracts/${contractId}/signers`] });
+    },
+    onError: (e: any) => toast({ title: e?.message || "Failed to add recipient", variant: "destructive" }),
+  });
+
+  const lifecycleMutation = useMutation({
+    mutationFn: async (input: { path: string; body?: any; label: string }) => {
+      const res = await fetch(input.path, {
+        method: "POST", credentials: "include",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(input.body || {}),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error((json as any).message || `Failed to ${input.label}`);
+      return { ...json, label: input.label };
+    },
+    onSuccess: (result: any) => {
+      toast({ title: `${result.label} done` });
+      queryClient.invalidateQueries({ queryKey: [`/api/contracts/${contractId}`] });
+      queryClient.invalidateQueries({ queryKey: [`/api/contracts/${contractId}/signers`] });
+      queryClient.invalidateQueries({ queryKey: [`/api/contracts/${contractId}/events`] });
+    },
+    onError: (e: any) => toast({ title: e?.message || "Action failed", variant: "destructive" }),
+  });
+
+  const addFieldMutation = useMutation({
+    mutationFn: async () => {
+      const res = await fetch(`/api/contracts/${contractId}/fields`, {
+        method: "POST", credentials: "include",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          fieldType,
+          signerId: fieldSignerId ? parseInt(fieldSignerId, 10) : null,
+          page: parseInt(fieldPage, 10) || 1,
+          x: fieldPos.x, y: fieldPos.y,
+          width: fieldType === "checkbox" ? 0.08 : 0.3,
+          height: 0.05,
+          required: true,
+          fieldLabel: fieldLabel.trim() || undefined,
+        }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error((json as any).message || "Failed to add field");
+      return json;
+    },
+    onSuccess: () => {
+      toast({ title: "Field placed" });
+      setFieldLabel("");
+      queryClient.invalidateQueries({ queryKey: [`/api/contracts/${contractId}/fields`] });
+    },
+    onError: (e: any) => toast({ title: e?.message || "Failed to add field", variant: "destructive" }),
+  });
+
+  const deleteFieldMutation = useMutation({
+    mutationFn: async (fieldId: number) => {
+      const res = await fetch(`/api/contracts/fields/${fieldId}`, { method: "DELETE", credentials: "include" });
+      if (!res.ok) throw new Error("Failed to delete field");
+      return res.json().catch(() => ({}));
+    },
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: [`/api/contracts/${contractId}/fields`] }),
+    onError: (e: any) => toast({ title: e?.message || "Failed to delete field", variant: "destructive" }),
+  });
+
   if (isLoading) {
     return (
       <Layout>
@@ -283,6 +382,7 @@ export default function ContractDetail() {
               <TabsList>
                 <TabsTrigger value="overview" data-testid="tab-overview">Overview</TabsTrigger>
                 <TabsTrigger value="signers" data-testid="tab-signers">Signers</TabsTrigger>
+                <TabsTrigger value="fields" data-testid="tab-fields">Fields</TabsTrigger>
                 <TabsTrigger value="timeline" data-testid="tab-timeline">Timeline</TabsTrigger>
                 <TabsTrigger value="related" data-testid="tab-related">Related</TabsTrigger>
               </TabsList>
@@ -325,6 +425,18 @@ export default function ContractDetail() {
                       <span className="text-muted-foreground">Executed At</span>
                       <div className="font-medium">{contract.executedAt ? new Date(contract.executedAt).toLocaleString() : "—"}</div>
                     </div>
+                    {contract.documentHash && (
+                      <div className="col-span-2">
+                        <span className="text-muted-foreground">Document SHA-256 (as presented)</span>
+                        <div className="font-mono text-xs break-all">{contract.documentHash}</div>
+                      </div>
+                    )}
+                    {contract.sealedPdfHash && (
+                      <div className="col-span-2">
+                        <span className="text-muted-foreground">Sealed PDF SHA-256</span>
+                        <div className="font-mono text-xs break-all">{contract.sealedPdfHash}</div>
+                      </div>
+                    )}
                     {contract.expiresAt && (
                       <div>
                         <span className="text-muted-foreground">Expires At</span>
@@ -365,24 +477,186 @@ export default function ContractDetail() {
                             </div>
                             <div>
                               <div className="font-medium">{signer.name}</div>
-                              <div className="text-sm text-muted-foreground">{signer.email} • {signer.role}</div>
+                              <div className="text-sm text-muted-foreground">
+                                {signer.email} • {signer.role}
+                                {typeof signer.signingOrder === "number" ? ` • order ${signer.signingOrder}` : ""}
+                                {signer.hasAccessCode ? " • access code" : ""}
+                              </div>
                             </div>
                           </div>
                           <div className="flex items-center gap-2">
                             <Badge variant="outline" className="capitalize">{String(signer.status).replace(/_/g, " ")}</Badge>
-                            {!["signed", "declined"].includes(String(signer.status)) && (
+                            {!["signed", "approved", "declined", "cc", "waiting", "voided"].includes(String(signer.status)) && (
+                              <>
+                                <Button
+                                  variant="outline" size="sm"
+                                  onClick={() => resendMutation.mutate(signer)}
+                                  disabled={resendMutation.isPending}
+                                >
+                                  <Send className="w-3 h-3 mr-1" /> Resend
+                                </Button>
+                                <Button
+                                  variant="outline" size="sm"
+                                  onClick={() => lifecycleMutation.mutate({ path: `/api/contracts/${contractId}/remind`, body: { signerId: signer.id }, label: "Reminder" })}
+                                  disabled={lifecycleMutation.isPending}
+                                >
+                                  Remind
+                                </Button>
+                              </>
+                            )}
+                            {!["signed", "approved", "cc", "voided"].includes(String(signer.status)) && (
                               <Button
-                                variant="outline"
-                                size="sm"
-                                onClick={() => resendMutation.mutate(signer)}
-                                disabled={resendMutation.isPending}
+                                variant="outline" size="sm"
+                                onClick={() => {
+                                  const email = window.prompt(`Correct email for ${signer.name} (old link dies, fresh link is emailed):`, signer.email || "");
+                                  if (email && email.trim()) {
+                                    lifecycleMutation.mutate({
+                                      path: `/api/contracts/${contractId}/signers/${signer.id}/correct`,
+                                      body: { email: email.trim() }, label: "Correct recipient",
+                                    });
+                                  }
+                                }}
+                                disabled={lifecycleMutation.isPending}
                               >
-                                <Send className="w-3 h-3 mr-1" /> Resend
+                                Correct
                               </Button>
                             )}
                           </div>
                         </div>
                       ))}
+                    </div>
+                    <div className="grid gap-3 pt-4 border-t mt-4">
+                      <div className="text-sm font-medium">Add recipient</div>
+                      <div className="grid grid-cols-2 gap-2">
+                        <Input value={signerName} onChange={(e) => setSignerName(e.target.value)} placeholder="Name" aria-label="Recipient name" />
+                        <Input value={signerEmail} onChange={(e) => setSignerEmail(e.target.value)} placeholder="email@example.com" aria-label="Recipient email" />
+                        <select
+                          className="border rounded-md h-10 px-2 bg-background" value={newSignerRole}
+                          onChange={(e) => setNewSignerRole(e.target.value)} aria-label="Recipient role"
+                        >
+                          <option value="signer">Signer</option>
+                          <option value="approver">Approver</option>
+                          <option value="cc">CC (receives copy)</option>
+                          <option value="viewer">Viewer</option>
+                        </select>
+                        <Input value={newSignerOrder} onChange={(e) => setNewSignerOrder(e.target.value)} placeholder="Signing order" aria-label="Signing order" inputMode="numeric" />
+                        <Input value={newSignerAccessCode} onChange={(e) => setNewSignerAccessCode(e.target.value)} placeholder="Access code (optional, share separately)" aria-label="Access code" />
+                        <Button
+                          onClick={() => addSignerMutation.mutate()}
+                          disabled={!signerName.trim() || !signerEmail.trim() || addSignerMutation.isPending}
+                        >
+                          Add recipient
+                        </Button>
+                      </div>
+                      <div className="flex gap-2">
+                        <Button
+                          variant="outline" size="sm"
+                          onClick={() => lifecycleMutation.mutate({ path: `/api/contracts/${contractId}/remind`, label: "Remind all" })}
+                          disabled={lifecycleMutation.isPending}
+                        >
+                          Remind all pending
+                        </Button>
+                        <Button
+                          variant="outline" size="sm"
+                          onClick={() => lifecycleMutation.mutate({ path: `/api/contracts/${contractId}/extend-expiry`, body: { expiresInDays: 30 }, label: "Extend expiry" })}
+                          disabled={lifecycleMutation.isPending}
+                        >
+                          Extend expiry 30 days
+                        </Button>
+                      </div>
+                    </div>
+                  </CardContent>
+                </Card>
+              </TabsContent>
+
+              <TabsContent value="fields" className="space-y-4">
+                <Card>
+                  <CardHeader>
+                    <CardTitle>Field placement</CardTitle>
+                    <CardDescription>
+                      Click the page to position a field, choose its type and signer, then place it.
+                      Coordinates are stored as page fractions and stamped on the signed PDF.
+                      Anchor tokens like {"{{SIG_seller}}"} in the document text also work without placement.
+                    </CardDescription>
+                  </CardHeader>
+                  <CardContent className="space-y-4">
+                    <div
+                      className="relative border rounded-md bg-white mx-auto cursor-crosshair"
+                      style={{ width: "100%", maxWidth: 420, aspectRatio: "612 / 792" }}
+                      role="button" tabIndex={0}
+                      aria-label="Page preview. Click to set field position."
+                      onClick={(e) => {
+                        const rect = (e.currentTarget as HTMLDivElement).getBoundingClientRect();
+                        setFieldPos({
+                          x: Math.min(0.65, Math.max(0, (e.clientX - rect.left) / rect.width)),
+                          y: Math.min(0.93, Math.max(0, (e.clientY - rect.top) / rect.height)),
+                        });
+                      }}
+                    >
+                      {fields.filter((f: any) => f.fieldType && f.fieldType !== "merge" && Number(f.page || 1) === (parseInt(fieldPage, 10) || 1)).map((f: any) => (
+                        <div
+                          key={f.id}
+                          className="absolute border border-blue-500 bg-blue-100/60 text-[10px] text-blue-900 px-1 overflow-hidden"
+                          style={{
+                            left: `${Number(f.x || 0) * 100}%`, top: `${Number(f.y || 0) * 100}%`,
+                            width: `${Number(f.width || 0.3) * 100}%`, height: `${Number(f.height || 0.05) * 100}%`,
+                          }}
+                        >
+                          {f.fieldType}{f.fieldLabel ? `: ${f.fieldLabel}` : ""}
+                        </div>
+                      ))}
+                      <div
+                        className="absolute border-2 border-dashed border-green-600 bg-green-100/50 text-[10px] text-green-900 px-1"
+                        style={{
+                          left: `${fieldPos.x * 100}%`, top: `${fieldPos.y * 100}%`,
+                          width: fieldType === "checkbox" ? "8%" : "30%", height: "5%",
+                        }}
+                      >
+                        new {fieldType}
+                      </div>
+                    </div>
+                    <div className="grid grid-cols-2 gap-2">
+                      <select
+                        className="border rounded-md h-10 px-2 bg-background" value={fieldType}
+                        onChange={(e) => setFieldType(e.target.value)} aria-label="Field type"
+                      >
+                        <option value="signature">Signature</option>
+                        <option value="initials">Initials</option>
+                        <option value="date">Date</option>
+                        <option value="text">Text</option>
+                        <option value="checkbox">Checkbox</option>
+                      </select>
+                      <select
+                        className="border rounded-md h-10 px-2 bg-background" value={fieldSignerId}
+                        onChange={(e) => setFieldSignerId(e.target.value)} aria-label="Field signer"
+                      >
+                        <option value="">Any signer</option>
+                        {signers.map((sg: any) => (
+                          <option key={sg.id} value={sg.id}>{sg.name} ({sg.role})</option>
+                        ))}
+                      </select>
+                      <Input value={fieldPage} onChange={(e) => setFieldPage(e.target.value)} placeholder="Page" aria-label="Field page" inputMode="numeric" />
+                      <Input value={fieldLabel} onChange={(e) => setFieldLabel(e.target.value)} placeholder="Label (optional)" aria-label="Field label" />
+                    </div>
+                    <Button onClick={() => addFieldMutation.mutate()} disabled={addFieldMutation.isPending}>
+                      Place field on page {fieldPage || 1}
+                    </Button>
+                    <div className="space-y-2">
+                      {fields.filter((f: any) => f.fieldType && f.fieldType !== "merge").map((f: any) => (
+                        <div key={f.id} className="flex items-center justify-between p-2 border rounded-md text-sm">
+                          <span>
+                            {f.fieldType} • page {f.page || 1} • ({Number(f.x || 0).toFixed(2)}, {Number(f.y || 0).toFixed(2)})
+                            {f.fieldLabel ? ` • ${f.fieldLabel}` : ""}
+                            {f.fieldValue ? ` • value: ${f.fieldValue}` : ""}
+                          </span>
+                          <Button variant="ghost" size="sm" onClick={() => deleteFieldMutation.mutate(f.id)}>
+                            <Trash2 className="w-3 h-3" />
+                          </Button>
+                        </div>
+                      ))}
+                      {fields.filter((f: any) => f.fieldType && f.fieldType !== "merge").length === 0 && (
+                        <p className="text-sm text-muted-foreground">No placed fields yet. The signer still signs at the end of the document.</p>
+                      )}
                     </div>
                   </CardContent>
                 </Card>
@@ -497,6 +771,16 @@ export default function ContractDetail() {
               <div className="grid gap-2">
                 <Label>Signer name</Label>
                 <Input value={signerName} onChange={(e) => setSignerName(e.target.value)} placeholder="Seller name" />
+              </div>
+              <div className="grid gap-2">
+                <Label>Signing order</Label>
+                <select
+                  className="border rounded-md h-10 px-2 bg-background" value={signingMode}
+                  onChange={(e) => setSigningMode(e.target.value)} aria-label="Signing order mode"
+                >
+                  <option value="parallel">Parallel — everyone at once</option>
+                  <option value="serial">Serial — in signing order, one group at a time</option>
+                </select>
               </div>
               <div className="grid gap-2">
                 <Label>Signer email</Label>

@@ -1,6 +1,6 @@
 
 import { sql } from "drizzle-orm";
-import { pgTable, serial, text, varchar, integer, decimal, timestamp, boolean, date, jsonb, numeric } from "drizzle-orm/pg-core";
+import { pgTable, serial, text, varchar, integer, decimal, timestamp, boolean, date, jsonb, numeric, doublePrecision } from "drizzle-orm/pg-core";
 import { createInsertSchema } from "drizzle-zod";
 import { z } from "zod";
 
@@ -641,6 +641,12 @@ export const contracts = pgTable("contracts", {
   voidedReason: text("voided_reason"),
   ownerUserId: integer("owner_user_id"),
   programSlug: varchar("program_slug", { length: 60 }).notNull().default("wholesaling"),
+  // E-sign slices 2-8 (migration 0084).
+  teamId: integer("team_id"),
+  signingMode: varchar("signing_mode", { length: 20 }).notNull().default("parallel"),
+  documentHash: varchar("document_hash", { length: 64 }),
+  sealedPdfHash: varchar("sealed_pdf_hash", { length: 64 }),
+  certificateJson: text("certificate_json"),
 });
 
 export const insertContractSchema = createInsertSchema(contracts).omit({ id: true, createdAt: true, updatedAt: true } as any);
@@ -666,6 +672,7 @@ export const contractTemplates = pgTable("contract_templates", {
   lastReviewedAt: timestamp("last_reviewed_at"),
   sourceFormat: varchar("source_format", { length: 50 }),
   parentTemplateId: integer("parent_template_id"),
+  fieldsJson: text("fields_json"), // placement fields w/ role keys (slice 5)
   createdAt: timestamp("created_at").defaultNow(),
   updatedAt: timestamp("updated_at").defaultNow(),
 });
@@ -687,6 +694,10 @@ export const contractDocuments = pgTable("contract_documents", {
   pdfUrl: varchar("pdf_url", { length: 500 }),
   version: integer("version").default(1),
   createdBy: varchar("created_by", { length: 255 }),
+  // E-sign slices 2-8 (migration 0084): ownership for authz scoping.
+  ownerUserId: integer("owner_user_id"),
+  teamId: integer("team_id"),
+  documentHash: varchar("document_hash", { length: 64 }),
   createdAt: timestamp("created_at").defaultNow(),
   updatedAt: timestamp("updated_at").defaultNow(),
 });
@@ -712,6 +723,19 @@ export const contractEnvelopes = pgTable("contract_envelopes", {
   signatureImageBase64: text("signature_image_base64"),
   auditJson: text("audit_json").notNull().default("[]"),
   signedPdfBase64: text("signed_pdf_base64"),
+  // E-sign slices 2-8 (migration 0084).
+  ownerUserId: integer("owner_user_id"),
+  teamId: integer("team_id"),
+  accessCodeHash: text("access_code_hash"),
+  ccEmails: text("cc_emails"),
+  documentHash: varchar("document_hash", { length: 64 }),
+  sealedPdfHash: varchar("sealed_pdf_hash", { length: 64 }),
+  certificateJson: text("certificate_json"),
+  vaultDocumentId: integer("vault_document_id"),
+  reminderCount: integer("reminder_count").default(0),
+  lastReminderAt: timestamp("last_reminder_at"),
+  voidedAt: timestamp("voided_at"),
+  voidedReason: text("voided_reason"),
   createdAt: timestamp("created_at").defaultNow(),
   updatedAt: timestamp("updated_at").defaultNow(),
 });
@@ -739,6 +763,15 @@ export const contractSigners = pgTable("contract_signers", {
   reminderCount: integer("reminder_count").default(0),
   lastReminderAt: timestamp("last_reminder_at"),
   signatureMetadataJson: text("signature_metadata_json"),
+  // E-sign slices 2-8 (migration 0084). Signature material is stored so the
+  // final artifact composes ALL parties; it is stripped from API responses.
+  accessCodeHash: text("access_code_hash"),
+  signatureType: varchar("signature_type", { length: 20 }),
+  signatureText: varchar("signature_text", { length: 255 }),
+  signatureImageBase64: text("signature_image_base64"),
+  initialsText: varchar("initials_text", { length: 20 }),
+  fieldValuesJson: text("field_values_json"),
+  approvedAt: timestamp("approved_at"),
   createdAt: timestamp("created_at").defaultNow(),
   updatedAt: timestamp("updated_at").defaultNow(),
 });
@@ -757,6 +790,10 @@ export const contractEvents = pgTable("contract_events", {
   payloadJson: text("payload_json").default("{}"),
   ip: varchar("ip", { length: 50 }),
   userAgent: text("user_agent"),
+  // Hash chain (slice 3, migration 0084): append-only + tamper-evident.
+  signerId: integer("signer_id"),
+  prevHash: varchar("prev_hash", { length: 64 }),
+  eventHash: varchar("event_hash", { length: 64 }),
   createdAt: timestamp("created_at").defaultNow(),
 });
 
@@ -771,12 +808,63 @@ export const contractFields = pgTable("contract_fields", {
   fieldLabel: varchar("field_label", { length: 255 }),
   fieldValue: text("field_value"),
   required: boolean("required").default(false),
+  // Placement model (slice 5, migration 0084). Legacy merge rows keep
+  // field_type='merge'; placement rows carry type/page/coords/signer.
+  signerId: integer("signer_id"),
+  fieldType: varchar("field_type", { length: 30 }).notNull().default("merge"),
+  page: integer("page"),
+  x: doublePrecision("x"),
+  y: doublePrecision("y"),
+  width: doublePrecision("width"),
+  height: doublePrecision("height"),
   createdAt: timestamp("created_at").defaultNow(),
   updatedAt: timestamp("updated_at").defaultNow(),
 });
 
 export const insertContractFieldSchema = createInsertSchema(contractFields).omit({ id: true, createdAt: true, updatedAt: true } as any);
 export type ContractField = typeof contractFields.$inferSelect;
+
+// E-SIGN WEBHOOKS + API KEYS (slice 8, migration 0084). Signing secrets are
+// derived from ESIGN_WEBHOOK_SECRET, never stored; API keys stored hashed.
+export const esignWebhookSubscriptions = pgTable("esign_webhook_subscriptions", {
+  id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
+  ownerUserId: integer("owner_user_id").notNull(),
+  teamId: integer("team_id"),
+  url: varchar("url", { length: 1000 }).notNull(),
+  events: text("events").notNull().default("[]"),
+  isActive: boolean("is_active").notNull().default(true),
+  createdAt: timestamp("created_at").defaultNow(),
+  updatedAt: timestamp("updated_at").defaultNow(),
+});
+export type EsignWebhookSubscription = typeof esignWebhookSubscriptions.$inferSelect;
+
+export const esignWebhookDeliveries = pgTable("esign_webhook_deliveries", {
+  id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
+  subscriptionId: integer("subscription_id").notNull(),
+  eventType: varchar("event_type", { length: 60 }).notNull(),
+  payloadJson: text("payload_json").notNull(),
+  status: varchar("status", { length: 20 }).notNull().default("pending"),
+  attempts: integer("attempts").notNull().default(0),
+  lastError: text("last_error"),
+  nextAttemptAt: timestamp("next_attempt_at"),
+  createdAt: timestamp("created_at").defaultNow(),
+  updatedAt: timestamp("updated_at").defaultNow(),
+});
+export type EsignWebhookDelivery = typeof esignWebhookDeliveries.$inferSelect;
+
+export const esignApiKeys = pgTable("esign_api_keys", {
+  id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
+  ownerUserId: integer("owner_user_id").notNull(),
+  teamId: integer("team_id"),
+  name: varchar("name", { length: 120 }).notNull(),
+  keyHash: varchar("key_hash", { length: 64 }).notNull(),
+  keyPrefix: varchar("key_prefix", { length: 24 }).notNull(),
+  scopes: text("scopes").notNull().default("read"),
+  lastUsedAt: timestamp("last_used_at"),
+  revokedAt: timestamp("revoked_at"),
+  createdAt: timestamp("created_at").defaultNow(),
+});
+export type EsignApiKey = typeof esignApiKeys.$inferSelect;
 export type InsertContractField = z.infer<typeof insertContractFieldSchema>;
 
 export const syncIdempotency = pgTable("sync_idempotency", {

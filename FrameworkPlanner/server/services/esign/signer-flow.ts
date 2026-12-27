@@ -1,4 +1,6 @@
 import crypto from "node:crypto";
+import { CONSENT_TEXT_ES, normalizeRole, roleMustAct, rollStatusWithRoles } from "./core.js";
+export { CONSENT_TEXT_ES };
 
 /**
  * E-sign Slice 1 core (2026-12-27): the pure, DB-free rules for the Store A
@@ -29,6 +31,10 @@ export const CONSENT_TEXT =
   "signature is intended to have the same effect as a handwritten signature, that " +
   "this signing session (including the time, IP address, and device information) " +
   "will be recorded, and that I should download or keep a copy of the signed document.";
+
+export function consentTextForLanguage(lang: unknown): string {
+  return String(lang || "").toLowerCase().startsWith("es") ? CONSENT_TEXT_ES : CONSENT_TEXT;
+}
 
 /** Mint a fresh signer token. Only `tokenHash` may be persisted; the raw
  *  `token` goes in the emailed/copied link and is unrecoverable afterwards
@@ -82,8 +88,15 @@ export function guardSignerLink(input: {
 }): SignerLinkGuard {
   const signerStatus = String(input.signerStatus || "").toLowerCase();
   const contractStatus = String(input.contractStatus || "").toLowerCase();
-  if (signerStatus === "signed") return { ok: false, status: 400, message: "Already signed" };
+  if (signerStatus === "signed" || signerStatus === "approved") return { ok: false, status: 400, message: "Already signed" };
   if (signerStatus === "declined") return { ok: false, status: 400, message: "Declined" };
+  if (signerStatus === "cc" || signerStatus === "viewer") {
+    return { ok: false, status: 400, message: "This recipient receives a copy and does not sign" };
+  }
+  if (signerStatus === "waiting") {
+    return { ok: false, status: 409, message: "Waiting on an earlier signer in the signing order" };
+  }
+  if (signerStatus === "voided") return { ok: false, status: 410, message: "This signing request has been voided" };
   if (TERMINAL_CONTRACT_STATUSES.includes(contractStatus)) {
     return { ok: false, status: 410, message: "This signing request is no longer active" };
   }
@@ -105,14 +118,10 @@ export function guardSignerLink(input: {
  * - otherwise    -> null (no change; still sent/viewed)
  */
 export function rollContractStatus(
-  signers: Array<{ status?: string | null }>,
+  signers: Array<{ status?: string | null; role?: string | null }>,
 ): "signed" | "partially_signed" | "declined" | null {
-  const statuses = signers.map((s) => String(s?.status || "").toLowerCase());
-  if (statuses.length === 0) return null;
-  if (statuses.some((s) => s === "declined")) return "declined";
-  if (statuses.every((s) => s === "signed")) return "signed";
-  if (statuses.some((s) => s === "signed")) return "partially_signed";
-  return null;
+  // Roles (slice 7): cc/viewer never block; approver "approved" counts done.
+  return rollStatusWithRoles(signers || []);
 }
 
 /** Extra send-readiness errors beyond validateContractForSend: a signer flow
@@ -124,12 +133,14 @@ export function signerSendErrors(contract: any, signers: any[]): string[] {
     errors.push("Generated document is required before sending for signature");
   }
   const pending = (signers || []).filter(
-    (s: any) => s.status !== "signed" && s.status !== "declined",
+    (s: any) => s.status !== "signed" && s.status !== "approved" && s.status !== "declined",
   );
-  if (pending.length === 0) errors.push("At least one pending signer is required");
+  const pendingActors = pending.filter((s: any) => roleMustAct(s.role));
+  if (pendingActors.length === 0) errors.push("At least one pending signer is required");
   if (pending.some((s: any) => !String(s.email || "").trim())) {
-    errors.push("All signers must have an email address to receive a signing link");
+    errors.push("All recipients must have an email address to receive a signing link or copy");
   }
+  void normalizeRole;
   return errors;
 }
 
@@ -137,10 +148,13 @@ export function signerSendErrors(contract: any, signers: any[]): string[] {
  *  tokenHash must never be exposed: with the old double-hash bug it WAS the
  *  link; even now it is credential material. signatureMetadataJson carries
  *  IP/UA/consent evidence and stays server-side. */
-export function sanitizeSignerForApi<T extends Record<string, any>>(signer: T): Omit<T, "tokenHash" | "signatureMetadataJson"> {
-  if (!signer || typeof signer !== "object") return signer;
-  const { tokenHash, signatureMetadataJson, ...safe } = signer as any;
-  return safe;
+export function sanitizeSignerForApi<T extends Record<string, any>>(signer: T): Record<string, any> {
+  if (!signer || typeof signer !== "object") return signer as any;
+  const {
+    tokenHash, signatureMetadataJson, accessCodeHash,
+    signatureImageBase64, fieldValuesJson, ...safe
+  } = signer as any;
+  return { ...safe, hasAccessCode: !!accessCodeHash };
 }
 
 /** Deduped, lowercased recipient list for completion/decline notices. */

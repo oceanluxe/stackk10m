@@ -197,7 +197,7 @@ describe("send readiness", () => {
     expect(signerSendErrors({ generatedDocumentId: 1 }, [{ status: "signed", email: "a@b.com" }]))
       .toContain("At least one pending signer is required");
     expect(signerSendErrors({ generatedDocumentId: 1 }, [{ status: "sent", email: "" }]))
-      .toContain("All signers must have an email address to receive a signing link");
+      .toContain("All recipients must have an email address to receive a signing link or copy");
   });
 
   it("passes a ready contract", () => {
@@ -214,7 +214,7 @@ describe("API sanitization + notice recipients", () => {
       id: 3, name: "Seller", email: "s@example.com", status: "sent",
       tokenHash: "deadbeef", signatureMetadataJson: "{\"ip\":\"1.2.3.4\"}",
     });
-    expect(safe).toEqual({ id: 3, name: "Seller", email: "s@example.com", status: "sent" });
+    expect(safe).toEqual({ id: 3, name: "Seller", email: "s@example.com", status: "sent", hasAccessCode: false });
     expect("tokenHash" in safe).toBe(false);
     expect("signatureMetadataJson" in safe).toBe(false);
   });

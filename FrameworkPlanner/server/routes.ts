@@ -24,6 +24,7 @@ import {
   getImportJob,
   listImportJobErrors,
   parseUpload,
+  previewImportScrub,
   processExportJob,
   processImportJob,
   renewExportToken,
@@ -122,7 +123,18 @@ const packageJson: any = (() => {
   }
 })();
 import { mergeTemplate, contractPreviewText, unresolvedMergeFields, UnresolvedMergeFieldsError } from "./services/esign/merge.js";
-import { generateSignedPdfBase64 } from "./services/esign/pdf.js";
+import { generateSignedPdf } from "./services/esign/pdf.js";
+import {
+  appendEnvelopeAudit, AttemptLimiter, auditEventHash, buildCertificate, buildWebhookPayload, canAccessEsignRecord,
+  canPartyActNow, certificateLines, documentContentHash, envelopeAuditHead, hashAccessCode,
+  hashApiKey, isEsignWebhookEvent, lifecycleGuard, mintApiKey, missingRequiredFields,
+  normalizeRole, normalizeSigningMode, parseAnchorFields, anchorMatchesSigner,
+  roleMustAct, safeParseJson, sanitizeEnvelopeForApi, sealPdfHash, sha256HexOf,
+  validateAccessCode, validateBulkRecipients, validatePlacementField,
+  validateWebhookUrl, verifyAccessCode, verifyAuditChain, deriveWebhookSecret,
+  ESIGN_WEBHOOK_EVENTS, type CertificateParty, type EsignWebhookEvent,
+} from "./services/esign/core.js";
+import { attemptEsignWebhookDelivery, dispatchEsignWebhook } from "./services/esign/webhooks.js";
 import { buildMergeData, applyTemplateToContract, validateContractForSend } from "./services/contracts/contract-service.js";
 import { searchOpportunities, dedupeFollowUpsDryRun, truthfulCounts } from "./services/queue/daily-queue.js";
 import { pipelineValue } from "./services/deals/deal-math.js";
@@ -135,16 +147,17 @@ import { createMailerEnrollment, getMailerEnrollment, getMailerPdfBase64, listMa
 import { resolveTenant, saveTenantConfig } from "./services/tenant/tenant-store.js";
 import { listPrograms, getProgram, saveProgram, cloneProgram, wizardImport } from "./services/programs/programs.js";
 import { opportunityAssetToLegacyShape, universalOpportunitiesEnabled, validateAssetInput, validateOpportunityInput } from "../shared/opportunity-asset.js";
-import { applyBackfillPlan, createAsset, createUniversalOpportunity, getAsset, getUniversalOpportunity, listAssets, listUniversalOpportunities, planBackfillFromDb, updateAsset, updateUniversalOpportunity } from "./services/opportunities/universal-store.js";
+import { applyBackfillPlan, createAsset, createUniversalOpportunity, findAssetDuplicate, findUniversalOpportunityDuplicate, getAsset, getUniversalOpportunity, listAssets, listUniversalOpportunities, planBackfillFromDb, updateAsset, updateUniversalOpportunity } from "./services/opportunities/universal-store.js";
 import { partnerToLegacyBuyerShape, scoreWholesalePartnerMatches, universalPartnersEnabled, validatePartnerInput } from "../shared/partner.js";
 import { applyPartnerBackfillPlan, createPartner, getPartner, listPartners, listWholesaleCashBuyerPartners, planPartnerBackfillFromDb, updatePartner } from "./services/partners/partner-store.js";
-import { SEED_PROGRAMS, WIZARD_STEPS, PROGRAM_BUILD_FORBIDDEN, ALL_PROGRAMS, canBuildPrograms, canUseGardenView, isGardenScope, moduleEnabledForProgram, programFeaturesForTier, scopeByProgram, seedProgram, validateCustomFieldValues, validateProgramConfig } from "../shared/programs.js";
+import { SEED_PROGRAMS, WIZARD_STEPS, PROGRAM_BUILD_FORBIDDEN, ALL_PROGRAMS, canBuildPrograms, canUseGardenView, isGardenScope, moduleEnabledForProgram, normalizeStage, programFeaturesForTier, scopeByProgram, seedProgram, validateCustomFieldValues, validateProgramConfig } from "../shared/programs.js";
+import { buyerIdentityKey, contactIdentityKey, findDuplicate, findDuplicateGroups, isUniqueViolation, mergeRecordFields, mergeRecords, normalizeEmailKey, normalizePhoneKey, propertyIdentityKey } from "./services/intake/dedupe.js";
 import { FEATURE_LABELS, INTERNAL_ONLY_FEATURES, activationProgress, setActivationStep, tenantFeatureForApiPath, validateBranding } from "../shared/tenant.js";
 import { sendContractSigningEmail, sendContractReminderEmail, sendContractNoticeEmail } from "./services/contracts/email.js";
 import {
-  CONSENT_TEXT, CONSENT_VERSION, collectNoticeEmails, guardSignerLink, hashSignerToken,
-  mintSignerToken, rollContractStatus, sanitizeSignerForApi,
-  signerLinkExpiry, signerSendErrors, signerSigningUrl,
+  CONSENT_TEXT, CONSENT_VERSION, collectNoticeEmails, consentTextForLanguage,
+  guardSignerLink, hashSignerToken, mintSignerToken, rollContractStatus,
+  sanitizeSignerForApi, signerLinkExpiry, signerSendErrors, signerSigningUrl,
 } from "./services/esign/signer-flow.js";
 import { startContractReminderWorker } from "./cron/contract-reminders.js";
 import { getPropertyPhotoSignedUrl, getPropertyPhotoContent, uploadPropertyPhoto, propertyPhotoStorageHealth } from "./media/propertyPhotos.js";
@@ -159,6 +172,7 @@ import { planMessageDelivery, linkFallbackText } from "./media/mms-plan.js";
 import { makeMediaShareUrl } from "./media/share-token.js";
 import speakeasy from "speakeasy";
 import QRCode from "qrcode";
+import { estimateArvFromPropertyRows, subjectFromPropertyRow } from "./services/comps/provider.js";
 function authJwtSecret() {
   const secret = process.env.AUTH_JWT_SECRET || process.env.SESSION_SECRET;
   if (!secret || !String(secret).trim()) return null;
@@ -449,6 +463,32 @@ async function hasPaidEvidence(links: PaymentLinks): Promise<boolean> {
 function closedRequiresPayment(res: any) {
   return res.status(422).json({ code: CLOSED_REQUIRES_PAYMENT_CODE, message: CLOSED_REQUIRES_PAYMENT_MESSAGE });
 }
+// ── Intake dedupe (Teams B+E): one property = one record per program ──
+// Create paths return the existing record merged with any new fields
+// instead of minting a duplicate. The partial unique index (migration
+// 0084) is the race backstop; a 23505 loser re-finds and merges.
+async function mergeIntoExistingLead(existing: any, incoming: any) {
+  const patch = mergeRecordFields(existing, incoming, "lead");
+  if (!Object.keys(patch).length) return storage.getLeadById(existing.id);
+  return storage.updateLead(existing.id, patch as any);
+}
+async function mergeIntoExistingOpportunity(existing: any, incoming: any) {
+  const patch = mergeRecordFields(existing, incoming, "opportunity");
+  if (!Object.keys(patch).length) return storage.getPropertyById(existing.id);
+  return storage.updateProperty(existing.id, patch as any);
+}
+// A dedupe-check error is logged and the create proceeds: if the DB is
+// truly down the insert fails too, and post-migration the partial unique
+// index still turns a racing duplicate into a merge. (Pre-migration
+// schema gaps must not take intake down entirely.)
+async function findLeadDuplicate(input: any, excludeId?: number) {
+  try { return await findDuplicate(db as any, "leads", input, { excludeId }); }
+  catch (e: any) { console.error("lead dedupe check failed:", e?.message || e); return null; }
+}
+async function findOpportunityDuplicate(input: any, excludeId?: number) {
+  try { return await findDuplicate(db as any, "properties", input, { excludeId }); }
+  catch (e: any) { console.error("opportunity dedupe check failed:", e?.message || e); return null; }
+}
 /** Record received money (internal only). Idempotent per deal assignment +
  *  amount so a repeated close never double-records the same payout. */
 async function recordPayment(input: PaymentLinks & {
@@ -722,6 +762,7 @@ async function issueAndEmailSignerLink(input: {
         contractTitle: contractDisplayTitle(input.contract),
         signingUrl,
         expiresAt: input.expiresAt,
+        requiresAccessCode: !!input.signer.accessCodeHash,
       });
       emailSent = true;
     } catch (e: any) {
@@ -795,6 +836,9 @@ async function persistSignedPdfToVault(input: {
  *  Best-effort: failures are logged and returned, never thrown into signing. */
 async function notifyContractParties(input: {
   contract: any; signers: any[]; summary: string; includeSigners: boolean;
+  attachment?: { filename: string; contentBase64: string } | null;
+  sealedPdfHash?: string | null;
+  extraEmails?: string[];
 }): Promise<Array<{ email: string; emailSent: boolean; emailError: string | null }>> {
   let ownerEmail: string | null = null;
   let ownerName: string | null = null;
@@ -806,7 +850,10 @@ async function notifyContractParties(input: {
       ownerName = owner?.name || owner?.fullName || null;
     } catch {}
   }
-  const recipients = collectNoticeEmails(input.includeSigners ? input.signers : [], [ownerEmail]);
+  const recipients = collectNoticeEmails(
+    input.includeSigners ? input.signers : [],
+    [ownerEmail, ...(input.extraEmails || [])],
+  );
   const nameByEmail = new Map<string, string>();
   for (const s of input.signers || []) {
     if (s?.email) nameByEmail.set(String(s.email).toLowerCase(), s.name || "");
@@ -820,6 +867,8 @@ async function notifyContractParties(input: {
         recipientName: nameByEmail.get(email.toLowerCase()) || "",
         contractTitle: contractDisplayTitle(input.contract),
         summary: input.summary,
+        attachment: input.attachment || null,
+        sealedPdfHash: input.sealedPdfHash || null,
       });
       results.push({ email, emailSent: true, emailError: null });
     } catch (e: any) {
@@ -830,6 +879,113 @@ async function notifyContractParties(input: {
   }
   return results;
 }
+
+// ===== E-sign slices 2-8 helpers =====
+// Authz scoping, access-code guard, webhook dispatch, certificate/sealing,
+// envelope audit chain. Pure rules live in services/esign/core.ts.
+const esignAccessLimiter = new AttemptLimiter(5, 15 * 60 * 1000);
+
+async function esignUserTeamIds(userId: number): Promise<number[]> {
+  try {
+    const teams = await storage.getTeamsForUser(userId);
+    return (teams || []).map((t: any) => Number(t.id)).filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+
+/** Slice 2: owner/team/admin scoping for e-sign records. Sends 403 and
+ *  returns false when the caller may not touch the record. */
+async function requireEsignAccess(
+  res: any,
+  user: any,
+  record: { ownerUserId?: number | null; teamId?: number | null } | null | undefined,
+): Promise<boolean> {
+  if (!record) {
+    res.status(404).json({ message: "Not found" });
+    return false;
+  }
+  const ok = canAccessEsignRecord({
+    user,
+    ownerUserId: (record as any).ownerUserId ?? null,
+    teamId: (record as any).teamId ?? null,
+    userTeamIds: await esignUserTeamIds(user.id),
+    isStrictAdmin: isStrictAdminUser(user),
+  });
+  if (!ok) {
+    res.status(403).json({ code: "RECORD_FORBIDDEN", message: "This record belongs to another team member" });
+    return false;
+  }
+  return true;
+}
+
+async function filterEsignAccessible(user: any, rows: any[]): Promise<any[]> {
+  if (isStrictAdminUser(user)) return rows;
+  const teamIds = await esignUserTeamIds(user.id);
+  return (rows || []).filter((r: any) => canAccessEsignRecord({
+    user, ownerUserId: r?.ownerUserId ?? null, teamId: r?.teamId ?? null,
+    userTeamIds: teamIds, isStrictAdmin: false,
+  }));
+}
+
+/** Access-code guard for public signing links. Code arrives via
+ *  x-esign-access-code header or {accessCode} body; attempts are
+ *  rate-limited per link+IP. Returns true when the request may proceed. */
+function requireAccessCode(req: any, res: any, storedHash: string | null | undefined, linkKey: string): boolean {
+  if (!storedHash) return true;
+  const presented = String(req.headers["x-esign-access-code"] || (req.body || {}).accessCode || "");
+  if (!presented) {
+    res.status(401).json({ message: "Access code required", code: "ACCESS_CODE_REQUIRED", requiresAccessCode: true });
+    return false;
+  }
+  const limiterKey = `${linkKey}:${String(req.ip || "")}`;
+  if (!esignAccessLimiter.check(limiterKey)) {
+    res.status(429).json({ message: "Too many access-code attempts. Try again later.", code: "ACCESS_CODE_RATE_LIMITED" });
+    return false;
+  }
+  if (!verifyAccessCode(presented, storedHash)) {
+    res.status(401).json({ message: "Incorrect access code", code: "ACCESS_CODE_INVALID", requiresAccessCode: true });
+    return false;
+  }
+  esignAccessLimiter.reset(limiterKey);
+  return true;
+}
+
+function certificatePartyFromSigner(signer: any): CertificateParty {
+  const meta = safeParseJson(signer?.signatureMetadataJson) || {};
+  return {
+    name: String(signer?.name || ""),
+    email: signer?.email || null,
+    role: normalizeRole(signer?.role),
+    status: String(signer?.status || ""),
+    signedAt: signer?.signedAt ? new Date(signer.signedAt).toISOString()
+      : signer?.approvedAt ? new Date(signer.approvedAt).toISOString() : null,
+    ip: meta.ip || null,
+    userAgent: meta.userAgent || null,
+    authMethod: signer?.accessCodeHash ? "email_link+access_code" : "email_link",
+    consentVersion: meta.consentVersion || null,
+    consentLanguage: meta.consentLanguage || null,
+  };
+}
+
+/** Placement fields for a contract, shaped for the PDF stamper + signer UI. */
+function placementFieldsForPdf(fields: any[], signers: any[]): any[] {
+  const signerById = new Map((signers || []).map((s: any) => [Number(s.id), s]));
+  return (fields || [])
+    .filter((f: any) => f.fieldType && f.fieldType !== "merge")
+    .map((f: any) => ({
+      id: f.id, signerId: f.signerId, fieldType: f.fieldType, fieldKey: f.fieldKey,
+      fieldLabel: f.fieldLabel, page: Number(f.page) || 1,
+      x: Number(f.x) || 0, y: Number(f.y) || 0,
+      width: Number(f.width) || 0.3, height: Number(f.height) || 0.05,
+      required: f.required !== false,
+      value: f.fieldValue ?? null,
+      signerName: f.signerId ? signerById.get(Number(f.signerId))?.name || null : null,
+      signatureImageBase64: f.signerId
+        ? signerById.get(Number(f.signerId))?.signatureImageBase64 || null : null,
+    }));
+}
+
 function isImportExportEntityType(entityType: string) {
   return entityType === "lead" || entityType === "opportunity" || entityType === "contact" || entityType === "buyer";
 }
@@ -918,12 +1074,14 @@ function haversineMiles(a: { lat: number; lng: number }, b: { lat: number; lng: 
 export const OPPORTUNITY_STAGES = [
   "lead",
   "contacted",
+  "qualified",
   "negotiating",
   "under_contract",
   "in_disposition",
   "reserved",
   "sold",
   "closed",
+  "closed_paid",
   "dead",
   "voided",
 ] as const;
@@ -948,12 +1106,14 @@ export type OpportunityStatus = (typeof OPPORTUNITY_STATUS_OPTIONS)[number];
 export const OPPORTUNITY_STAGE_CONFIG: Record<OpportunityStage, { label: string; expects: string[] }> = {
   lead: { label: "Lead", expects: ["Contact seller", "Initial outreach", "Qualify property"] },
   contacted: { label: "Contacted", expects: ["Schedule showing", "Send CMA", "Gather seller details"] },
+  qualified: { label: "Qualified", expects: ["Confirm timeline + motivation", "Verify ownership", "Run numbers (MAO)"] },
   negotiating: { label: "Negotiating", expects: ["Review offer terms", "Counter offer", "Finalize contract terms"] },
   under_contract: { label: "Under Contract", expects: ["EMD deposit", "Inspection deadline", "Due diligence", "Secure financing"] },
   in_disposition: { label: "In Disposition", expects: ["Build buyer list", "Create public listing", "Schedule tours"] },
   reserved: { label: "Reserved", expects: ["Confirm buyer commitment", "Coordinate closing", "Assign contract"] },
   sold: { label: "Sold", expects: ["Close deal", "Receive assignment fee", "Disburse funds"] },
   closed: { label: "Closed", expects: ["Post-close wrap-up", "Archive documents"] },
+  closed_paid: { label: "Closed — Paid", expects: ["Payment recorded", "Commission split", "Post-close wrap-up"] },
   dead: { label: "Dead", expects: ["Document reasons", "Attempt re-engagement"] },
   voided: { label: "Voided", expects: ["Reason recorded", "Cancel related tasks", "Archive"] },
 };
@@ -1242,6 +1402,14 @@ export async function registerRoutes(
     const headers = parsed.headers;
     const samples = parsed.rows.slice(0, 5);
     const suggested = suggestMapping(entityType as any, headers);
+    // Before/after scrub with the suggested mapping: net-new vs duplicate
+    // counts before anything is written.
+    let scrub: any = null;
+    try {
+      const previewProgram = await resolveCreateProgram(req, res, user, req.body.programSlug);
+      if (!previewProgram) return;
+      scrub = await previewImportScrub(entityType as any, parsed.rows, suggested, { programSlug: previewProgram });
+    } catch { scrub = null; }
     return res.json({
       entityType,
       format,
@@ -1249,6 +1417,7 @@ export async function registerRoutes(
       sampleRows: samples,
       suggestedMapping: suggested,
       totalRows: parsed.rows.length,
+      scrub,
     });
   });
   reg("post", "/api/crm/import/jobs"); app.post("/api/crm/import/jobs", upload.single("file"), async (req, res) => {
@@ -1262,6 +1431,10 @@ export async function registerRoutes(
     if (!file) return res.status(400).json({ message: "file is required" });
     const mapping = req.body.mapping ? JSON.parse(String(req.body.mapping)) : {};
     const options = req.body.options ? JSON.parse(String(req.body.options)) : { onDuplicate: "merge" };
+    // Create-tagging: imports land in the caller's program, never untagged.
+    const importProgram = await resolveCreateProgram(req, res, user, options.programSlug || req.body.programSlug);
+    if (!importProgram) return;
+    options.programSlug = importProgram;
     const format = detectFormat(file.originalname, file.mimetype);
     if (!format) return res.status(400).json({ message: "Unsupported file type" });
     const fileBase64 = file.buffer.toString("base64");
@@ -3864,6 +4037,60 @@ export async function registerRoutes(
       res.status(500).json({ message: error.message });
     }
   });
+  // ── Duplicate finder + merge tooling (Teams B+E) ──
+  // Registered before /api/leads/:id and /api/opportunities/:id so the
+  // literal segments are not swallowed as ids. Merge is admin-only:
+  // it deletes the duplicate row after repointing its children.
+  const duplicateGroupsFor = async (table: "leads" | "properties", program: string, garden: boolean) => {
+    const tbl = table === "leads" ? sql`leads` : sql`properties`;
+    const res: any = await db.execute(sql`
+      SELECT id, address, city, state, zip_code AS "zipCode",
+             ${table === "properties" ? sql`apn,` : sql``}
+             program_slug AS "programSlug"
+      FROM ${tbl}
+      WHERE (${garden} OR COALESCE(program_slug, 'wholesaling') = ${program})
+      ORDER BY id ASC LIMIT 20000`);
+    return findDuplicateGroups((res.rows || []) as any);
+  };
+  reg("get", "/api/leads/duplicates"); app.get("/api/leads/duplicates", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res); if (!user) return;
+      const scope = await resolveProgramScope(req, res, user); if (!scope) return;
+      const out = await duplicateGroupsFor("leads", scope.program, scope.garden);
+      res.json({ entityType: "lead", program: scope.garden ? "all" : scope.program, ...out });
+    } catch (error: any) { res.status(500).json({ message: error.message }); }
+  });
+  reg("get", "/api/opportunities/duplicates"); app.get("/api/opportunities/duplicates", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res); if (!user) return;
+      const scope = await resolveProgramScope(req, res, user); if (!scope) return;
+      const out = await duplicateGroupsFor("properties", scope.program, scope.garden);
+      res.json({ entityType: "opportunity", program: scope.garden ? "all" : scope.program, ...out });
+    } catch (error: any) { res.status(500).json({ message: error.message }); }
+  });
+  const mergeHandler = (kind: "lead" | "opportunity") => async (req: any, res: any) => {
+    try {
+      const ctx = await requireActiveTeam(req, res, { minRole: "admin" });
+      if (!ctx) return;
+      const keepId = Number(req.body?.keepId);
+      const mergeId = Number(req.body?.mergeId);
+      if (!Number.isInteger(keepId) || !Number.isInteger(mergeId) || keepId === mergeId) {
+        return res.status(400).json({ message: "keepId and mergeId must be two different record ids" });
+      }
+      const result = await mergeRecords(kind, keepId, mergeId);
+      try {
+        await storage.createGlobalActivity({
+          userId: ctx.user.id,
+          action: kind === "lead" ? "merged_lead" : "merged_opportunity",
+          description: `Merged duplicate ${kind} #${mergeId} into #${keepId}`,
+          metadata: JSON.stringify({ keepId, mergeId, repointed: result.repointed }),
+        });
+      } catch {}
+      res.json({ ok: true, ...result });
+    } catch (error: any) { res.status(400).json({ message: error.message }); }
+  };
+  reg("post", "/api/leads/merge"); app.post("/api/leads/merge", mergeHandler("lead"));
+  reg("post", "/api/opportunities/merge"); app.post("/api/opportunities/merge", mergeHandler("opportunity"));
   reg("get", "/api/leads/:id"); app.get("/api/leads/:id", async (req, res) => {
     try {
       const authCtx = await requireAuth(req, res);
@@ -5713,10 +5940,27 @@ export async function registerRoutes(
         try {
           if (a.type === "create_lead") {
             const leadSchema = insertLeadSchema.extend({ source: z.string().trim().min(1) });
-            const leadInput = leadSchema.parse(a.payload || {});
-            const dedupeKey = computeLeadDedupeKey(leadInput as any);
-            const lead = await storage.createLead({ ...(leadInput as any), dedupeKey } as any);
-            out = { ...out, leadId: lead.id };
+            const leadInput: any = leadSchema.parse(a.payload || {});
+            if (isClosedStatus(leadInput.status)) throw new Error("Closed status requires a linked payment record (closed = paid)");
+            const syncProgram = await resolveCreateProgram(req, res, user, leadInput.programSlug);
+            if (!syncProgram) throw new Error("Program not available for this user");
+            leadInput.programSlug = syncProgram;
+            const dup = await findLeadDuplicate(leadInput);
+            if (dup) {
+              const mergedLead = await mergeIntoExistingLead(dup.row, leadInput);
+              out = { ...out, leadId: mergedLead?.id ?? dup.row.id, duplicate: true, merged: true, matchType: dup.matchType };
+            } else {
+              try {
+                const lead = await storage.createLead({ ...leadInput, dedupeKey: computeLeadDedupeKey(leadInput) } as any);
+                out = { ...out, leadId: lead.id };
+              } catch (e: any) {
+                if (!isUniqueViolation(e)) throw e;
+                const raced = await findLeadDuplicate(leadInput);
+                if (!raced) throw e;
+                const mergedLead = await mergeIntoExistingLead(raced.row, leadInput);
+                out = { ...out, leadId: mergedLead?.id ?? raced.row.id, duplicate: true, merged: true, matchType: raced.matchType };
+              }
+            }
           } else if (a.type === "add_note") {
             const s = z.object({ leadId: z.number().int().positive(), note: z.string().trim().min(1) });
             const p = s.parse(a.payload || {});
@@ -5791,18 +6035,23 @@ export async function registerRoutes(
         if (!ok) return;
       }
       const dedupeKey = computeLeadDedupeKey(validated as any);
+      const dup = await findLeadDuplicate(validated as any);
+      if (dup) {
+        const mergedLead = await mergeIntoExistingLead(dup.row, validated as any);
+        return res.status(200).json({ ...(mergedLead as any), duplicate: true, merged: true, matchType: dup.matchType,
+          message: "This property already exists — opened the existing lead and merged in the new details. No duplicate created." });
+      }
+      let lead: any;
       try {
-        const dupRows: any = await db.execute(sql`
-          SELECT id FROM leads
-          WHERE dedupe_key = ${dedupeKey}
-          LIMIT 1
-        `);
-        if ((dupRows as any).rows?.length) {
-          const existingId = (dupRows as any).rows[0].id;
-          return res.status(409).json({ message: "Duplicate lead: address and owner already exist", leadId: existingId });
-        }
-      } catch {}
-      const lead = await storage.createLead({ ...(validated as any), dedupeKey } as any);
+        lead = await storage.createLead({ ...(validated as any), dedupeKey } as any);
+      } catch (e: any) {
+        if (!isUniqueViolation(e)) throw e;
+        const raced = await findLeadDuplicate(validated as any);
+        if (!raced) throw e;
+        const mergedLead = await mergeIntoExistingLead(raced.row, validated as any);
+        return res.status(200).json({ ...(mergedLead as any), duplicate: true, merged: true, matchType: raced.matchType,
+          message: "This property already exists — opened the existing lead and merged in the new details. No duplicate created." });
+      }
       
       if (req.session.userId) {
         await storage.createGlobalActivity({
@@ -5859,8 +6108,15 @@ export async function registerRoutes(
       const before = beforeLead;
       if (before) {
         const merged: any = { ...before, ...(partial as any) };
-        if (merged.address && merged.city && merged.state && merged.zipCode && merged.ownerName) {
+        if (merged.address && merged.city && merged.state && merged.zipCode) {
           (partial as any).dedupeKey = computeLeadDedupeKey(merged);
+          const collision = await findLeadDuplicate(merged, id);
+          if (collision) {
+            return res.status(409).json({
+              message: `That address already belongs to lead #${collision.row.id}. Merge the duplicates instead of editing into a collision.`,
+              duplicate: true, leadId: collision.row.id, matchType: collision.matchType,
+            });
+          }
         }
       }
       const lead = await storage.updateLead(id, partial);
@@ -5979,9 +6235,19 @@ export async function registerRoutes(
         });
       }
       
-      // Create property from lead data - validate with schema. The sourceLeadId
-      // link carries owner contacts, score, and notes into the opportunity's
-      // deal room (the detail route resolves the linked lead).
+      // Same house may already be an opportunity via manual create/import:
+      // link + return it instead of minting a duplicate property.
+      const addressDup = await findOpportunityDuplicate(lead as any);
+      if (addressDup) {
+        const linked = addressDup.row.sourceLeadId
+          ? await storage.getPropertyById(addressDup.row.id)
+          : await storage.updateProperty(addressDup.row.id, { sourceLeadId: lead.id } as any);
+        return res.status(200).json({
+          message: "Opportunity already exists for this property — linked it to this lead. No duplicate created.",
+          property: linked, duplicate: true, matchType: addressDup.matchType,
+        });
+      }
+      const leadStatus = String((lead as any).status || "").toLowerCase();
       const propertyData = insertPropertySchema.parse({
         address: lead.address,
         city: lead.city,
@@ -5989,12 +6255,27 @@ export async function registerRoutes(
         zipCode: lead.zipCode,
         price: lead.estimatedValue || null,
         status: "active",
+        stage: leadStatus === "under_contract" ? "under_contract" : "negotiating",
+        programSlug: (lead as any).programSlug || "wholesaling",
+        assignedTo: (lead as any).assignedTo || null,
+        ownerName: (lead as any).ownerName || null,
         sourceLeadId: lead.id,
         leadSource: (lead as any).source || null,
         notes: lead.notes || null,
       });
-      
-      const property = await storage.createProperty(propertyData);
+
+      let property: any;
+      try {
+        property = await storage.createProperty(propertyData);
+      } catch (e: any) {
+        if (!isUniqueViolation(e)) throw e;
+        const raced = await findOpportunityDuplicate(lead as any);
+        if (!raced) throw e;
+        return res.status(200).json({
+          message: "Opportunity already exists for this property — linked it to this lead. No duplicate created.",
+          property: await storage.getPropertyById(raced.row.id), duplicate: true, matchType: raced.matchType,
+        });
+      }
       
       // Log activity
       if (req.session.userId) {
@@ -6096,9 +6377,13 @@ export async function registerRoutes(
       // slice its list shows; omitted = every task (dashboard/contracts).
       const assignedRaw = typeof req.query?.assignedToUserId === "string" ? parseInt(req.query.assignedToUserId, 10) : NaN;
       const assignedToUserId = Number.isFinite(assignedRaw) && assignedRaw > 0 ? assignedRaw : null;
-      const [opps, leadRows, taskRows, contractRows, contractDocRows, campaignRows] = await Promise.all([
+      // Counts truth: same program scope as the list pages, so the
+      // dashboard number and the board number are the same number.
+      const countScope = await resolveProgramScope(req, res, user); if (!countScope) return;
+      const [allOpps, leadRows, taskRows, contractRows, contractDocRows, campaignRows] = await Promise.all([
         storage.getProperties(undefined, 0),
-        db.execute(sql`SELECT id,status,address,owner_name AS "ownerName",source,archived_at AS "archivedAt" FROM leads`).catch(()=>({rows:[]})),
+        db.execute(sql`SELECT id,status,address,city,state,zip_code AS "zipCode",owner_name AS "ownerName",source,archived_at AS "archivedAt",program_slug AS "programSlug" FROM leads WHERE (${countScope.garden} OR COALESCE(program_slug,'wholesaling') = ${countScope.program})`).catch(()=>({rows:[]})),
+
         assignedToUserId
           ? db.execute(sql`SELECT id,title,type,status,due_at AS "dueAt",completed_at AS "completedAt",related_entity_type AS "relatedEntityType",related_entity_id AS "relatedEntityId",created_at AS "createdAt" FROM tasks WHERE assigned_to_user_id = ${assignedToUserId}`)
           : db.execute(sql`SELECT id,title,type,status,due_at AS "dueAt",completed_at AS "completedAt",related_entity_type AS "relatedEntityType",related_entity_id AS "relatedEntityId",created_at AS "createdAt" FROM tasks`),
@@ -6106,8 +6391,16 @@ export async function registerRoutes(
         db.execute(sql`SELECT id,title,status FROM contract_documents`).catch(()=>({rows:[]})),
         db.execute(sql`SELECT id,name,status FROM campaigns`).catch(()=>({rows:[]})),
       ]);
-      const counts = truthfulCounts({ leads:(leadRows as any).rows||[], opportunities: opps as any, tasks: (taskRows as any).rows||[], contracts:(contractRows as any).rows||[], contractDocuments:(contractDocRows as any).rows||[], campaigns:(campaignRows as any).rows||[] });
-      res.json({ ...counts, pipelineValue: pipelineValue(opps as any), taskScopeAssignedToUserId: assignedToUserId, followUpDedupeDryRun: dedupeFollowUpsDryRun((taskRows as any).rows||[]) });
+      const opps = countScope.garden ? (allOpps as any) : scopeByProgram(allOpps as any, countScope.program);
+      const leadList = (leadRows as any).rows || [];
+      const counts = truthfulCounts({ leads: leadList, opportunities: opps as any, tasks: (taskRows as any).rows||[], contracts:(contractRows as any).rows||[], contractDocuments:(contractDocRows as any).rows||[], campaigns:(campaignRows as any).rows||[] });
+      const leadDupes = findDuplicateGroups(leadList as any);
+      const oppDupes = findDuplicateGroups((opps as any[]).map((o: any) => ({ ...o, programSlug: o.programSlug || "wholesaling" })));
+      res.json({ ...counts, pipelineValue: pipelineValue(opps as any), taskScopeAssignedToUserId: assignedToUserId,
+        program: countScope.garden ? "all" : countScope.program,
+        duplicates: { leads: { groups: leadDupes.groupCount, records: leadDupes.duplicateCount },
+                      opportunities: { groups: oppDupes.groupCount, records: oppDupes.duplicateCount } },
+        followUpDedupeDryRun: dedupeFollowUpsDryRun((taskRows as any).rows||[]) });
     } catch (error:any) { res.status(500).json({ message: error.message }); }
   });
   // Slice 4: apply human-verified AI enrichment proposals; rescore happens in storage write
@@ -6310,6 +6603,11 @@ export async function registerRoutes(
       const cf = await validateRecordCustomFields(req, user, "opportunity", programSlug, req.body?.customFields, res);
       if (cf === null) return; if (cf !== undefined) v.value.customFields = cf;
       if (!(await validateOpportunityPartnerLink(req, res, programSlug))) return;
+      const dupUniversal = await findUniversalOpportunityDuplicate(programSlug, v.value.title, v.value.leadId ?? null);
+      if (dupUniversal) {
+        return res.status(200).json({ opportunity: dupUniversal, duplicate: true,
+          message: "This opportunity already exists in this program — opened the existing record. No duplicate created." });
+      }
       const opportunity = await createUniversalOpportunity(v.value, Number(req.body?.assetId) || null);
       res.status(201).json({ opportunity });
     } catch (e:any) { res.status(500).json({ message:e.message }); }
@@ -6358,6 +6656,11 @@ export async function registerRoutes(
       if (!v.ok) return res.status(422).json({ message:(v as any).error });
       if (!v.value.label) return res.status(422).json({ message:"Asset label required" });
       v.value.programSlug = programSlug;
+      const dupAsset = await findAssetDuplicate(programSlug, v.value.type || "generic", v.value.label);
+      if (dupAsset) {
+        return res.status(200).json({ asset: dupAsset, duplicate: true,
+          message: "This asset already exists in this program — opened the existing record. No duplicate created." });
+      }
       res.status(201).json({ asset: await createAsset(v.value) });
     } catch (e:any) { res.status(500).json({ message:e.message }); }
   });
@@ -6903,7 +7206,7 @@ export async function registerRoutes(
       const rentMinSqft = Math.floor(dealSqft * 0.8);
       const rentMaxSqft = Math.ceil(dealSqft * 1.2);
       const saleOut: any = await db.execute(sql`
-        SELECT id, latitude, longitude, sqft, sold_price, sold_date
+        SELECT id, address, beds, baths, year_built, latitude, longitude, sqft, sold_price, sold_date
         FROM properties
         WHERE id <> ${opportunityId}
           AND property_type = ${dealType}
@@ -6969,7 +7272,18 @@ export async function registerRoutes(
       };
       const avgArv = avg(saleRows.map((r: any) => toNumberOrNull(r.sold_price)));
       const avgRent = avg(rentalRows.map((r: any) => toNumberOrNull(r.rent_per_month)));
-      res.json({ avgArv, avgRent, saleCount: saleRows.length, rentalCount: rentalRows.length });
+      // Own-code comps engine: adjusted, weighted ARV EST + fee-room/MAO
+      // alongside the legacy simple average. Estimates are labelled EST.
+      const { estimate: arvEst, feeRoom } = estimateArvFromPropertyRows(
+        subjectFromPropertyRow(property as any),
+        saleRows,
+        {
+          repairs: toNumberOrNull((property as any).repairCost),
+          assignmentFee: toNumberOrNull((property as any).assignmentFee),
+          listPrice: toNumberOrNull((property as any).price),
+        },
+      );
+      res.json({ avgArv, arvEst, feeRoom, avgRent, saleCount: saleRows.length, rentalCount: rentalRows.length });
     } catch (error: any) {
       res.status(400).json({ message: error.message });
     }
@@ -7103,6 +7417,7 @@ export async function registerRoutes(
       const user = await requireAuth(req, res);
       if (!user) return;
       const validated = insertPropertySchema.parse(req.body);
+      if ((validated as any).stage) (validated as any).stage = normalizeStage((validated as any).stage);
       const oppProgram = await resolveCreateProgram(req, res, user, (validated as any).programSlug);
       if (!oppProgram) return;
       (validated as any).programSlug = oppProgram;
@@ -7116,18 +7431,23 @@ export async function registerRoutes(
         const ok = await requireAssigneeInActiveTeam(req, res, user, assignedTo);
         if (!ok) return;
       }
+      const dup = await findOpportunityDuplicate(validated as any);
+      if (dup) {
+        const mergedOpp = await mergeIntoExistingOpportunity(dup.row, validated as any);
+        return res.status(200).json({ ...(mergedOpp as any), duplicate: true, merged: true, matchType: dup.matchType,
+          message: "This property already exists — opened the existing opportunity and merged in the new details. No duplicate created." });
+      }
+      let property: any;
       try {
-        const dupRows: any = await db.execute(sql`
-          SELECT id FROM properties
-          WHERE dedupe_key = ${dedupeKey}
-          LIMIT 1
-        `);
-        if ((dupRows as any).rows?.length) {
-          const existingId = (dupRows as any).rows[0].id;
-          return res.status(409).json({ message: "Duplicate opportunity: address already exists", opportunityId: existingId });
-        }
-      } catch {}
-      const property = await storage.createProperty({ ...(validated as any), dedupeKey } as any);
+        property = await storage.createProperty({ ...(validated as any), dedupeKey } as any);
+      } catch (e: any) {
+        if (!isUniqueViolation(e)) throw e;
+        const raced = await findOpportunityDuplicate(validated as any);
+        if (!raced) throw e;
+        const mergedOpp = await mergeIntoExistingOpportunity(raced.row, validated as any);
+        return res.status(200).json({ ...(mergedOpp as any), duplicate: true, merged: true, matchType: raced.matchType,
+          message: "This property already exists — opened the existing opportunity and merged in the new details. No duplicate created." });
+      }
       
       if (req.session.userId) {
         await storage.createGlobalActivity({
@@ -7192,11 +7512,19 @@ export async function registerRoutes(
         const ok = await requireAssigneeInActiveTeam(req, res, user, assignedTo);
         if (!ok) return;
       }
+      if ((partial as any).stage) (partial as any).stage = normalizeStage((partial as any).stage);
       const before = beforeOpp;
       if (before) {
         const merged: any = { ...(before as any), ...(partial as any) };
         if (merged.address && merged.city && merged.state && merged.zipCode) {
           (partial as any).dedupeKey = computeOpportunityDedupeKey(merged);
+          const collision = await findOpportunityDuplicate(merged, id);
+          if (collision) {
+            return res.status(409).json({
+              message: `That address already belongs to opportunity #${collision.row.id}. Merge the duplicates instead of editing into a collision.`,
+              duplicate: true, opportunityId: collision.row.id, matchType: collision.matchType,
+            });
+          }
         }
       }
       const property = await storage.updateProperty(id, partial);
@@ -7286,7 +7614,7 @@ export async function registerRoutes(
       if (!user) return;
       const propertyId = parseInt(req.params.id, 10);
       const { stage, notes } = req.body || {};
-      const newStage = String(stage || "").trim();
+      const newStage = normalizeStage(stage);
       const property = await storage.getPropertyById(propertyId);
       if (!property) return res.status(404).json({ message: "Opportunity not found" });
       // Board columns use the active program's stages (P0 slice 4), so a
@@ -7300,7 +7628,7 @@ export async function registerRoutes(
       if (!isValidStage(newStage) && !programStages.includes(newStage)) {
         return res.status(400).json({ message: "Invalid stage" });
       }
-      const oldStage = (property as any).stage || "lead";
+      const oldStage = normalizeStage((property as any).stage || "lead");
       if (isValidStage(oldStage) && isValidStage(newStage) && !canTransitionStage(oldStage, newStage)) {
         return res.status(400).json({ message: `Cannot transition from '${oldStage}' to '${newStage}'` });
       }
@@ -8250,17 +8578,22 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
       const inquiryId = parseInt(req.params.id, 10);
       const inquiry = await storage.getBuyerInquiryById(inquiryId);
       if (!inquiry) return res.status(404).json({ message: "Inquiry not found" });
-      const email = String(inquiry.email || "").trim().toLowerCase();
-      const phone = String(inquiry.phone || "").trim().replace(/[^\d+]/g, "");
+      const email = normalizeEmailKey(inquiry.email || "");
+      const phone = normalizePhoneKey(inquiry.phone || "");
       let buyer: any = null;
       let created = false;
       if (email || phone) {
-        const existing = await storage.getBuyers(1000);
-        buyer = existing.find(
-          (b: any) =>
-            (email && String(b.email || "").trim().toLowerCase() === email) ||
-            (phone && String(b.phone || "").trim().replace(/[^\d+]/g, "") === phone),
-        ) || null;
+        const key = buyerIdentityKey({ name: inquiry.name, email: inquiry.email, phone: inquiry.phone, company: inquiry.company });
+        const byKey: any = await db.execute(sql`SELECT * FROM buyers WHERE dedupe_key = ${key} LIMIT 1`).catch(() => ({ rows: [] }));
+        buyer = (byKey.rows || [])[0] || null;
+        if (!buyer) {
+          const existing = await storage.getBuyers(1000);
+          buyer = existing.find(
+            (b: any) =>
+              (email && normalizeEmailKey(b.email || "") === email) ||
+              (phone && normalizePhoneKey(b.phone || "") === phone),
+          ) || null;
+        }
       }
       if (!buyer) {
         buyer = await storage.createBuyer({
@@ -8273,7 +8606,7 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
           proofOfFundsNotes: inquiry.proofOfFundsUrl ? `POF from inquiry #${inquiry.id}` : null,
           notes: inquiry.message || null,
           status: "active",
-          dedupeKey: email ? `email:${email}` : phone ? `phone:${phone}` : `name:${String(inquiry.name || "").toLowerCase()}`,
+          dedupeKey: buyerIdentityKey({ name: inquiry.name, email: inquiry.email, phone: inquiry.phone, company: inquiry.company }),
         } as any);
         created = true;
       }
@@ -8282,8 +8615,8 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
       const alreadyParty = parties.some(
         (p: any) =>
           p.role === "buyer" &&
-          ((email && String(p.email || "").trim().toLowerCase() === email) ||
-            (phone && String(p.phone || "").trim().replace(/[^\d+]/g, "") === phone) ||
+          ((email && normalizeEmailKey(p.email || "") === email) ||
+            (phone && normalizePhoneKey(p.phone || "") === phone) ||
             (buyer.id && p.contactId === buyer.id)),
       );
       let party: any = null;
@@ -8540,7 +8873,29 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
         WHERE team_id = ${teamCtx.teamId} AND (is_archived IS NULL OR is_archived = false)
         ORDER BY category
       `);
-      res.json({ items: result.rows || [], categories: (cats.rows || []).map((r: any) => r.category) });
+      let items = result.rows || [];
+      let seedScripts = false;
+      // Day-1 structure: an empty scripts table must not leave a new
+      // employee improvising. Serve the program's seed scripts, clearly
+      // DRAFT/unapproved (Benji approval required before use as final),
+      // without writing them into the team's table.
+      if (!items.length && !category && !search && !showArchived) {
+        const programSlug = typeof req.query.program === "string" && req.query.program.trim()
+          ? req.query.program.trim() : "wholesaling";
+        const program = await getProgram(programSlug, teamCtx.teamId).catch(() => null);
+        const scripts = program?.scripts || seedProgram("wholesaling")?.scripts || [];
+        if (scripts.length) {
+          seedScripts = true;
+          items = scripts.map((sc: any, i: number) => ({
+            id: -(i + 1), name: sc.label, content: sc.body,
+            description: "DRAFT — structure only. Benji approval required before using as a final script.",
+            category: programSlug, tags: ["draft", "seed", sc.key],
+            isDefault: i === 0, isArchived: false, draft: true, approved: false, seed: true,
+          }));
+        }
+      }
+      res.json({ items, categories: (cats.rows || []).map((r: any) => r.category), seedScripts,
+        draftNotice: seedScripts ? "DRAFT scripts — structure ready, Benji approval required before final use." : null });
     } catch (error: any) {
       res.status(500).json({ message: error.message });
     }
@@ -10572,7 +10927,24 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
       (validated as any).programSlug = propProgram;
       if (isClosedStage((validated as any).stage) || isClosedStatus((validated as any).opportunityStatus) || isClosedStatus((validated as any).status))
         return closedRequiresPayment(res);
-      const property = await storage.createProperty(validated);
+      if ((validated as any).stage) (validated as any).stage = normalizeStage((validated as any).stage);
+      const dup = await findOpportunityDuplicate(validated as any);
+      if (dup) {
+        const mergedOpp = await mergeIntoExistingOpportunity(dup.row, validated as any);
+        return res.status(200).json({ ...(mergedOpp as any), duplicate: true, merged: true, matchType: dup.matchType,
+          message: "This property already exists — opened the existing opportunity and merged in the new details. No duplicate created." });
+      }
+      let property: any;
+      try {
+        property = await storage.createProperty(validated);
+      } catch (e: any) {
+        if (!isUniqueViolation(e)) throw e;
+        const raced = await findOpportunityDuplicate(validated as any);
+        if (!raced) throw e;
+        const mergedOpp = await mergeIntoExistingOpportunity(raced.row, validated as any);
+        return res.status(200).json({ ...(mergedOpp as any), duplicate: true, merged: true, matchType: raced.matchType,
+          message: "This property already exists — opened the existing opportunity and merged in the new details. No duplicate created." });
+      }
       
       if (req.session.userId) {
         await storage.createGlobalActivity({
@@ -10601,6 +10973,17 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
         && !isClosedStage((beforeProp as any)?.stage)
         && !isClosedStatus((beforeProp as any)?.opportunityStatus);
       if (enteringClosedProp && !(await hasPaidEvidence({ opportunityId: propId }))) return closedRequiresPayment(res);
+      if ((partial as any).stage) (partial as any).stage = normalizeStage((partial as any).stage);
+      if (beforeProp) {
+        const mergedProp: any = { ...(beforeProp as any), ...(partial as any) };
+        const collision = await findOpportunityDuplicate(mergedProp, propId);
+        if (collision) {
+          return res.status(409).json({
+            message: `That address already belongs to opportunity #${collision.row.id}. Merge the duplicates instead of editing into a collision.`,
+            duplicate: true, opportunityId: collision.row.id, matchType: collision.matchType,
+          });
+        }
+      }
       const property = await storage.updateProperty(propId, partial);
       
       if (req.session.userId) {
@@ -10725,14 +11108,14 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
       // caller explicitly asks for them.
       const includeArchived = req.query.includeArchived === "true" || req.query.includeArchived === "1";
       if (effPropertyId) {
-        const byProp = await storage.getContractsByPropertyId(effPropertyId, limit, offset, { includeArchived });
+        const byProp = await filterEsignAccessible(actor, await storage.getContractsByPropertyId(effPropertyId, limit, offset, { includeArchived }));
         if (opportunityId && !propertyId) {
           const items = (byProp as any[]).filter((c: any) => !c.opportunityId || Number(c.opportunityId) === opportunityId);
           return res.json(items);
         }
         return res.json(byProp);
       }
-      const items = await storage.getContracts(scope.program && !scope.garden ? undefined : limit, scope.program && !scope.garden ? 0 : offset, { includeArchived });
+      const items = await filterEsignAccessible(actor, await storage.getContracts(scope.program && !scope.garden ? undefined : limit, scope.program && !scope.garden ? 0 : offset, { includeArchived }));
       const scopedItems = scopeByProgram(items as any, scope.program);
       res.json(scope.program && !scope.garden ? scopedItems.slice(offset, offset + (limit || 50)) : scopedItems);
     } catch (error: any) {
@@ -10745,6 +11128,7 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
       if (!actor) return;
       const contract = await storage.getContractById(parseInt(req.params.id));
       if (!contract) return res.status(404).json({ message: "Contract not found" });
+      if (!(await requireEsignAccess(res, actor, contract))) return;
       res.json(contract);
     } catch (error: any) {
       res.status(500).json({ message: error.message });
@@ -10763,6 +11147,9 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
       // contracts table has a nullable owner_user_id FK to users, so 0 would
       // violate it. Omit it entirely (NULL) when absent or zero.
       if (!body.ownerUserId) delete body.ownerUserId;
+      // Server-owned e-sign evidence fields are never client-set.
+      delete body.documentHash; delete body.sealedPdfHash; delete body.certificateJson;
+      delete body.teamId;
       const validated: any = insertContractSchema.parse({
         ...body,
         amount: body.amount ?? body.purchasePrice ?? "0",
@@ -10770,6 +11157,9 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
       const contractProgram = await resolveCreateProgram(req, res, actor, validated.programSlug);
       if (!contractProgram) return;
       validated.programSlug = contractProgram;
+      if (!validated.ownerUserId) validated.ownerUserId = actor.id;
+      validated.teamId = await getOrInitActiveTeamId(req, actor.id);
+      validated.signingMode = normalizeSigningMode(body.signingMode);
       if (isClosedStatus(validated.status)) return closedRequiresPayment(res);
       // P0 slice 3: signing/creating a contract mints NO commission. The
       // old sync split contract.amount (purchase price) at signing AND
@@ -10785,8 +11175,21 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
       const actor = await requireAuth(req, res);
       if (!actor) return;
       const partial: any = insertContractSchema.partial().parse(req.body);
+      // E-sign evidence/ownership is server-owned; status moves only via
+      // send/void/execute/sign endpoints, never a raw PATCH forge.
+      delete partial.documentHash; delete partial.sealedPdfHash;
+      delete partial.certificateJson; delete partial.teamId;
+      delete partial.executedDocumentId; delete partial.signedAt;
+      if (!isStrictAdminUser(actor)) delete partial.ownerUserId;
       const contractId = parseInt(req.params.id);
       const beforeContract = await storage.getContractById(contractId);
+      if (beforeContract && !(await requireEsignAccess(res, actor, beforeContract))) return;
+      if (partial.status && beforeContract
+        && ["signed", "executed", "voided", "declined", "expired", "partially_signed"].includes(String(partial.status))
+        && String(partial.status) !== String(beforeContract.status)) {
+        return res.status(400).json({ message: "Contract signing status changes go through the send/void/execute endpoints" });
+      }
+      if (partial.signingMode !== undefined) partial.signingMode = normalizeSigningMode(partial.signingMode);
       if (beforeContract && !guardProgramChange(res, actor, beforeContract, partial)) return;
       if (isClosedStatus(partial.status) && !isClosedStatus((beforeContract as any)?.status)
         && !(await hasPaidEvidence({ contractId, opportunityId: (beforeContract as any)?.propertyId ?? null })))
@@ -10803,6 +11206,8 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
     try {
       const actor = await requireAuth(req, res);
       if (!actor) return;
+      const existing = await storage.getContractById(parseInt(req.params.id));
+      if (existing && !(await requireEsignAccess(res, actor, existing))) return;
       await storage.deleteContract(parseInt(req.params.id));
       res.json({ message: "Contract deleted" });
     } catch (error: any) {
@@ -10814,6 +11219,8 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
     try {
       const actor = await requireAuth(req, res);
       if (!actor) return;
+      const existing = await storage.getContractById(parseInt(req.params.id));
+      if (existing && !(await requireEsignAccess(res, actor, existing))) return;
       const contract = await storage.archiveContract(parseInt(req.params.id), true);
       if (!contract) return res.status(404).json({ message: "Contract not found" });
       res.json(contract);
@@ -10825,6 +11232,8 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
     try {
       const actor = await requireAuth(req, res);
       if (!actor) return;
+      const existing = await storage.getContractById(parseInt(req.params.id));
+      if (existing && !(await requireEsignAccess(res, actor, existing))) return;
       const contract = await storage.archiveContract(parseInt(req.params.id), false);
       if (!contract) return res.status(404).json({ message: "Contract not found" });
       res.json(contract);
@@ -10836,21 +11245,20 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
     try {
       const user = await requireAuth(req, res);
       if (!user) return;
-      // E-sign Slice 1: same feature gate as envelopes — the flag now
-      // actually turns e-sign off for both stores.
       if (!(await isFeatureEnabled(user.id, "esign", isFeatureBypassUser(user)))) return res.status(403).json({ message: "E-sign is not enabled for this account. Ask an administrator to enable the esign feature." });
       let contract: any = await storage.getContractById(parseInt(req.params.id));
       if (!contract) return res.status(404).json({ message: "Contract not found" });
+      if (!(await requireEsignAccess(res, user, contract))) return;
       if (["sent", "viewed", "partially_signed", "signed", "executed"].includes(String(contract.status))) {
         return res.status(400).json({ message: `Contract already sent or executed` });
       }
       if (["voided", "declined", "expired"].includes(String(contract.status))) {
-        return res.status(400).json({ message: `Cannot send contract from status: ${contract.status}` });
+        return res.status(400).json({ message: `Cannot send contract from status: ${contract.status}. Use correct/re-issue on a signer instead.` });
       }
-      const signers = await storage.getContractSignersByContract(contract.id);
+      const body = req.body || {};
+      const signingMode = normalizeSigningMode(body.signingMode ?? contract.signingMode);
+      let signers = await storage.getContractSignersByContract(contract.id);
       const fields = await storage.getContractFieldsByContract(contract.id);
-      // Require a generated document: auto-generate from the template when
-      // the wizard skipped that step, otherwise fail validation below.
       if (!contract.generatedDocumentId && contract.templateId) {
         const template = await storage.getContractTemplateById(contract.templateId);
         if (template) {
@@ -10876,6 +11284,8 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
             content,
             mergeData: JSON.stringify(mergeData),
             createdBy: String(user.id),
+            ownerUserId: user.id,
+            teamId: contract.teamId ?? await getOrInitActiveTeamId(req, user.id),
           } as any);
           contract = await storage.updateContract(contract.id, { generatedDocumentId: doc.id } as any);
           await storage.createContractEvent({
@@ -10885,26 +11295,114 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
             eventType: "generated",
             payloadJson: JSON.stringify({ documentId: doc.id, autoGeneratedOnSend: true }),
           });
+          // Template placement fields (role-keyed) become contract fields.
+          const templateFields = safeParseJson((template as any).fieldsJson);
+          if (Array.isArray(templateFields)) {
+            for (const tf of templateFields) {
+              const check = validatePlacementField(tf);
+              if (!check.ok) continue;
+              const target = signers.find((sg: any) =>
+                String(tf.roleKey || "").toLowerCase() === String(sg.role || "").toLowerCase());
+              await storage.createContractField({
+                contractId: contract.id,
+                fieldKey: check.field.fieldKey,
+                fieldLabel: check.field.fieldLabel,
+                fieldValue: null,
+                required: check.field.required,
+                signerId: target?.id ?? null,
+                fieldType: check.field.fieldType,
+                page: check.field.page, x: check.field.x, y: check.field.y,
+                width: check.field.width, height: check.field.height,
+              } as any).catch(() => {});
+            }
+          }
         }
       }
       const errors = [...new Set([...validateContractForSend(contract, signers, fields), ...signerSendErrors(contract, signers)])];
       if (errors.length > 0) {
         return res.status(422).json({ message: errors.join("; "), errors });
       }
-      const expiresAt = signerLinkExpiry(new Date(), (req.body || {}).expiresInDays);
+      const docText = await loadContractDocumentText(contract);
+      if (!docText || !docText.content.trim()) {
+        return res.status(422).json({ message: "Generated document is empty; regenerate it before sending" });
+      }
+      const documentHash = documentContentHash(docText.title, docText.content);
+      // Anchor fields in the text ({{SIG_seller}} etc.) become placement
+      // rows when no coordinate fields exist yet, so the signer UI prompts
+      // for them and the value replaces the anchor in the signed PDF.
+      const existingPlacement = (await storage.getContractFieldsByContract(contract.id))
+        .filter((f: any) => f.fieldType && f.fieldType !== "merge");
+      if (existingPlacement.length === 0) {
+        const anchors = parseAnchorFields(docText.content);
+        for (const anchor of anchors) {
+          const idx = signers.findIndex((sg: any, i: number) => anchorMatchesSigner(anchor, sg, i));
+          await storage.createContractField({
+            contractId: contract.id,
+            fieldKey: anchor.token.replace(/[{}]/g, ""),
+            fieldLabel: anchor.token,
+            fieldValue: null,
+            required: true,
+            signerId: idx >= 0 ? signers[idx].id : null,
+            fieldType: anchor.fieldType,
+            page: 1, x: 0.1, y: 0.85, width: 0.3, height: 0.05,
+          } as any).catch(() => {});
+        }
+      }
+      // Per-signer access codes: body.accessCodes = { [signerId]: code },
+      // body.accessCode applies to every acting recipient without one.
+      const accessCodes = (body.accessCodes && typeof body.accessCodes === "object") ? body.accessCodes : {};
+      for (const signer of signers) {
+        const code = accessCodes[String(signer.id)] ?? (roleMustAct(signer.role) ? body.accessCode : null);
+        if (code != null && String(code).trim() !== "") {
+          const codeError = validateAccessCode(code);
+          if (codeError) return res.status(400).json({ message: `Signer ${signer.id}: ${codeError}` });
+          await storage.updateContractSigner(signer.id, { accessCodeHash: hashAccessCode(String(code)) } as any);
+          signer.accessCodeHash = "set";
+        }
+      }
+      signers = await storage.getContractSignersByContract(contract.id);
+      const expiresAt = signerLinkExpiry(new Date(), body.expiresInDays);
+      // Serial order: only the first incomplete group is emailed now; the
+      // rest wait (no token minted) until their turn. CC/viewer recipients
+      // get a copy notice, never a signing link.
+      const actionable = new Set(
+        signers.filter((sg: any) => roleMustAct(sg.role)
+          && sg.status !== "signed" && sg.status !== "approved" && sg.status !== "declined")
+          .filter((sg: any) => signingMode !== "serial"
+            || canPartyActNow(sg, signers, signingMode).ok)
+          .map((sg: any) => sg.id),
+      );
       const signerResults = [];
       for (const signer of signers) {
-        if (signer.status === "signed" || signer.status === "declined") continue;
+        if (signer.status === "signed" || signer.status === "approved" || signer.status === "declined") continue;
+        if (!roleMustAct(signer.role)) {
+          await storage.updateContractSigner(signer.id, { status: "cc" } as any);
+          let emailSent = false; let emailError: string | null = null;
+          try {
+            await sendContractNoticeEmail({
+              to: String(signer.email || ""),
+              recipientName: signer.name,
+              contractTitle: contractDisplayTitle(contract),
+              summary: "You have been copied on this signing request. You will receive the completed signed document when all parties have signed.",
+            });
+            emailSent = true;
+          } catch (e: any) { emailError = String(e?.message || e); }
+          signerResults.push({ signerId: signer.id, email: signer.email, role: normalizeRole(signer.role), emailSent, emailError, signingUrl: null, expiresAt: expiresAt.toISOString() });
+          continue;
+        }
+        if (!actionable.has(signer.id)) {
+          await storage.updateContractSigner(signer.id, { status: "waiting", tokenHash: null, expiresAt } as any);
+          signerResults.push({ signerId: signer.id, email: signer.email, role: normalizeRole(signer.role), emailSent: false, emailError: null, waiting: true, signingUrl: null, expiresAt: expiresAt.toISOString() });
+          continue;
+        }
         signerResults.push(await issueAndEmailSignerLink({
           req, contract, signer, expiresAt, resetReminderSchedule: true,
         }));
       }
       const updated = await storage.updateContract(contract.id, {
-        status: "sent", sentAt: new Date(), expiresAt,
-        // Wizard creates contracts with no owner; the sender becomes the
-        // owner of record so completion notices and the signed-PDF vault
-        // copy (team-scoped) have somewhere to land at sign time.
+        status: "sent", sentAt: new Date(), expiresAt, signingMode, documentHash,
         ...(!contract.ownerUserId ? { ownerUserId: user.id } : {}),
+        ...(!contract.teamId ? { teamId: await getOrInitActiveTeamId(req, user.id) } : {}),
       } as any);
       await storage.createContractEvent({
         contractId: contract.id,
@@ -10913,11 +11411,17 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
         eventType: "sent",
         payloadJson: JSON.stringify({
           signerCount: signerResults.length,
+          signingMode,
+          documentHash,
           expiresAt: expiresAt.toISOString(),
-          emailResults: signerResults.map((r) => ({ signerId: r.signerId, emailSent: r.emailSent, emailError: r.emailError })),
+          emailResults: signerResults.map((r: any) => ({ signerId: r.signerId, emailSent: r.emailSent, emailError: r.emailError, waiting: !!r.waiting })),
         }),
         ip: req.ip,
         userAgent: String(req.headers["user-agent"] || ""),
+      });
+      await dispatchEsignWebhook(storage, {
+        ownerUserId: updated.ownerUserId || user.id, event: "esign.sent", kind: "contract",
+        recordId: contract.id, title: contractDisplayTitle(contract), status: "sent", documentHash,
       });
       res.json({ ...updated, signerResults });
     } catch (error: any) {
@@ -10936,14 +11440,17 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
       if (!(await isFeatureEnabled(user.id, "esign", isFeatureBypassUser(user)))) return res.status(403).json({ message: "E-sign is not enabled for this account. Ask an administrator to enable the esign feature." });
       const contract = await storage.getContractById(parseInt(req.params.id));
       if (!contract) return res.status(404).json({ message: "Contract not found" });
+      if (!(await requireEsignAccess(res, user, contract))) return;
       if (!["sent", "viewed", "partially_signed"].includes(String(contract.status))) {
         return res.status(400).json({ message: `Cannot resend signing link from status: ${contract.status}. Send the contract first.` });
       }
       const signers = await storage.getContractSignersByContract(contract.id);
       const signer = signers.find((s: any) => s.id === parseInt(req.params.signerId));
       if (!signer) return res.status(404).json({ message: "Signer not found" });
-      if (signer.status === "signed") return res.status(400).json({ message: "Signer already signed" });
-      if (signer.status === "declined") return res.status(400).json({ message: "Signer declined" });
+      if (signer.status === "signed" || signer.status === "approved") return res.status(400).json({ message: "Signer already signed" });
+      if (signer.status === "declined") return res.status(400).json({ message: "Signer declined. Use correct to re-issue." });
+      if (!roleMustAct(signer.role)) return res.status(400).json({ message: "Copy recipients do not have a signing link" });
+      if (signer.status === "waiting") return res.status(409).json({ message: "This signer is waiting on an earlier signer in the signing order" });
       if (!contract.generatedDocumentId) {
         return res.status(422).json({ message: "Generated document is required before sending for signature" });
       }
@@ -10969,16 +11476,194 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
       res.status(500).json({ message: error.message });
     }
   });
+  // Slice 4: correct a recipient in flight (wrong email/name, or re-issue a
+  // declined/expired request). Old link dies; a fresh one is emailed.
+  reg("post", "/api/contracts/:id/signers/:signerId/correct"); app.post("/api/contracts/:id/signers/:signerId/correct", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      if (!(await isFeatureEnabled(user.id, "esign", isFeatureBypassUser(user)))) return res.status(403).json({ message: "E-sign is not enabled for this account. Ask an administrator to enable the esign feature." });
+      const contract: any = await storage.getContractById(parseInt(req.params.id));
+      if (!contract) return res.status(404).json({ message: "Contract not found" });
+      if (!(await requireEsignAccess(res, user, contract))) return;
+      const guard = lifecycleGuard("correct", contract.status);
+      if (!guard.ok) return res.status(guard.status).json({ message: guard.message });
+      const signers = await storage.getContractSignersByContract(contract.id);
+      const signer = signers.find((sg: any) => sg.id === parseInt(req.params.signerId));
+      if (!signer) return res.status(404).json({ message: "Signer not found" });
+      if (signer.status === "signed" || signer.status === "approved") {
+        return res.status(400).json({ message: "This recipient has already signed and cannot be corrected" });
+      }
+      if (!roleMustAct(signer.role)) return res.status(400).json({ message: "Copy recipients do not have a signing link to correct" });
+      const body = req.body || {};
+      const email = String(body.email || signer.email || "").trim();
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return res.status(400).json({ message: "A valid email is required" });
+      const patch: any = { email, status: "sent", declinedAt: null };
+      if (body.name) patch.name = String(body.name).slice(0, 255);
+      if (body.accessCode != null && String(body.accessCode).trim() !== "") {
+        const codeError = validateAccessCode(body.accessCode);
+        if (codeError) return res.status(400).json({ message: codeError });
+        patch.accessCodeHash = hashAccessCode(String(body.accessCode));
+      }
+      if (body.clearAccessCode === true) patch.accessCodeHash = null;
+      const corrected = await storage.updateContractSigner(signer.id, patch);
+      // A declined/expired contract comes back to life on correction.
+      if (["declined", "expired"].includes(String(contract.status))) {
+        await storage.updateContract(contract.id, { status: "sent" } as any);
+        contract.status = "sent";
+      }
+      const expiresAt = signerLinkExpiry(new Date(), body.expiresInDays);
+      const result = await issueAndEmailSignerLink({
+        req, contract, signer: corrected, expiresAt, resetReminderSchedule: true,
+      });
+      await storage.updateContract(contract.id, { expiresAt } as any);
+      await storage.createContractEvent({
+        contractId: contract.id, actorType: "user", actorUserId: user.id,
+        eventType: "corrected", signerId: signer.id,
+        payloadJson: JSON.stringify({ signerId: signer.id, fromEmail: signer.email, toEmail: email, reason: body.reason || null, emailSent: result.emailSent }),
+        ip: req.ip, userAgent: String(req.headers["user-agent"] || ""),
+      } as any);
+      await dispatchEsignWebhook(storage, {
+        ownerUserId: contract.ownerUserId || user.id, event: "esign.corrected", kind: "contract",
+        recordId: contract.id, title: contractDisplayTitle(contract), status: contract.status, actorEmail: email,
+      });
+      const fresh = await storage.getContractSignersByContract(contract.id);
+      res.json({ ok: true, ...result, signer: sanitizeSignerForApi(fresh.find((sg: any) => sg.id === signer.id) || corrected) });
+    } catch (error: any) {
+      res.status(500).json({ message: error.message });
+    }
+  });
+  // Slice 4: manual reminder (one signer or all pending actionable signers).
+  reg("post", "/api/contracts/:id/remind"); app.post("/api/contracts/:id/remind", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      if (!(await isFeatureEnabled(user.id, "esign", isFeatureBypassUser(user)))) return res.status(403).json({ message: "E-sign is not enabled for this account. Ask an administrator to enable the esign feature." });
+      const contract: any = await storage.getContractById(parseInt(req.params.id));
+      if (!contract) return res.status(404).json({ message: "Contract not found" });
+      if (!(await requireEsignAccess(res, user, contract))) return;
+      const guard = lifecycleGuard("remind", contract.status);
+      if (!guard.ok) return res.status(guard.status).json({ message: guard.message });
+      const signers = await storage.getContractSignersByContract(contract.id);
+      const onlyId = Number((req.body || {}).signerId) || null;
+      const mode = normalizeSigningMode(contract.signingMode);
+      const targets = signers.filter((sg: any) =>
+        roleMustAct(sg.role) && !["signed", "approved", "declined", "waiting"].includes(String(sg.status))
+        && (!onlyId || sg.id === onlyId)
+        && canPartyActNow(sg, signers, mode).ok);
+      if (targets.length === 0) return res.status(400).json({ message: "No pending signer to remind" });
+      const expiresAt = contract.expiresAt && new Date(contract.expiresAt).getTime() > Date.now()
+        ? new Date(contract.expiresAt) : signerLinkExpiry(new Date(), (req.body || {}).expiresInDays);
+      const results = [];
+      for (const signer of targets) {
+        const { token, tokenHash } = mintSignerToken();
+        await storage.updateContractSigner(signer.id, {
+          tokenHash, expiresAt,
+          reminderCount: (Number(signer.reminderCount) || 0) + 1,
+          lastReminderAt: new Date(),
+        } as any);
+        let emailSent = false; let emailError: string | null = null;
+        try {
+          await sendContractReminderEmail({
+            to: String(signer.email || ""), signerName: signer.name,
+            contractTitle: contractDisplayTitle(contract),
+            signingUrl: signerSigningUrl(appOrigin(req), token),
+            expiresAt,
+            requiresAccessCode: !!signer.accessCodeHash,
+          });
+          emailSent = true;
+        } catch (e: any) { emailError = String(e?.message || e); }
+        results.push({ signerId: signer.id, email: signer.email, emailSent, emailError });
+        await storage.createContractEvent({
+          contractId: contract.id, actorType: "user", actorUserId: user.id,
+          eventType: "reminded", signerId: signer.id,
+          payloadJson: JSON.stringify({ signerId: signer.id, manual: true, emailSent }),
+          ip: req.ip, userAgent: String(req.headers["user-agent"] || ""),
+        } as any);
+      }
+      await dispatchEsignWebhook(storage, {
+        ownerUserId: contract.ownerUserId || user.id, event: "esign.reminded", kind: "contract",
+        recordId: contract.id, title: contractDisplayTitle(contract), status: contract.status,
+      });
+      res.json({ ok: true, results });
+    } catch (error: any) {
+      res.status(500).json({ message: error.message });
+    }
+  });
+  // Slice 4: extend expiration for the contract + pending signers.
+  reg("post", "/api/contracts/:id/extend-expiry"); app.post("/api/contracts/:id/extend-expiry", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      const contract: any = await storage.getContractById(parseInt(req.params.id));
+      if (!contract) return res.status(404).json({ message: "Contract not found" });
+      if (!(await requireEsignAccess(res, user, contract))) return;
+      const guard = lifecycleGuard("extend", contract.status);
+      if (!guard.ok) return res.status(guard.status).json({ message: guard.message });
+      const expiresAt = signerLinkExpiry(new Date(), (req.body || {}).expiresInDays);
+      const signers = await storage.getContractSignersByContract(contract.id);
+      for (const signer of signers) {
+        if (roleMustAct(signer.role) && !["signed", "approved", "declined"].includes(String(signer.status))) {
+          await storage.updateContractSigner(signer.id, { expiresAt } as any);
+        }
+      }
+      const updated = await storage.updateContract(contract.id, {
+        expiresAt,
+        ...(String(contract.status) === "expired" ? { status: "sent" } : {}),
+      } as any);
+      await storage.createContractEvent({
+        contractId: contract.id, actorType: "user", actorUserId: user.id,
+        eventType: "expiry_extended",
+        payloadJson: JSON.stringify({ expiresAt: expiresAt.toISOString() }),
+        ip: req.ip, userAgent: String(req.headers["user-agent"] || ""),
+      });
+      res.json({ ok: true, expiresAt: expiresAt.toISOString(), contract: updated });
+    } catch (error: any) {
+      res.status(500).json({ message: error.message });
+    }
+  });
+  // Slice 3: certificate + audit chain verification for a contract.
+  reg("get", "/api/contracts/:id/certificate"); app.get("/api/contracts/:id/certificate", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      const contract: any = await storage.getContractById(parseInt(req.params.id));
+      if (!contract) return res.status(404).json({ message: "Contract not found" });
+      if (!(await requireEsignAccess(res, user, contract))) return;
+      const events = (await storage.getContractEventsByContract(contract.id))
+        .slice().sort((a: any, b: any) => a.id - b.id);
+      const chain = verifyAuditChain(events.map((e: any) => ({
+        scope: `contract:${contract.id}`, eventType: e.eventType, actor: e.actorType,
+        at: e.createdAt ? new Date(e.createdAt).toISOString() : "",
+        payload: safeParseJson(e.payloadJson) ?? {}, ip: e.ip || null,
+        userAgent: e.userAgent || null, prevHash: e.prevHash || null, eventHash: e.eventHash || null,
+      })));
+      res.json({
+        certificate: safeParseJson(contract.certificateJson),
+        documentHash: contract.documentHash || null,
+        sealedPdfHash: contract.sealedPdfHash || null,
+        auditChain: { ok: chain.ok, brokenAtIndex: chain.brokenAtIndex, headHash: chain.headHash, eventCount: events.length },
+      });
+    } catch (error: any) {
+      res.status(500).json({ message: error.message });
+    }
+  });
   reg("post", "/api/contracts/:id/void"); app.post("/api/contracts/:id/void", async (req, res) => {
     try {
       const user = await requireAuth(req, res);
       if (!user) return;
-      const contract = await storage.getContractById(parseInt(req.params.id));
+      const contract: any = await storage.getContractById(parseInt(req.params.id));
       if (!contract) return res.status(404).json({ message: "Contract not found" });
-      if (contract.status === "executed" || contract.status === "voided") {
-        return res.status(400).json({ message: `Cannot void contract from status: ${contract.status}` });
-      }
+      if (!(await requireEsignAccess(res, user, contract))) return;
+      const voidGuard = lifecycleGuard("void", contract.status);
+      if (!voidGuard.ok) return res.status(voidGuard.status).json({ message: voidGuard.message });
       const { reason } = req.body || {};
+      const signers = await storage.getContractSignersByContract(contract.id);
+      for (const signer of signers) {
+        if (!["signed", "approved", "declined"].includes(String(signer.status))) {
+          await storage.updateContractSigner(signer.id, { tokenHash: null, status: "voided" } as any);
+        }
+      }
       const updated = await storage.updateContract(contract.id, { status: "voided", voidedAt: new Date(), voidedReason: reason || null } as any);
       await storage.createContractEvent({
         contractId: contract.id,
@@ -10989,7 +11674,15 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
         ip: req.ip,
         userAgent: String(req.headers["user-agent"] || ""),
       });
-      res.json(updated);
+      const notices = await notifyContractParties({
+        contract, signers, includeSigners: true,
+        summary: `This signing request has been voided by the sender.${reason ? ` Reason: ${reason}` : ""} Outstanding signing links no longer work.`,
+      });
+      await dispatchEsignWebhook(storage, {
+        ownerUserId: contract.ownerUserId || user.id, event: "esign.voided", kind: "contract",
+        recordId: contract.id, title: contractDisplayTitle(contract), status: "voided",
+      });
+      res.json({ ...updated, notices });
     } catch (error: any) {
       res.status(500).json({ message: error.message });
     }
@@ -11000,6 +11693,7 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
       if (!user) return;
       const contract = await storage.getContractById(parseInt(req.params.id));
       if (!contract) return res.status(404).json({ message: "Contract not found" });
+      if (!(await requireEsignAccess(res, user, contract))) return;
       // M51: allow Sent (and partially-signed) contracts to be executed — a
       // wet-ink / outside-e-sign signing happens in the real world and the
       // agent must be able to record it without a provider round-trip.
@@ -11043,6 +11737,7 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
       if (!user) return;
       const contract = await storage.getContractById(parseInt(req.params.id));
       if (!contract) return res.status(404).json({ message: "Contract not found" });
+      if (!(await requireEsignAccess(res, user, contract))) return;
       let { documentId, reason } = req.body || {};
       const file: any = (req as any).file;
       if (file) {
@@ -11093,6 +11788,7 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
       const actor = await requireAuth(req, res); if (!actor) return;
       const contract = await storage.getContractById(parseInt(req.params.id));
       if (!contract) return res.status(404).json({ message: "Contract not found" });
+      if (!(await requireEsignAccess(res, actor, contract))) return;
       const signers = await storage.getContractSignersByContract(contract.id);
       const fields = await storage.getContractFieldsByContract(contract.id);
       const errors = validateContractForSend(contract, signers, fields);
@@ -11105,8 +11801,9 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
     try {
       const user = await requireAuth(req, res);
       if (!user) return;
-      const contract = await storage.getContractById(parseInt(req.params.id));
+      const contract: any = await storage.getContractById(parseInt(req.params.id));
       if (!contract) return res.status(404).json({ message: "Contract not found" });
+      if (!(await requireEsignAccess(res, user, contract))) return;
       const template = contract.templateId ? await storage.getContractTemplateById(contract.templateId) : null;
       if (!template) return res.status(400).json({ message: "Template is required" });
       const [property, buyer, seller, lead] = await Promise.all([
@@ -11131,8 +11828,32 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
         content,
         mergeData: JSON.stringify(mergeData),
         createdBy: String(user.id),
+        ownerUserId: contract.ownerUserId || user.id,
+        teamId: contract.teamId ?? await getOrInitActiveTeamId(req, user.id),
       } as any);
       await storage.updateContract(contract.id, { generatedDocumentId: doc.id } as any);
+      const templateFields = safeParseJson((template as any).fieldsJson);
+      if (Array.isArray(templateFields) && templateFields.length > 0) {
+        const existing = (await storage.getContractFieldsByContract(contract.id))
+          .filter((f: any) => f.fieldType && f.fieldType !== "merge");
+        if (existing.length === 0) {
+          const contractSigners = await storage.getContractSignersByContract(contract.id);
+          for (const tf of templateFields) {
+            const check = validatePlacementField(tf);
+            if (!check.ok) continue;
+            const target = contractSigners.find((sg: any) =>
+              String(tf.roleKey || "").toLowerCase() === String(sg.role || "").toLowerCase());
+            await storage.createContractField({
+              contractId: contract.id, fieldKey: check.field.fieldKey,
+              fieldLabel: check.field.fieldLabel, fieldValue: null,
+              required: check.field.required, signerId: target?.id ?? null,
+              fieldType: check.field.fieldType, page: check.field.page,
+              x: check.field.x, y: check.field.y,
+              width: check.field.width, height: check.field.height,
+            } as any).catch(() => {});
+          }
+        }
+      }
       await storage.createContractEvent({
         contractId: contract.id,
         actorType: "user",
@@ -11149,8 +11870,10 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
     try {
       const authCtx = await requireAuth(req, res);
       if (!authCtx) return;
-      const signers = await storage.getContractSignersByContract(parseInt(req.params.id));
-      // E-sign Slice 1: never expose tokenHash / signature evidence.
+      const contract = await storage.getContractById(parseInt(req.params.id));
+      if (!contract) return res.status(404).json({ message: "Contract not found" });
+      if (!(await requireEsignAccess(res, authCtx, contract))) return;
+      const signers = await storage.getContractSignersByContract(contract.id);
       res.json(signers.map((s: any) => sanitizeSignerForApi(s)));
     } catch (error: any) {
       res.status(500).json({ message: error.message });
@@ -11160,17 +11883,36 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
     try {
       const user = await requireAuth(req, res);
       if (!user) return;
+      const contract = await storage.getContractById(parseInt(req.params.id));
+      if (!contract) return res.status(404).json({ message: "Contract not found" });
+      if (!(await requireEsignAccess(res, user, contract))) return;
       // Signer lifecycle/credential fields are server-owned; a client must
-      // not mint its own token or pre-mark a signer signed.
-      const { tokenHash, status, signedAt, declinedAt, viewedAt, sentAt, expiresAt, reminderCount, lastReminderAt, signatureMetadataJson, ...body } = req.body || {};
-      const validated = insertContractSignerSchema.parse(body);
-      const signer = await storage.createContractSigner({ ...validated, contractId: parseInt(req.params.id) });
+      // not mint its own token or pre-mark a signer signed. accessCode is
+      // accepted in plaintext once and stored only as a scrypt hash.
+      const {
+        tokenHash, status, signedAt, declinedAt, viewedAt, sentAt, expiresAt,
+        reminderCount, lastReminderAt, signatureMetadataJson, accessCode,
+        accessCodeHash, signatureType, signatureText, signatureImageBase64,
+        initialsText, fieldValuesJson, approvedAt, ...body
+      } = req.body || {};
+      let codeHash: string | null = null;
+      if (accessCode != null && String(accessCode).trim() !== "") {
+        const codeError = validateAccessCode(accessCode);
+        if (codeError) return res.status(400).json({ message: codeError });
+        codeHash = hashAccessCode(String(accessCode));
+      }
+      const validated: any = insertContractSignerSchema.parse(body);
+      validated.role = normalizeRole(validated.role);
+      const signer = await storage.createContractSigner({
+        ...validated, contractId: contract.id, accessCodeHash: codeHash,
+        status: roleMustAct(validated.role) ? "pending" : "cc",
+      } as any);
       await storage.createContractEvent({
-        contractId: parseInt(req.params.id),
+        contractId: contract.id,
         actorType: "user",
         actorUserId: user.id,
         eventType: "signer_added",
-        payloadJson: JSON.stringify({ signerId: signer.id }),
+        payloadJson: JSON.stringify({ signerId: signer.id, role: validated.role }),
       });
       res.status(201).json(sanitizeSignerForApi(signer as any));
     } catch (error: any) {
@@ -11181,9 +11923,36 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
     try {
       const user = await requireAuth(req, res);
       if (!user) return;
-      const { tokenHash, status, signedAt, declinedAt, viewedAt, sentAt, expiresAt, reminderCount, lastReminderAt, signatureMetadataJson, contractId, ...body } = req.body || {};
-      const partial = insertContractSignerSchema.partial().parse(body);
-      const signer = await storage.updateContractSigner(parseInt(req.params.signerId), partial);
+      const existing: any = await storage.getContractSignerById(parseInt(req.params.signerId));
+      if (!existing) return res.status(404).json({ message: "Signer not found" });
+      const contract = await storage.getContractById(existing.contractId);
+      if (!contract || !(await requireEsignAccess(res, user, contract))) return;
+      // Allowlist only: identity/order fields. Lifecycle, credential, and
+      // signature-evidence fields can never be forged through PATCH.
+      const body = req.body || {};
+      const patch: any = {};
+      if (body.name !== undefined) patch.name = String(body.name).slice(0, 255);
+      if (body.phone !== undefined) patch.phone = body.phone ? String(body.phone).slice(0, 50) : null;
+      if (body.signingOrder !== undefined) patch.signingOrder = Math.max(0, Math.floor(Number(body.signingOrder) || 0));
+      if (body.role !== undefined) {
+        if (["signed", "approved", "declined"].includes(String(existing.status))) {
+          return res.status(400).json({ message: "Role cannot change after the recipient has acted" });
+        }
+        patch.role = normalizeRole(body.role);
+      }
+      if (body.email !== undefined && String(body.email).trim().toLowerCase() !== String(existing.email || "").toLowerCase()) {
+        if (["sent", "viewed", "waiting"].includes(String(existing.status))) {
+          return res.status(409).json({ message: "Email change after send must go through the correct endpoint so the old link is revoked" });
+        }
+        patch.email = String(body.email).trim();
+      }
+      if (body.accessCode != null && String(body.accessCode).trim() !== "") {
+        const codeError = validateAccessCode(body.accessCode);
+        if (codeError) return res.status(400).json({ message: codeError });
+        patch.accessCodeHash = hashAccessCode(String(body.accessCode));
+      }
+      if (body.clearAccessCode === true) patch.accessCodeHash = null;
+      const signer = await storage.updateContractSigner(existing.id, patch);
       res.json(sanitizeSignerForApi(signer as any));
     } catch (error: any) {
       res.status(400).json({ message: error.message });
@@ -11193,7 +11962,10 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
     try {
       const authCtx = await requireAuth(req, res);
       if (!authCtx) return;
-      const events = await storage.getContractEventsByContract(parseInt(req.params.id));
+      const contract = await storage.getContractById(parseInt(req.params.id));
+      if (!contract) return res.status(404).json({ message: "Contract not found" });
+      if (!(await requireEsignAccess(res, authCtx, contract))) return;
+      const events = await storage.getContractEventsByContract(contract.id);
       res.json(events);
     } catch (error: any) {
       res.status(500).json({ message: error.message });
@@ -11203,7 +11975,10 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
     try {
       const authCtx = await requireAuth(req, res);
       if (!authCtx) return;
-      const fields = await storage.getContractFieldsByContract(parseInt(req.params.id));
+      const contract = await storage.getContractById(parseInt(req.params.id));
+      if (!contract) return res.status(404).json({ message: "Contract not found" });
+      if (!(await requireEsignAccess(res, authCtx, contract))) return;
+      const fields = await storage.getContractFieldsByContract(contract.id);
       res.json(fields);
     } catch (error: any) {
       res.status(500).json({ message: error.message });
@@ -11213,8 +11988,35 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
     try {
       const authCtx = await requireAuth(req, res);
       if (!authCtx) return;
-      const validated = insertContractFieldSchema.parse(req.body);
-      const field = await storage.createContractField({ ...validated, contractId: parseInt(req.params.id) });
+      const contract = await storage.getContractById(parseInt(req.params.id));
+      if (!contract) return res.status(404).json({ message: "Contract not found" });
+      if (!(await requireEsignAccess(res, authCtx, contract))) return;
+      const body = req.body || {};
+      if (body.fieldType && body.fieldType !== "merge") {
+        // Placement field (slice 5): validate type/page/coords/signer.
+        const check = validatePlacementField(body);
+        if (!check.ok) return res.status(400).json({ message: check.message });
+        if (check.field.signerId) {
+          const signers = await storage.getContractSignersByContract(contract.id);
+          if (!signers.some((sg: any) => sg.id === check.field.signerId)) {
+            return res.status(400).json({ message: "signerId does not belong to this contract" });
+          }
+        }
+        const field = await storage.createContractField({
+          contractId: contract.id,
+          fieldKey: check.field.fieldKey,
+          fieldLabel: check.field.fieldLabel,
+          fieldValue: null,
+          required: check.field.required,
+          signerId: check.field.signerId,
+          fieldType: check.field.fieldType,
+          page: check.field.page, x: check.field.x, y: check.field.y,
+          width: check.field.width, height: check.field.height,
+        } as any);
+        return res.status(201).json(field);
+      }
+      const validated = insertContractFieldSchema.parse(body);
+      const field = await storage.createContractField({ ...validated, contractId: contract.id });
       res.status(201).json(field);
     } catch (error: any) {
       res.status(400).json({ message: error.message });
@@ -11224,8 +12026,27 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
     try {
       const authCtx = await requireAuth(req, res);
       if (!authCtx) return;
-      const partial = insertContractFieldSchema.partial().parse(req.body);
-      const field = await storage.updateContractField(parseInt(req.params.fieldId), partial);
+      const existing: any = await storage.getContractFieldById(parseInt(req.params.fieldId));
+      if (!existing) return res.status(404).json({ message: "Field not found" });
+      const contract = await storage.getContractById(existing.contractId);
+      if (!contract || !(await requireEsignAccess(res, authCtx, contract))) return;
+      const body = req.body || {};
+      const patch: any = {};
+      if (existing.fieldType && existing.fieldType !== "merge") {
+        const check = validatePlacementField({ ...existing, ...body });
+        if (!check.ok) return res.status(400).json({ message: check.message });
+        Object.assign(patch, {
+          signerId: check.field.signerId, fieldType: check.field.fieldType,
+          fieldLabel: check.field.fieldLabel, required: check.field.required,
+          page: check.field.page, x: check.field.x, y: check.field.y,
+          width: check.field.width, height: check.field.height,
+        });
+      } else {
+        if (body.fieldLabel !== undefined) patch.fieldLabel = body.fieldLabel;
+        if (body.fieldValue !== undefined) patch.fieldValue = body.fieldValue;
+        if (body.required !== undefined) patch.required = !!body.required;
+      }
+      const field = await storage.updateContractField(existing.id, patch);
       res.json(field);
     } catch (error: any) {
       res.status(400).json({ message: error.message });
@@ -11235,7 +12056,11 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
     try {
       const authCtx = await requireAuth(req, res);
       if (!authCtx) return;
-      await storage.deleteContractField(parseInt(req.params.fieldId));
+      const existing: any = await storage.getContractFieldById(parseInt(req.params.fieldId));
+      if (!existing) return res.status(404).json({ message: "Field not found" });
+      const contract = await storage.getContractById(existing.contractId);
+      if (!contract || !(await requireEsignAccess(res, authCtx, contract))) return;
+      await storage.deleteContractField(existing.id);
       res.json({ message: "Field deleted" });
     } catch (error: any) {
       res.status(500).json({ message: error.message });
@@ -11250,7 +12075,7 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
       const authCtx = await requireAuth(req, res);
       if (!authCtx) return;
       const { limit, offset } = parseLimitOffset(req.query, 500);
-      const documents = await storage.getContractDocuments(limit, offset);
+      const documents = await filterEsignAccessible(authCtx, await storage.getContractDocuments(limit, offset));
       res.json(documents);
     } catch (error: any) {
       res.status(500).json({ message: error.message });
@@ -11262,6 +12087,7 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
       if (!actor) return;
       const document = await storage.getContractDocumentById(parseInt(req.params.id));
       if (!document) return res.status(404).json({ message: "Document not found" });
+      if (!(await requireEsignAccess(res, actor, document))) return;
       res.json(document);
     } catch (error: any) {
       res.status(500).json({ message: error.message });
@@ -11274,6 +12100,7 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
       if (!actor) return;
       const doc = await storage.getContractDocumentById(parseInt(req.params.id));
       if (!doc) return res.status(404).json({ message: "Document not found" });
+      if (!(await requireEsignAccess(res, actor, doc))) return;
       const content = String((doc as any).content ?? "");
       const mergeData = parseMergeData(doc);
       res.json({ id: doc.id, title: doc.title, documentType: (doc as any).documentType, content,
@@ -11307,6 +12134,7 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
       if (!actor) return;
       const doc = await storage.getContractDocumentById(parseInt(req.params.id));
       if (!doc) return res.status(404).json({ message: "Document not found" });
+      if (!(await requireEsignAccess(res, actor, doc))) return;
       const merged = mergeTemplate(String((doc as any).content ?? ""), parseMergeData(doc));
       const text = contractPreviewText(merged, {});
       const pdfLib = await import("pdf-lib");
@@ -11339,6 +12167,10 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
       if (!authCtx) return;
       const validated: any = insertContractDocumentSchema.parse(req.body);
       if (isClosedStatus(validated.status)) return closedRequiresPayment(res);
+      delete validated.documentHash;
+      validated.ownerUserId = authCtx.id;
+      validated.teamId = await getOrInitActiveTeamId(req, authCtx.id);
+      if (!validated.createdBy) validated.createdBy = String(authCtx.id);
       const document = await storage.createContractDocument(validated);
       res.status(201).json(document);
     } catch (error: any) {
@@ -11349,10 +12181,18 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
     try {
       const authCtx = await requireAuth(req, res);
       if (!authCtx) return;
+      const existingDoc: any = await storage.getContractDocumentById(parseInt(req.params.id));
+      if (!existingDoc) return res.status(404).json({ message: "Document not found" });
+      if (!(await requireEsignAccess(res, authCtx, existingDoc))) return;
       const partial: any = insertContractDocumentSchema.partial().parse(req.body);
-      // Closing goes through POST /:id/close (paid checklist + payment
-      // record); a raw status PATCH cannot fake a close.
+      delete partial.ownerUserId; delete partial.teamId; delete partial.documentHash;
       if (isClosedStatus(partial.status)) return closedRequiresPayment(res);
+      // A document out for signature / executed is frozen: editing content
+      // under a live signing link would change what the signer agreed to.
+      if ((partial.content !== undefined || partial.mergeData !== undefined)
+        && ["sent", "viewed", "executed", "closed"].includes(String(existingDoc.status))) {
+        return res.status(409).json({ message: "Document content is frozen while a signing request is live or completed. Void the envelope first." });
+      }
       const document = await storage.updateContractDocument(parseInt(req.params.id), partial);
       res.json(document);
     } catch (error: any) {
@@ -11363,6 +12203,8 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
     try {
       const actor = await requireAuth(req, res);
       if (!actor) return;
+      const existingDoc: any = await storage.getContractDocumentById(parseInt(req.params.id));
+      if (existingDoc && !(await requireEsignAccess(res, actor, existingDoc))) return;
       await storage.deleteContractDocument(parseInt(req.params.id));
       res.json({ message: "Document deleted" });
     } catch (error: any) {
@@ -11375,6 +12217,8 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
     try {
       const actor = await requireAuth(req, res);
       if (!actor) return;
+      const parentDoc: any = await storage.getContractDocumentById(parseInt(req.params.documentId));
+      if (parentDoc && !(await requireEsignAccess(res, actor, parentDoc))) return;
       const versions = await storage.getDocumentVersions(parseInt(req.params.documentId));
       res.json(versions);
     } catch (error: any) {
@@ -11385,6 +12229,8 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
     try {
       const actor = await requireAuth(req, res);
       if (!actor) return;
+      const parentDoc: any = await storage.getContractDocumentById(parseInt(req.params.documentId));
+      if (parentDoc && !(await requireEsignAccess(res, actor, parentDoc))) return;
       const validated = insertDocumentVersionSchema.parse({
         ...req.body,
         documentId: parseInt(req.params.documentId)
@@ -11403,8 +12249,9 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
       const user = await requireAuth(req, res);
       if (!user) return;
       const docId = parseInt(req.params.id, 10);
-      const doc = await storage.getContractDocumentById(docId);
+      const doc: any = await storage.getContractDocumentById(docId);
       if (!doc) return res.status(404).json({ message: "Contract not found" });
+      if (!(await requireEsignAccess(res, user, doc))) return;
       if (doc.status === "closed") return res.status(400).json({ message: "Contract already closed" });
 
       const body = req.body || {};
@@ -11539,77 +12386,156 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
       if (!user) return;
       if (!(await isFeatureEnabled(user.id, "esign", isFeatureBypassUser(user)))) return res.status(403).json({ message: "E-sign is not enabled for this account. Ask an administrator to enable the esign feature." });
       const id = parseInt(req.params.id);
+      const doc: any = await storage.getContractDocumentById(id);
+      if (!doc) return res.status(404).json({ message: "Document not found" });
+      if (!(await requireEsignAccess(res, user, doc))) return;
       const rows = await storage.getContractEnvelopesByDocument(id);
-      res.json(rows.map((e: any) => ({ ...e, tokenHash: undefined })));
+      res.json(rows.map((e: any) => sanitizeEnvelopeForApi(e)));
     } catch (error: any) {
       res.status(500).json({ message: error.message });
     }
   });
+
+  /** Create + email one envelope. Shared by single send and bulk send. */
+  async function createAndEmailEnvelope(input: {
+    req: any; user: any; doc: any; signerName: string; signerEmail: string;
+    expiresInDays?: number; accessCode?: string | null; ccEmails?: string[];
+  }): Promise<{ envelopeId: number; signerUrl: string; expiresAt: string; emailSent: boolean; emailError: string | null; documentHash: string }> {
+    const { token, tokenHash } = mintSignerToken();
+    const expiresAt = signerLinkExpiry(new Date(), input.expiresInDays);
+    let mergeData: any = {};
+    try { mergeData = input.doc.mergeData ? JSON.parse(String(input.doc.mergeData)) : {}; } catch { mergeData = {}; }
+    const presented = contractPreviewText(mergeTemplate(String(input.doc.content || ""), mergeData), {});
+    const documentHash = documentContentHash(String(input.doc.title || "Document"), presented);
+    const ccEmails = [...new Set((input.ccEmails || []).map((e) => String(e).trim()).filter(Boolean))];
+    const env: any = await storage.createContractEnvelope({
+      documentId: input.doc.id,
+      status: "sent",
+      signerName: input.signerName,
+      signerEmail: input.signerEmail,
+      tokenHash,
+      expiresAt,
+      sentAt: new Date(),
+      ownerUserId: input.doc.ownerUserId || input.user.id,
+      teamId: input.doc.teamId ?? await getOrInitActiveTeamId(input.req, input.user.id),
+      accessCodeHash: input.accessCode ? hashAccessCode(input.accessCode) : null,
+      ccEmails: ccEmails.length ? JSON.stringify(ccEmails) : null,
+      documentHash,
+      auditJson: "[]",
+    } as any);
+    let auditJson = appendEnvelopeAudit(env, {
+      event: "sent", actor: "user", userId: input.user.id, documentHash,
+      requiresAccessCode: !!input.accessCode, ccCount: ccEmails.length,
+    });
+    await storage.updateContractDocument(input.doc.id, { status: "sent", documentHash } as any);
+    await storage.createGlobalActivity({
+      userId: input.user.id,
+      action: "contract_sent",
+      description: `Contract sent for signature: ${input.doc.title}`,
+      metadata: JSON.stringify({ documentId: input.doc.id, envelopeId: env.id, signerEmail: input.signerEmail }),
+    } as any).catch(() => {});
+    const signerUrl = `${appOrigin(input.req)}/sign/${token}`;
+    let emailSent = false;
+    let emailError: string | null = null;
+    try {
+      await sendContractSigningEmail({
+        to: input.signerEmail,
+        signerName: input.signerName,
+        contractTitle: String(input.doc.title || "Document"),
+        signingUrl: signerUrl,
+        expiresAt,
+        requiresAccessCode: !!input.accessCode,
+      });
+      emailSent = true;
+    } catch (e: any) {
+      emailError = String(e?.message || e);
+    }
+    auditJson = appendEnvelopeAudit({ ...env, auditJson }, {
+      event: emailSent ? "email_sent" : "email_failed", to: input.signerEmail,
+      ...(emailSent ? {} : { error: emailError }),
+    });
+    await storage.updateContractEnvelope(env.id, { auditJson } as any).catch(() => {});
+    for (const cc of ccEmails) {
+      await sendContractNoticeEmail({
+        to: cc, contractTitle: String(input.doc.title || "Document"),
+        summary: "You have been copied on this signing request. You will receive the completed signed document when it is signed.",
+      }).catch(() => {});
+    }
+    await dispatchEsignWebhook(storage, {
+      ownerUserId: env.ownerUserId, event: "esign.sent", kind: "envelope",
+      recordId: env.id, title: String(input.doc.title || "Document"), status: "sent",
+      actorEmail: input.signerEmail, documentHash,
+    });
+    return { envelopeId: env.id, signerUrl, expiresAt: expiresAt.toISOString(), emailSent, emailError, documentHash };
+  }
+
   reg("post", "/api/contract-documents/:id/envelopes"); app.post("/api/contract-documents/:id/envelopes", async (req, res) => {
     try {
       const user = await requireAuth(req, res);
       if (!user) return;
       if (!(await isFeatureEnabled(user.id, "esign", isFeatureBypassUser(user)))) return res.status(403).json({ message: "E-sign is not enabled for this account. Ask an administrator to enable the esign feature." });
       const id = parseInt(req.params.id);
-      const doc = await storage.getContractDocumentById(id);
+      const doc: any = await storage.getContractDocumentById(id);
       if (!doc) return res.status(404).json({ message: "Document not found" });
+      if (!(await requireEsignAccess(res, user, doc))) return;
+      if (["executed", "closed"].includes(String(doc.status))) {
+        return res.status(400).json({ message: `Document is already ${doc.status}` });
+      }
       const schema = z.object({
         signerName: z.string().trim().min(1).max(255),
         signerEmail: z.string().trim().email().max(255),
         expiresInDays: z.number().int().min(1).max(120).optional(),
+        accessCode: z.string().trim().max(64).optional().nullable(),
+        ccEmails: z.array(z.string().trim().email().max(255)).max(20).optional(),
       });
       const payload = schema.parse(req.body || {});
-      const token = crypto.randomBytes(24).toString("hex");
-      const tokenHash = crypto.createHash("sha256").update(token).digest("hex");
-      const expiresAt = new Date(Date.now() + (payload.expiresInDays ?? 30) * 24 * 60 * 60 * 1000);
-      const env = await storage.createContractEnvelope({
-        documentId: id,
-        status: "sent",
-        signerName: payload.signerName,
-        signerEmail: payload.signerEmail,
-        tokenHash,
-        expiresAt,
-        sentAt: new Date(),
-        auditJson: JSON.stringify([{ event: "sent", at: new Date().toISOString(), userId: user.id }]),
-      } as any);
-      await storage.updateContractDocument(id, { status: "sent" } as any);
-      await storage.createGlobalActivity({
-        userId: user.id,
-        action: "contract_sent",
-        description: `Contract sent for signature: ${doc.title}`,
-        metadata: JSON.stringify({ documentId: id, envelopeId: env.id, signerEmail: payload.signerEmail }),
-      } as any);
-      const origin = `${req.protocol}://${req.get("host")}`;
-      const signerUrl = `${origin}/sign/${token}`;
-      let emailSent = false;
-      let emailError: string | null = null;
-      try {
-        const subject = `Signature requested: ${String(doc.title || "Document")}`;
-        const text = `You have a document to sign.\n\n${signerUrl}\n\nThis link expires on ${expiresAt.toISOString()}.`;
-        const html = `<p>You have a document to sign.</p><p><a href="${signerUrl}">${signerUrl}</a></p><p>This link expires on ${expiresAt.toISOString()}.</p>`;
-        await sendResendEmail({ to: payload.signerEmail, subject, text, html });
-        emailSent = true;
-      } catch (e: any) {
-        emailError = String(e?.message || e);
+      if (payload.accessCode) {
+        const codeError = validateAccessCode(payload.accessCode);
+        if (codeError) return res.status(400).json({ message: codeError });
       }
-      try {
-        const audit = (() => {
-          try {
-            const parsed = JSON.parse(String((env as any).auditJson || "[]"));
-            return Array.isArray(parsed) ? parsed : [];
-          } catch {
-            return [];
-          }
-        })();
-        audit.push({
-          event: emailSent ? "email_sent" : "email_failed",
-          at: new Date().toISOString(),
-          to: payload.signerEmail,
-          error: emailSent ? undefined : emailError,
-        });
-        await storage.updateContractEnvelope(env.id, { auditJson: JSON.stringify(audit) } as any);
-      } catch {}
-      res.status(201).json({ envelopeId: env.id, signerUrl, expiresAt: expiresAt.toISOString(), emailSent, emailError });
+      const result = await createAndEmailEnvelope({
+        req, user, doc, signerName: payload.signerName, signerEmail: payload.signerEmail,
+        expiresInDays: payload.expiresInDays, accessCode: payload.accessCode || null,
+        ccEmails: payload.ccEmails || [],
+      });
+      res.status(201).json(result);
+    } catch (error: any) {
+      if (mergeFieldsErrorResponse(res, error)) return;
+      res.status(400).json({ message: error.message });
+    }
+  });
+  // Slice 8: bulk send — one envelope per recipient from one document.
+  reg("post", "/api/esign/bulk-send"); app.post("/api/esign/bulk-send", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      if (!(await isFeatureEnabled(user.id, "esign", isFeatureBypassUser(user)))) return res.status(403).json({ message: "E-sign is not enabled for this account. Ask an administrator to enable the esign feature." });
+      const body = req.body || {};
+      const doc: any = await storage.getContractDocumentById(Number(body.contractDocumentId) || 0);
+      if (!doc) return res.status(404).json({ message: "Document not found" });
+      if (!(await requireEsignAccess(res, user, doc))) return;
+      if (["executed", "closed"].includes(String(doc.status))) {
+        return res.status(400).json({ message: `Document is already ${doc.status}` });
+      }
+      const check = validateBulkRecipients(body.recipients);
+      if (!check.ok) return res.status(422).json({ message: check.errors.join("; "), errors: check.errors });
+      const results = [];
+      for (const recipient of check.recipients) {
+        try {
+          const r = await createAndEmailEnvelope({
+            req, user, doc, signerName: recipient.name, signerEmail: recipient.email,
+            expiresInDays: body.expiresInDays, accessCode: recipient.accessCode || body.accessCode || null,
+            ccEmails: Array.isArray(body.ccEmails) ? body.ccEmails : [],
+          });
+          results.push({ email: recipient.email, ok: true, envelopeId: r.envelopeId, emailSent: r.emailSent, emailError: r.emailError });
+        } catch (e: any) {
+          results.push({ email: recipient.email, ok: false, error: String(e?.message || e) });
+        }
+      }
+      res.status(201).json({
+        ok: true, documentId: doc.id, total: results.length,
+        sent: results.filter((r: any) => r.ok && r.emailSent).length, results,
+      });
     } catch (error: any) {
       res.status(400).json({ message: error.message });
     }
@@ -11619,46 +12545,206 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
       const user = await requireAuth(req, res);
       if (!user) return;
       if (!(await isFeatureEnabled(user.id, "esign", isFeatureBypassUser(user)))) return res.status(403).json({ message: "E-sign is not enabled for this account. Ask an administrator to enable the esign feature." });
-      const id = parseInt(req.params.id);
-      const env = await storage.getContractEnvelopeById(id);
+      const env: any = await storage.getContractEnvelopeById(parseInt(req.params.id));
       if (!env) return res.status(404).json({ message: "Not found" });
-      res.json({ ...env, tokenHash: undefined, signatureImageBase64: undefined, signedPdfBase64: undefined });
+      if (!(await requireEsignAccess(res, user, env))) return;
+      res.json(sanitizeEnvelopeForApi(env));
+    } catch (error: any) {
+      res.status(500).json({ message: error.message });
+    }
+  });
+  /** Shared envelope lifecycle loader with authz + feature gate. */
+  async function loadEnvelopeForLifecycle(req: any, res: any): Promise<{ user: any; env: any; doc: any } | null> {
+    const user = await requireAuth(req, res);
+    if (!user) return null;
+    if (!(await isFeatureEnabled(user.id, "esign", isFeatureBypassUser(user)))) {
+      res.status(403).json({ message: "E-sign is not enabled for this account. Ask an administrator to enable the esign feature." });
+      return null;
+    }
+    const env: any = await storage.getContractEnvelopeById(parseInt(req.params.id));
+    if (!env) { res.status(404).json({ message: "Not found" }); return null; }
+    if (!(await requireEsignAccess(res, user, env))) return null;
+    const doc: any = await storage.getContractDocumentById(env.documentId);
+    return { user, env, doc };
+  }
+  // Slice 4: envelope resend / remind (re-mints token, old link dies).
+  for (const action of ["resend", "remind"] as const) {
+    reg("post", `/api/contract-envelopes/:id/${action}`);
+    app.post(`/api/contract-envelopes/:id/${action}`, async (req, res) => {
+      try {
+        const loaded = await loadEnvelopeForLifecycle(req, res);
+        if (!loaded) return;
+        const { user, env, doc } = loaded;
+        const guard = lifecycleGuard(action, env.status);
+        if (!guard.ok) return res.status(guard.status).json({ message: guard.message });
+        const { token, tokenHash } = mintSignerToken();
+        const expiresAt = signerLinkExpiry(new Date(), (req.body || {}).expiresInDays);
+        const signerUrl = `${appOrigin(req)}/sign/${token}`;
+        let emailSent = false; let emailError: string | null = null;
+        try {
+          const send = action === "remind" ? sendContractReminderEmail : sendContractSigningEmail;
+          await send({
+            to: env.signerEmail, signerName: env.signerName || "",
+            contractTitle: String(doc?.title || "Document"), signingUrl: signerUrl,
+            expiresAt, requiresAccessCode: !!env.accessCodeHash,
+          });
+          emailSent = true;
+        } catch (e: any) { emailError = String(e?.message || e); }
+        await storage.updateContractEnvelope(env.id, {
+          tokenHash, expiresAt, status: env.status === "viewed" ? "viewed" : "sent",
+          sentAt: new Date(),
+          ...(action === "remind"
+            ? { reminderCount: (Number(env.reminderCount) || 0) + 1, lastReminderAt: new Date() }
+            : { reminderCount: 0, lastReminderAt: null }),
+          auditJson: appendEnvelopeAudit(env, {
+            event: action === "remind" ? "reminded" : "resent", actor: "user",
+            userId: user.id, emailSent, ...(emailSent ? {} : { error: emailError }),
+          }),
+        } as any);
+        if (action === "remind") {
+          await dispatchEsignWebhook(storage, {
+            ownerUserId: env.ownerUserId, event: "esign.reminded", kind: "envelope",
+            recordId: env.id, title: doc?.title || null, status: env.status, actorEmail: env.signerEmail,
+          });
+        }
+        res.json({ ok: true, envelopeId: env.id, signerUrl, expiresAt: expiresAt.toISOString(), emailSent, emailError });
+      } catch (error: any) {
+        res.status(500).json({ message: error.message });
+      }
+    });
+  }
+  // Slice 4: envelope void/revoke.
+  reg("post", "/api/contract-envelopes/:id/void"); app.post("/api/contract-envelopes/:id/void", async (req, res) => {
+    try {
+      const loaded = await loadEnvelopeForLifecycle(req, res);
+      if (!loaded) return;
+      const { user, env, doc } = loaded;
+      const guard = lifecycleGuard("void", env.status);
+      if (!guard.ok) return res.status(guard.status).json({ message: guard.message });
+      if (env.status === "signed") return res.status(400).json({ message: "Cannot void a signed envelope" });
+      const reason = String((req.body || {}).reason || "").slice(0, 1000) || null;
+      const { tokenHash } = mintSignerToken(); // revoke: stored hash matches no live link
+      const updated: any = await storage.updateContractEnvelope(env.id, {
+        status: "voided", voidedAt: new Date(), voidedReason: reason, tokenHash,
+        auditJson: appendEnvelopeAudit(env, { event: "voided", actor: "user", userId: user.id, reason }),
+      } as any);
+      if (env.signerEmail) {
+        await sendContractNoticeEmail({
+          to: env.signerEmail, recipientName: env.signerName,
+          contractTitle: String(doc?.title || "Document"),
+          summary: `This signing request has been voided by the sender.${reason ? ` Reason: ${reason}` : ""} The signing link no longer works.`,
+        }).catch(() => {});
+      }
+      await dispatchEsignWebhook(storage, {
+        ownerUserId: env.ownerUserId, event: "esign.voided", kind: "envelope",
+        recordId: env.id, title: doc?.title || null, status: "voided", actorEmail: env.signerEmail,
+      });
+      res.json({ ok: true, envelope: sanitizeEnvelopeForApi(updated) });
+    } catch (error: any) {
+      res.status(500).json({ message: error.message });
+    }
+  });
+  // Slice 4: envelope correct recipient (also re-issues declined/expired).
+  reg("post", "/api/contract-envelopes/:id/correct"); app.post("/api/contract-envelopes/:id/correct", async (req, res) => {
+    try {
+      const loaded = await loadEnvelopeForLifecycle(req, res);
+      if (!loaded) return;
+      const { user, env, doc } = loaded;
+      const guard = lifecycleGuard("correct", env.status);
+      if (!guard.ok) return res.status(guard.status).json({ message: guard.message });
+      const body = req.body || {};
+      const signerEmail = String(body.signerEmail || env.signerEmail || "").trim();
+      const signerName = String(body.signerName || env.signerName || "").trim();
+      if (!signerName || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(signerEmail)) {
+        return res.status(400).json({ message: "signerName and a valid signerEmail are required" });
+      }
+      const patch: any = { signerName, signerEmail, status: "sent", declinedAt: null };
+      if (body.accessCode != null && String(body.accessCode).trim() !== "") {
+        const codeError = validateAccessCode(body.accessCode);
+        if (codeError) return res.status(400).json({ message: codeError });
+        patch.accessCodeHash = hashAccessCode(String(body.accessCode));
+      }
+      if (body.clearAccessCode === true) patch.accessCodeHash = null;
+      const { token, tokenHash } = mintSignerToken();
+      const expiresAt = signerLinkExpiry(new Date(), body.expiresInDays);
+      const signerUrl = `${appOrigin(req)}/sign/${token}`;
+      let emailSent = false; let emailError: string | null = null;
+      try {
+        await sendContractSigningEmail({
+          to: signerEmail, signerName, contractTitle: String(doc?.title || "Document"),
+          signingUrl: signerUrl, expiresAt,
+          requiresAccessCode: !!(patch.accessCodeHash ?? env.accessCodeHash),
+        });
+        emailSent = true;
+      } catch (e: any) { emailError = String(e?.message || e); }
+      await storage.updateContractEnvelope(env.id, {
+        ...patch, tokenHash, expiresAt, sentAt: new Date(), reminderCount: 0, lastReminderAt: null,
+        auditJson: appendEnvelopeAudit(env, {
+          event: "corrected", actor: "user", userId: user.id,
+          fromEmail: env.signerEmail, toEmail: signerEmail, emailSent,
+        }),
+      } as any);
+      await dispatchEsignWebhook(storage, {
+        ownerUserId: env.ownerUserId, event: "esign.corrected", kind: "envelope",
+        recordId: env.id, title: doc?.title || null, status: "sent", actorEmail: signerEmail,
+      });
+      res.json({ ok: true, envelopeId: env.id, signerUrl, expiresAt: expiresAt.toISOString(), emailSent, emailError });
+    } catch (error: any) {
+      res.status(500).json({ message: error.message });
+    }
+  });
+  // Slice 4: envelope extend expiration.
+  reg("post", "/api/contract-envelopes/:id/extend-expiry"); app.post("/api/contract-envelopes/:id/extend-expiry", async (req, res) => {
+    try {
+      const loaded = await loadEnvelopeForLifecycle(req, res);
+      if (!loaded) return;
+      const { user, env } = loaded;
+      const guard = lifecycleGuard("extend", env.status);
+      if (!guard.ok) return res.status(guard.status).json({ message: guard.message });
+      const expiresAt = signerLinkExpiry(new Date(), (req.body || {}).expiresInDays);
+      await storage.updateContractEnvelope(env.id, {
+        expiresAt,
+        ...(String(env.status) === "expired" ? { status: "sent" } : {}),
+        auditJson: appendEnvelopeAudit(env, {
+          event: "expiry_extended", actor: "user", userId: user.id, expiresAt: expiresAt.toISOString(),
+        }),
+      } as any);
+      res.json({ ok: true, envelopeId: env.id, expiresAt: expiresAt.toISOString() });
     } catch (error: any) {
       res.status(500).json({ message: error.message });
     }
   });
   reg("post", "/api/contract-envelopes/:id/upload-signed"); app.post("/api/contract-envelopes/:id/upload-signed", async (req, res) => {
     try {
-      const user = await requireAuth(req, res);
-      if (!user) return;
-      if (!(await isFeatureEnabled(user.id, "esign", isFeatureBypassUser(user)))) return res.status(403).json({ message: "E-sign is not enabled for this account. Ask an administrator to enable the esign feature." });
-      const id = parseInt(req.params.id);
+      const loaded = await loadEnvelopeForLifecycle(req, res);
+      if (!loaded) return;
+      const { user, env } = loaded;
+      if (["signed", "voided"].includes(String(env.status))) {
+        return res.status(400).json({ message: `Cannot upload a signed copy over a ${env.status} envelope` });
+      }
       const schema = z.object({ signedPdfBase64: z.string().trim().min(1) });
       const payload = schema.parse(req.body || {});
-      const env = await storage.getContractEnvelopeById(id);
-      if (!env) return res.status(404).json({ message: "Not found" });
-      const audit = (() => {
-        try {
-          const parsed = JSON.parse(String((env as any).auditJson || "[]"));
-          return Array.isArray(parsed) ? parsed : [];
-        } catch {
-          return [];
-        }
-      })();
-      audit.push({ event: "uploaded", at: new Date().toISOString(), userId: user.id });
-      const updated = await storage.updateContractEnvelope(id, {
+      const bytes = Buffer.from(payload.signedPdfBase64.replace(/^data:application\/pdf;base64,/, ""), "base64");
+      if (bytes.length < 5 || bytes.subarray(0, 5).toString("latin1") !== "%PDF-") {
+        return res.status(400).json({ message: "Uploaded file is not a PDF" });
+      }
+      const sealedPdfHash = sha256HexOf(bytes);
+      await storage.updateContractEnvelope(env.id, {
         status: "signed",
         signedAt: new Date(),
-        signedPdfBase64: payload.signedPdfBase64,
-        auditJson: JSON.stringify(audit),
+        signedPdfBase64: bytes.toString("base64"),
+        sealedPdfHash,
+        auditJson: appendEnvelopeAudit(env, {
+          event: "uploaded", actor: "user", userId: user.id, sealedPdfHash,
+        }),
       } as any);
       await storage.createGlobalActivity({
         userId: user.id,
         action: "contract_uploaded",
         description: "Signed contract uploaded",
-        metadata: JSON.stringify({ envelopeId: id, documentId: updated.documentId }),
-      } as any);
-      res.json({ ok: true });
+        metadata: JSON.stringify({ envelopeId: env.id, documentId: env.documentId }),
+      } as any).catch(() => {});
+      res.json({ ok: true, sealedPdfHash });
     } catch (error: any) {
       res.status(400).json({ message: error.message });
     }
@@ -11668,33 +12754,32 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
     try {
       const token = String(req.params.token || "").trim();
       if (!token) return res.status(404).json({ message: "Not found" });
-      const tokenHash = crypto.createHash("sha256").update(token).digest("hex");
-      const env = await storage.getContractEnvelopeByTokenHash(tokenHash);
+      const env: any = await storage.getContractEnvelopeByTokenHash(hashSignerToken(token));
       if (!env) return res.status(404).json({ message: "Not found" });
-      if ((env as any).expiresAt && new Date((env as any).expiresAt).getTime() < Date.now()) return res.status(410).json({ message: "Link expired" });
-      const doc = await storage.getContractDocumentById(env.documentId);
+      const lang = String(req.query.lang || "en");
+      const done = ["signed", "declined", "voided"].includes(String(env.status));
+      if (!done && env.expiresAt && new Date(env.expiresAt).getTime() < Date.now()) {
+        return res.status(410).json({ message: "Link expired" });
+      }
+      if (env.status === "voided") return res.status(410).json({ message: "This signing request has been voided" });
+      // Access code gates document disclosure, not just the sign action.
+      if (!done && !requireAccessCode(req, res, env.accessCodeHash, `envelope:${env.id}`)) return;
+      const doc: any = await storage.getContractDocumentById(env.documentId);
       if (!doc) return res.status(404).json({ message: "Not found" });
       let mergeData: any = {};
-      try {
-        mergeData = (doc as any).mergeData ? JSON.parse(String((doc as any).mergeData)) : {};
-      } catch {
-        mergeData = {};
-      }
-      const merged = contractPreviewText(mergeTemplate(String((doc as any).content || ""), mergeData), {});
+      try { mergeData = doc.mergeData ? JSON.parse(String(doc.mergeData)) : {}; } catch { mergeData = {}; }
+      const merged = contractPreviewText(mergeTemplate(String(doc.content || ""), mergeData), {});
       res.json({
         envelope: {
-          id: env.id,
-          status: env.status,
-          signerName: env.signerName,
-          signerEmail: env.signerEmail,
-          expiresAt: (env as any).expiresAt,
-          sentAt: (env as any).sentAt,
-          viewedAt: (env as any).viewedAt,
-          signedAt: (env as any).signedAt,
-          declinedAt: (env as any).declinedAt,
+          id: env.id, status: env.status, signerName: env.signerName,
+          signerEmail: env.signerEmail, expiresAt: env.expiresAt,
+          sentAt: env.sentAt, viewedAt: env.viewedAt, signedAt: env.signedAt,
+          declinedAt: env.declinedAt, requiresAccessCode: !!env.accessCodeHash,
+          documentHash: env.documentHash || null, sealedPdfHash: env.sealedPdfHash || null,
         },
         document: { id: doc.id, title: doc.title, content: merged },
-        consentText: CONSENT_TEXT,
+        fields: [],
+        consentText: consentTextForLanguage(lang),
         consentVersion: CONSENT_VERSION,
       });
     } catch (error: any) {
@@ -11705,24 +12790,22 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
   reg("post", "/api/sign/envelopes/:token/viewed"); app.post("/api/sign/envelopes/:token/viewed", async (req, res) => {
     try {
       const token = String(req.params.token || "").trim();
-      const tokenHash = crypto.createHash("sha256").update(token).digest("hex");
-      const env = await storage.getContractEnvelopeByTokenHash(tokenHash);
+      const env: any = await storage.getContractEnvelopeByTokenHash(hashSignerToken(token));
       if (!env) return res.status(404).json({ message: "Not found" });
-      if ((env as any).expiresAt && new Date((env as any).expiresAt).getTime() < Date.now()) return res.status(410).json({ message: "Link expired" });
-      const audit = (() => {
-        try {
-          const parsed = JSON.parse(String((env as any).auditJson || "[]"));
-          return Array.isArray(parsed) ? parsed : [];
-        } catch {
-          return [];
-        }
-      })();
-      audit.push({ event: "viewed", at: new Date().toISOString(), ip: req.ip, ua: req.headers["user-agent"] || "" });
+      if (env.expiresAt && new Date(env.expiresAt).getTime() < Date.now()) return res.status(410).json({ message: "Link expired" });
+      if (["voided", "declined", "signed"].includes(String(env.status))) return res.json({ ok: true });
+      if (!requireAccessCode(req, res, env.accessCodeHash, `envelope:${env.id}`)) return;
       await storage.updateContractEnvelope(env.id, {
         status: env.status === "sent" ? "viewed" : env.status,
-        viewedAt: (env as any).viewedAt || new Date(),
-        auditJson: JSON.stringify(audit),
+        viewedAt: env.viewedAt || new Date(),
+        auditJson: appendEnvelopeAudit(env, {
+          event: "viewed", actor: "signer", ip: req.ip, ua: req.headers["user-agent"] || "",
+        }),
       } as any);
+      await dispatchEsignWebhook(storage, {
+        ownerUserId: env.ownerUserId, event: "esign.viewed", kind: "envelope",
+        recordId: env.id, status: "viewed", actorEmail: env.signerEmail,
+      });
       res.json({ ok: true });
     } catch (error: any) {
       res.status(500).json({ message: error.message });
@@ -11731,21 +12814,34 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
   reg("post", "/api/sign/envelopes/:token/decline"); app.post("/api/sign/envelopes/:token/decline", async (req, res) => {
     try {
       const token = String(req.params.token || "").trim();
-      const tokenHash = crypto.createHash("sha256").update(token).digest("hex");
-      const env = await storage.getContractEnvelopeByTokenHash(tokenHash);
+      const env: any = await storage.getContractEnvelopeByTokenHash(hashSignerToken(token));
       if (!env) return res.status(404).json({ message: "Not found" });
-      if ((env as any).expiresAt && new Date((env as any).expiresAt).getTime() < Date.now()) return res.status(410).json({ message: "Link expired" });
+      if (env.expiresAt && new Date(env.expiresAt).getTime() < Date.now()) return res.status(410).json({ message: "Link expired" });
       if (env.status === "signed") return res.status(400).json({ message: "Already signed" });
-      const audit = (() => {
-        try {
-          const parsed = JSON.parse(String((env as any).auditJson || "[]"));
-          return Array.isArray(parsed) ? parsed : [];
-        } catch {
-          return [];
-        }
-      })();
-      audit.push({ event: "declined", at: new Date().toISOString(), ip: req.ip, ua: req.headers["user-agent"] || "" });
-      await storage.updateContractEnvelope(env.id, { status: "declined", declinedAt: new Date(), auditJson: JSON.stringify(audit) } as any);
+      if (env.status === "voided") return res.status(410).json({ message: "This signing request has been voided" });
+      if (!requireAccessCode(req, res, env.accessCodeHash, `envelope:${env.id}`)) return;
+      const reason = String((req.body || {}).reason || "").trim().slice(0, 1000) || null;
+      await storage.updateContractEnvelope(env.id, {
+        status: "declined", declinedAt: new Date(),
+        auditJson: appendEnvelopeAudit(env, {
+          event: "declined", actor: "signer", reason,
+          ip: req.ip, ua: req.headers["user-agent"] || "",
+        }),
+      } as any);
+      const doc: any = await storage.getContractDocumentById(env.documentId);
+      const owner: any = env.ownerUserId
+        ? await storage.getUserByIdWithoutProfilePicture(env.ownerUserId).catch(() => null) : null;
+      if (owner?.email) {
+        await sendContractNoticeEmail({
+          to: owner.email, recipientName: owner.name || owner.fullName || "",
+          contractTitle: String(doc?.title || "Document"),
+          summary: `${env.signerName || env.signerEmail} declined to sign.${reason ? ` Reason given: ${reason}` : ""} You can correct and re-send the request.`,
+        }).catch(() => {});
+      }
+      await dispatchEsignWebhook(storage, {
+        ownerUserId: env.ownerUserId, event: "esign.declined", kind: "envelope",
+        recordId: env.id, title: doc?.title || null, status: "declined", actorEmail: env.signerEmail,
+      });
       res.json({ ok: true });
     } catch (error: any) {
       res.status(500).json({ message: error.message });
@@ -11754,84 +12850,166 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
   reg("post", "/api/sign/envelopes/:token/sign"); app.post("/api/sign/envelopes/:token/sign", async (req, res) => {
     try {
       const token = String(req.params.token || "").trim();
-      const tokenHash = crypto.createHash("sha256").update(token).digest("hex");
-      const env = await storage.getContractEnvelopeByTokenHash(tokenHash);
+      const env: any = await storage.getContractEnvelopeByTokenHash(hashSignerToken(token));
       if (!env) return res.status(404).json({ message: "Not found" });
-      if ((env as any).expiresAt && new Date((env as any).expiresAt).getTime() < Date.now()) return res.status(410).json({ message: "Link expired" });
+      if (env.expiresAt && new Date(env.expiresAt).getTime() < Date.now()) return res.status(410).json({ message: "Link expired" });
       if (env.status === "signed") return res.status(400).json({ message: "Already signed" });
       if (env.status === "declined") return res.status(400).json({ message: "Declined" });
+      if (env.status === "voided") return res.status(410).json({ message: "This signing request has been voided" });
+      if (!requireAccessCode(req, res, env.accessCodeHash, `envelope:${env.id}`)) return;
       const schema = z.object({
         signatureType: z.enum(["typed", "drawn"]),
         signatureText: z.string().trim().max(255).optional().nullable(),
-        signatureImageBase64: z.string().trim().optional().nullable(),
+        signatureImageBase64: z.string().trim().max(2_000_000).optional().nullable(),
         legalName: z.string().trim().max(255).optional(),
-        consent: z.boolean().optional(),
+        initials: z.string().trim().max(20).optional().nullable(),
+        consent: z.boolean(),
+        language: z.string().trim().max(10).optional(),
+        accessCode: z.string().max(64).optional(),
       });
       const payload = schema.parse(req.body || {});
+      if (payload.consent !== true) {
+        return res.status(400).json({ message: "Consent to sign electronically is required" });
+      }
       if (payload.signatureType === "typed" && !String(payload.signatureText || "").trim()) return res.status(400).json({ message: "Signature text is required" });
       if (payload.signatureType === "drawn" && !String(payload.signatureImageBase64 || "").trim()) return res.status(400).json({ message: "Signature image is required" });
-      const doc = await storage.getContractDocumentById(env.documentId);
+      const doc: any = await storage.getContractDocumentById(env.documentId);
       if (!doc) return res.status(404).json({ message: "Not found" });
-      let mergeData: any = {};
-      try {
-        mergeData = (doc as any).mergeData ? JSON.parse(String((doc as any).mergeData)) : {};
-      } catch {
-        mergeData = {};
+      if (["closed", "executed"].includes(String(doc.status)) && String(doc.status) === "closed") {
+        return res.status(409).json({ message: "This document is closed" });
       }
-      const merged = contractPreviewText(mergeTemplate(String((doc as any).content || ""), mergeData), {});
-      const audit = (() => {
-        try {
-          const parsed = JSON.parse(String((env as any).auditJson || "[]"));
-          return Array.isArray(parsed) ? parsed : [];
-        } catch {
-          return [];
-        }
-      })();
-      audit.push({
-        event: "signed", at: new Date().toISOString(), ip: req.ip, ua: req.headers["user-agent"] || "",
-        consent: payload.consent === true, consentVersion: payload.consent === true ? CONSENT_VERSION : undefined,
+      let mergeData: any = {};
+      try { mergeData = doc.mergeData ? JSON.parse(String(doc.mergeData)) : {}; } catch { mergeData = {}; }
+      const merged = contractPreviewText(mergeTemplate(String(doc.content || ""), mergeData), {});
+      const signedAt = new Date();
+      const documentHash = env.documentHash || documentContentHash(String(doc.title || "Document"), merged);
+      const auditJson = appendEnvelopeAudit(env, {
+        event: "signed", actor: "signer",
+        ip: req.ip, ua: req.headers["user-agent"] || "",
+        consent: true, consentVersion: CONSENT_VERSION,
+        consentLanguage: payload.language || "en",
         legalName: payload.legalName || env.signerName || undefined,
+        authMethod: env.accessCodeHash ? "email_link+access_code" : "email_link",
+        documentHash,
       });
-      const auditLines = [
-        `Envelope #${env.id}`,
-        `Signer: ${String(env.signerName || "")} <${String(env.signerEmail || "")}>`,
-        `Signed at: ${new Date().toISOString()}`,
-        ...(payload.consent === true ? [`Electronic-signing consent recorded (v${CONSENT_VERSION})`] : []),
-      ];
-      const signedPdfBase64 = await generateSignedPdfBase64({
+      const cert = buildCertificate({
+        kind: "envelope", recordId: env.id, title: String(doc.title || "Document"),
+        documentHash, completedAt: signedAt,
+        parties: [{
+          name: payload.legalName || env.signerName || "", email: env.signerEmail || null,
+          role: "signer", status: "signed", signedAt: signedAt.toISOString(),
+          ip: String(req.ip || "") || null,
+          userAgent: String(req.headers["user-agent"] || "") || null,
+          authMethod: env.accessCodeHash ? "email_link+access_code" : "email_link",
+          consentVersion: CONSENT_VERSION, consentLanguage: payload.language || "en",
+        }],
+        auditHeadHash: envelopeAuditHead({ auditJson }),
+      });
+      const pdf = await generateSignedPdf({
         title: String(doc.title || "Document"),
         contentText: merged,
-        signatureType: payload.signatureType,
-        signatureText: payload.signatureText || null,
-        signatureImageBase64: payload.signatureImageBase64 || null,
-        auditLines,
+        documentHash,
+        signers: [{
+          name: payload.legalName || env.signerName || "Signer",
+          email: env.signerEmail, role: "signer", status: "signed",
+          signedAt: signedAt.toISOString(),
+          signatureType: payload.signatureType,
+          signatureText: payload.signatureText || null,
+          signatureImageBase64: payload.signatureImageBase64 || null,
+          initials: payload.initials || null,
+        }],
+        certificateLines: certificateLines(cert),
       });
+      cert.sealedPdfHash = pdf.sha256;
+      const seal = sealPdfHash(pdf.sha256);
+      if (seal) { cert.sealSignature = seal.signature; cert.sealAlgorithm = seal.algorithm; }
+      // Vault copy (team-scoped) alongside the envelope row copy.
+      let vaultDocumentId: number | null = null;
+      try {
+        const teamId = env.teamId ?? (env.ownerUserId
+          ? await getOrInitActiveTeamId({ session: {} } as any, env.ownerUserId) : null);
+        if (teamId) {
+          const storageKey = makeDocumentStorageKey({
+            teamId, originalName: `signed-envelope-${env.id}.pdf`,
+          });
+          await uploadDocumentObject({ storageKey, contentType: "application/pdf", body: pdf.bytes });
+          const vaultDoc = await storage.createDocument({
+            teamId,
+            title: `Signed — ${String(doc.title || "Document")} (${env.signerName || env.signerEmail})`,
+            kind: "signed_contract", mimeType: "application/pdf",
+            sizeBytes: pdf.bytes.length, storageKey, sha256: pdf.sha256,
+            isPrivate: false, createdBy: env.ownerUserId || null,
+          } as any);
+          vaultDocumentId = vaultDoc.id;
+        }
+      } catch (e: any) {
+        console.error(`[esign] envelope ${env.id} vault persist failed:`, e?.message || e);
+      }
       await storage.updateContractEnvelope(env.id, {
-        status: "signed",
-        signedAt: new Date(),
+        status: "signed", signedAt,
         signatureType: payload.signatureType,
         signatureText: payload.signatureText || null,
         signatureImageBase64: payload.signatureType === "drawn" ? payload.signatureImageBase64 || null : null,
-        signedPdfBase64,
-        auditJson: JSON.stringify(audit),
+        signedPdfBase64: pdf.base64,
+        sealedPdfHash: pdf.sha256,
+        certificateJson: JSON.stringify(cert),
+        vaultDocumentId,
+        auditJson: appendEnvelopeAudit({ ...env, auditJson }, {
+          event: "completed", actor: "system", sealedPdfHash: pdf.sha256,
+          certificateId: cert.certificateId, vaultDocumentId,
+        }),
       } as any);
       await storage.updateContractDocument(env.documentId, { status: "executed" } as any).catch((e: any) => {
         console.error(JSON.stringify({ ts: new Date().toISOString(), event: "esign", kind: "document_update_failed", documentId: env.documentId, message: String(e?.message || e) }));
       });
       await storage.createGlobalActivity({
-        userId: 0,
+        userId: env.ownerUserId || 0,
         action: "contract_signed",
         description: `Contract signed: ${String(doc.title || "")}`,
-        metadata: JSON.stringify({ envelopeId: env.id, documentId: env.documentId, signerEmail: env.signerEmail || null }),
+        metadata: JSON.stringify({ envelopeId: env.id, documentId: env.documentId, signerEmail: env.signerEmail || null, sealedPdfHash: pdf.sha256 }),
       } as any).catch(() => {});
       try {
         await onContractSigned({
           documentId: env.documentId,
           title: String(doc.title || "").trim(),
-          propertyId: (doc as any)?.propertyId ?? null,
+          propertyId: doc.propertyId ?? null,
         });
       } catch {}
-      res.json({ ok: true, signedPdfBase64 });
+      // Sealed PDF to ALL parties: signer, sender, and CC recipients.
+      const owner: any = env.ownerUserId
+        ? await storage.getUserByIdWithoutProfilePicture(env.ownerUserId).catch(() => null) : null;
+      const ccList: string[] = Array.isArray(safeParseJson(env.ccEmails)) ? safeParseJson(env.ccEmails) : [];
+      const recipients = collectNoticeEmails(
+        [{ email: env.signerEmail }, ...ccList.map((email) => ({ email }))],
+        [owner?.email],
+      );
+      const notices = [];
+      for (const email of recipients) {
+        try {
+          await sendContractNoticeEmail({
+            to: email,
+            recipientName: email === env.signerEmail ? env.signerName : "",
+            contractTitle: String(doc.title || "Document"),
+            summary: "All parties have signed. The completed signed document, including its Certificate of Completion, is attached.",
+            attachment: { filename: `signed-${env.id}.pdf`, contentBase64: pdf.base64 },
+            sealedPdfHash: pdf.sha256,
+          });
+          notices.push({ email, emailSent: true, emailError: null });
+        } catch (e: any) {
+          notices.push({ email, emailSent: false, emailError: String(e?.message || e) });
+        }
+      }
+      await dispatchEsignWebhook(storage, {
+        ownerUserId: env.ownerUserId, event: "esign.signed", kind: "envelope",
+        recordId: env.id, title: String(doc.title || "Document"), status: "signed",
+        actorEmail: env.signerEmail, documentHash, sealedPdfHash: pdf.sha256,
+      });
+      await dispatchEsignWebhook(storage, {
+        ownerUserId: env.ownerUserId, event: "esign.completed", kind: "envelope",
+        recordId: env.id, title: String(doc.title || "Document"), status: "signed",
+        actorEmail: env.signerEmail, documentHash, sealedPdfHash: pdf.sha256,
+      });
+      res.json({ ok: true, signedPdfBase64: pdf.base64, sealedPdfHash: pdf.sha256, certificateId: cert.certificateId, notices });
     } catch (error: any) {
       if (mergeFieldsErrorResponse(res, error)) return;
       res.status(400).json({ message: error.message });
@@ -11840,58 +13018,66 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
   reg("get", "/api/sign/envelopes/:token/pdf"); app.get("/api/sign/envelopes/:token/pdf", async (req, res) => {
     try {
       const token = String(req.params.token || "").trim();
-      const tokenHash = crypto.createHash("sha256").update(token).digest("hex");
-      const env = await storage.getContractEnvelopeByTokenHash(tokenHash);
+      const env: any = await storage.getContractEnvelopeByTokenHash(hashSignerToken(token));
       if (!env) return res.status(404).json({ message: "Not found" });
       if (!env.signedPdfBase64) return res.status(404).json({ message: "Not found" });
       const bytes = Buffer.from(String(env.signedPdfBase64), "base64");
       res.setHeader("Content-Type", "application/pdf");
       res.setHeader("Content-Disposition", `inline; filename="signed-envelope-${env.id}.pdf"`);
+      if (env.sealedPdfHash) res.setHeader("X-Sealed-Pdf-Sha256", String(env.sealedPdfHash));
       res.send(bytes);
     } catch (error: any) {
       res.status(500).json({ message: error.message });
     }
   });
   // ===== PUBLIC SIGNER ROUTES (Store A, token-authenticated, no session) =====
-  // E-sign Slice 1: lookup is by sha256(presented token) — send/resend/reminder
-  // mint a random token and store only its hash (signer-flow.ts), so the
-  // emailed /sign/signer/:token link round-trips. Responses never carry
-  // tokenHash or signature evidence.
   reg("get", "/api/sign/signers/:token"); app.get("/api/sign/signers/:token", async (req, res) => {
     try {
       const token = String(req.params.token || "").trim();
       if (!token) return res.status(404).json({ message: "Not found" });
-      const signer = await storage.getContractSignerByTokenHash(hashSignerToken(token));
+      const signer: any = await storage.getContractSignerByTokenHash(hashSignerToken(token));
       if (!signer) return res.status(404).json({ message: "Not found" });
-      const contract = await storage.getContractById(signer.contractId);
+      const contract: any = await storage.getContractById(signer.contractId);
       if (!contract) return res.status(404).json({ message: "Not found" });
-      const alreadyDone = signer.status === "signed" || signer.status === "declined";
+      const lang = String(req.query.lang || "en");
+      const alreadyDone = ["signed", "approved", "declined"].includes(String(signer.status));
       if (!alreadyDone) {
         const guard = guardSignerLink({
           signerStatus: signer.status, contractStatus: contract.status, expiresAt: signer.expiresAt,
         });
         if (!guard.ok) return res.status(guard.status).json({ message: guard.message });
+        if (!requireAccessCode(req, res, signer.accessCodeHash, `signer:${signer.id}`)) return;
       }
+      const signers = await storage.getContractSignersByContract(contract.id);
+      const mode = normalizeSigningMode(contract.signingMode);
+      const orderCheck = canPartyActNow(signer, signers, mode);
       const doc = await loadContractDocumentText(contract);
       if (!doc && !alreadyDone) {
         return res.status(409).json({ message: "Document is not ready for signing yet" });
       }
+      const allFields = await storage.getContractFieldsByContract(contract.id);
+      const myFields = placementFieldsForPdf(allFields, signers)
+        .filter((f: any) => !f.signerId || Number(f.signerId) === Number(signer.id));
       res.json({
         signer: {
-          id: signer.id,
-          name: signer.name,
-          email: signer.email,
-          role: signer.role,
-          status: signer.status,
-          expiresAt: signer.expiresAt,
-          sentAt: signer.sentAt,
-          viewedAt: signer.viewedAt,
-          signedAt: signer.signedAt,
+          id: signer.id, name: signer.name, email: signer.email,
+          role: normalizeRole(signer.role), status: signer.status,
+          signingOrder: signer.signingOrder,
+          expiresAt: signer.expiresAt, sentAt: signer.sentAt,
+          viewedAt: signer.viewedAt, signedAt: signer.signedAt,
           declinedAt: signer.declinedAt,
+          requiresAccessCode: !!signer.accessCodeHash,
+          waitingOnEarlierSigner: !orderCheck.ok && !alreadyDone,
         },
-        contract: { id: contract.id, status: contract.status, title: contractDisplayTitle(contract) },
+        contract: {
+          id: contract.id, status: contract.status,
+          title: contractDisplayTitle(contract), signingMode: mode,
+          documentHash: contract.documentHash || null,
+          sealedPdfHash: contract.sealedPdfHash || null,
+        },
         document: { title: doc?.title || contractDisplayTitle(contract), content: doc?.content || "" },
-        consentText: CONSENT_TEXT,
+        fields: myFields,
+        consentText: consentTextForLanguage(lang),
         consentVersion: CONSENT_VERSION,
       });
     } catch (error: any) {
@@ -11902,13 +13088,14 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
   reg("post", "/api/sign/signers/:token/viewed"); app.post("/api/sign/signers/:token/viewed", async (req, res) => {
     try {
       const token = String(req.params.token || "").trim();
-      const signer = await storage.getContractSignerByTokenHash(hashSignerToken(token));
+      const signer: any = await storage.getContractSignerByTokenHash(hashSignerToken(token));
       if (!signer) return res.status(404).json({ message: "Not found" });
-      const contract = await storage.getContractById(signer.contractId);
+      const contract: any = await storage.getContractById(signer.contractId);
       const guard = guardSignerLink({
         signerStatus: signer.status, contractStatus: contract?.status, expiresAt: signer.expiresAt,
       });
       if (!guard.ok) return res.status(guard.status).json({ message: guard.message });
+      if (!requireAccessCode(req, res, signer.accessCodeHash, `signer:${signer.id}`)) return;
       await storage.updateContractSigner(signer.id, {
         status: signer.status === "sent" ? "viewed" : signer.status,
         viewedAt: signer.viewedAt || new Date(),
@@ -11920,10 +13107,15 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
         contractId: signer.contractId,
         actorType: "contact",
         actorContactId: signer.contactId || undefined,
-        eventType: "viewed",
+        eventType: "viewed", signerId: signer.id,
         payloadJson: JSON.stringify({ signerId: signer.id }),
         ip: req.ip,
         userAgent: String(req.headers["user-agent"] || ""),
+      } as any);
+      await dispatchEsignWebhook(storage, {
+        ownerUserId: contract?.ownerUserId, event: "esign.viewed", kind: "contract",
+        recordId: signer.contractId, title: contract ? contractDisplayTitle(contract) : null,
+        status: contract?.status, actorEmail: signer.email,
       });
       res.json({ ok: true });
     } catch (error: any) {
@@ -11933,18 +13125,18 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
   reg("post", "/api/sign/signers/:token/decline"); app.post("/api/sign/signers/:token/decline", async (req, res) => {
     try {
       const token = String(req.params.token || "").trim();
-      const signer = await storage.getContractSignerByTokenHash(hashSignerToken(token));
+      const signer: any = await storage.getContractSignerByTokenHash(hashSignerToken(token));
       if (!signer) return res.status(404).json({ message: "Not found" });
-      const contract = await storage.getContractById(signer.contractId);
+      const contract: any = await storage.getContractById(signer.contractId);
       if (!contract) return res.status(404).json({ message: "Not found" });
       const guard = guardSignerLink({
         signerStatus: signer.status, contractStatus: contract.status, expiresAt: signer.expiresAt,
       });
       if (!guard.ok) return res.status(guard.status).json({ message: guard.message });
+      if (!requireAccessCode(req, res, signer.accessCodeHash, `signer:${signer.id}`)) return;
       const reason = String((req.body || {}).reason || "").trim().slice(0, 1000) || null;
       await storage.updateContractSigner(signer.id, {
-        status: "declined",
-        declinedAt: new Date(),
+        status: "declined", declinedAt: new Date(),
       } as any);
       const signers = await storage.getContractSignersByContract(contract.id);
       const rolled = rollContractStatus(signers);
@@ -11955,16 +13147,19 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
         contractId: signer.contractId,
         actorType: "contact",
         actorContactId: signer.contactId || undefined,
-        eventType: "declined",
+        eventType: "declined", signerId: signer.id,
         payloadJson: JSON.stringify({ signerId: signer.id, reason, contractStatus: rolled }),
         ip: req.ip,
         userAgent: String(req.headers["user-agent"] || ""),
-      });
+      } as any);
       const notices = await notifyContractParties({
-        contract,
-        signers,
-        includeSigners: true,
+        contract, signers, includeSigners: true,
         summary: `${signer.name} declined to sign.${reason ? ` Reason given: ${reason}` : ""} This signing request is closed; the sender can correct and re-send it.`,
+      });
+      await dispatchEsignWebhook(storage, {
+        ownerUserId: contract.ownerUserId, event: "esign.declined", kind: "contract",
+        recordId: contract.id, title: contractDisplayTitle(contract),
+        status: rolled || contract.status, actorEmail: signer.email,
       });
       res.json({ ok: true, contractStatus: rolled || contract.status, notices });
     } catch (error: any) {
@@ -11974,137 +13169,242 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
   reg("post", "/api/sign/signers/:token/sign"); app.post("/api/sign/signers/:token/sign", async (req, res) => {
     try {
       const token = String(req.params.token || "").trim();
-      const signer = await storage.getContractSignerByTokenHash(hashSignerToken(token));
+      const signer: any = await storage.getContractSignerByTokenHash(hashSignerToken(token));
       if (!signer) return res.status(404).json({ message: "Not found" });
-      const contract = await storage.getContractById(signer.contractId);
+      const contract: any = await storage.getContractById(signer.contractId);
       if (!contract) return res.status(404).json({ message: "Not found" });
       const guard = guardSignerLink({
         signerStatus: signer.status, contractStatus: contract.status, expiresAt: signer.expiresAt,
       });
       if (!guard.ok) return res.status(guard.status).json({ message: guard.message });
+      if (!requireAccessCode(req, res, signer.accessCodeHash, `signer:${signer.id}`)) return;
+      const role = normalizeRole(signer.role);
+      const isApprover = role === "approver";
       const schema = z.object({
-        signatureType: z.enum(["typed", "drawn"]),
+        signatureType: z.enum(["typed", "drawn"]).optional().default("typed"),
         signatureText: z.string().trim().max(255).optional().nullable(),
-        signatureImageBase64: z.string().trim().optional().nullable(),
+        signatureImageBase64: z.string().trim().max(2_000_000).optional().nullable(),
         legalName: z.string().trim().max(255).optional(),
+        initials: z.string().trim().max(20).optional().nullable(),
         consent: z.boolean(),
+        language: z.string().trim().max(10).optional(),
+        accessCode: z.string().max(64).optional(),
+        fieldValues: z.record(z.string(), z.union([z.string().max(2000), z.boolean()])).optional(),
       });
       const payload = schema.parse(req.body || {});
       if (payload.consent !== true) {
         return res.status(400).json({ message: "Consent to sign electronically is required" });
       }
-      if (payload.signatureType === "typed" && !String(payload.signatureText || "").trim()) return res.status(400).json({ message: "Signature text is required" });
-      if (payload.signatureType === "drawn" && !String(payload.signatureImageBase64 || "").trim()) return res.status(400).json({ message: "Signature image is required" });
+      if (!isApprover) {
+        if (payload.signatureType === "typed" && !String(payload.signatureText || "").trim()) return res.status(400).json({ message: "Signature text is required" });
+        if (payload.signatureType === "drawn" && !String(payload.signatureImageBase64 || "").trim()) return res.status(400).json({ message: "Signature image is required" });
+      }
+      const allSignersBefore = await storage.getContractSignersByContract(contract.id);
+      const mode = normalizeSigningMode(contract.signingMode);
+      const orderCheck = canPartyActNow(signer, allSignersBefore, mode);
+      if (!orderCheck.ok) return res.status(orderCheck.status).json({ message: orderCheck.message });
       const doc = await loadContractDocumentText(contract);
       if (!doc || !doc.content.trim()) {
         return res.status(409).json({ message: "Document is not ready for signing yet" });
       }
+      // Field values: required text/checkbox fields assigned to this signer.
+      const allFields = await storage.getContractFieldsByContract(contract.id);
+      const myPlacement = placementFieldsForPdf(allFields, allSignersBefore)
+        .filter((f: any) => !f.signerId || Number(f.signerId) === Number(signer.id));
+      const fieldValues: Record<string, unknown> = { ...(payload.fieldValues || {}) };
+      const missing = missingRequiredFields(myPlacement as any, fieldValues);
+      if (missing.length > 0) {
+        return res.status(422).json({
+          message: `Required field(s) missing: ${missing.map((f: any) => f.fieldLabel || f.fieldKey).join(", ")}`,
+          missingFieldKeys: missing.map((f: any) => f.fieldKey),
+        });
+      }
       const signedAt = new Date();
-      // Name every signer who has signed so far on the artifact. Composing
-      // all signature stamps + a certificate page into one final PDF is
-      // Slice 3; until then each signer's own vault copy + these audit
-      // lines + contract_events are the record.
-      const priorSigners = await storage.getContractSignersByContract(contract.id);
-      const auditLines = [
-        `Contract #${contract.id}`,
-        ...priorSigners
-          .filter((s: any) => s.status === "signed" && s.id !== signer.id)
-          .map((s: any) => `Signer: ${s.name} <${s.email || ""}> signed at ${s.signedAt ? new Date(s.signedAt).toISOString() : ""}`),
-        `Signer: ${signer.name} <${signer.email || ""}>`,
-        `Signed at: ${signedAt.toISOString()}`,
-        `Electronic-signing consent recorded (v${CONSENT_VERSION})`,
-        `IP: ${String(req.ip || "")}`,
-      ];
-      const signedPdfBase64 = await generateSignedPdfBase64({
-        title: doc.title || contractDisplayTitle(contract),
-        contentText: doc.content,
-        signatureType: payload.signatureType,
-        signatureText: payload.signatureText || null,
-        signatureImageBase64: payload.signatureImageBase64 || null,
-        auditLines,
-      });
-      // Persist before marking signed: the vault copy is the record; the
-      // base64 in this response is only the signer's immediate download.
-      const vaultDocumentId = await persistSignedPdfToVault({ contract, signer, signedPdfBase64 });
-      const signatureMetadata = {
-        signatureType: payload.signatureType,
-        legalName: payload.legalName || signer.name,
-        consent: true,
-        consentVersion: CONSENT_VERSION,
-        consentText: CONSENT_TEXT,
-        signedAt: signedAt.toISOString(),
-        ip: req.ip,
-        userAgent: String(req.headers["user-agent"] || ""),
-        vaultDocumentId,
-      };
+      const documentHash = contract.documentHash || documentContentHash(doc.title, doc.content);
+      const initials = payload.initials
+        || String(payload.legalName || signer.name || "").split(/\s+/).map((w: string) => w[0]).join("").slice(0, 4).toUpperCase()
+        || null;
+      // Persist this party's signature material + field values first so the
+      // composed artifact includes every party who has acted.
       await storage.updateContractSigner(signer.id, {
-        status: "signed",
-        signedAt,
-        signatureMetadataJson: JSON.stringify(signatureMetadata),
+        status: isApprover ? "approved" : "signed",
+        ...(isApprover ? { approvedAt: signedAt } : { signedAt }),
+        signatureType: payload.signatureType,
+        signatureText: payload.signatureText || payload.legalName || signer.name,
+        signatureImageBase64: payload.signatureType === "drawn" ? payload.signatureImageBase64 || null : null,
+        initialsText: initials,
+        fieldValuesJson: JSON.stringify(fieldValues),
+        signatureMetadataJson: JSON.stringify({
+          signatureType: payload.signatureType,
+          legalName: payload.legalName || signer.name,
+          consent: true, consentVersion: CONSENT_VERSION,
+          consentText: consentTextForLanguage(payload.language),
+          consentLanguage: payload.language || "en",
+          signedAt: signedAt.toISOString(),
+          ip: req.ip, userAgent: String(req.headers["user-agent"] || ""),
+          authMethod: signer.accessCodeHash ? "email_link+access_code" : "email_link",
+          documentHash, role,
+        }),
       } as any);
+      for (const f of myPlacement) {
+        const raw = fieldValues[f.fieldKey] ?? fieldValues[String(f.id)];
+        let value: string | null = null;
+        if (f.fieldType === "signature") value = payload.signatureText || payload.legalName || signer.name;
+        else if (f.fieldType === "initials") value = initials;
+        else if (f.fieldType === "date") value = signedAt.toISOString().slice(0, 10);
+        else if (raw !== undefined) value = String(raw);
+        if (value !== null) {
+          await storage.updateContractField(f.id, { fieldValue: value } as any).catch(() => {});
+        }
+      }
       const signers = await storage.getContractSignersByContract(contract.id);
       const rolled = rollContractStatus(signers);
       const isFinal = rolled === "signed";
-      if (rolled) {
-        await storage.updateContract(contract.id, {
-          status: rolled,
-          ...(isFinal ? { signedAt } : {}),
-          ...(isFinal && vaultDocumentId ? { executedDocumentId: vaultDocumentId } : {}),
-        } as any);
-      }
       await storage.createContractEvent({
         contractId: signer.contractId,
         actorType: "contact",
         actorContactId: signer.contactId || undefined,
-        eventType: "signed",
+        eventType: isApprover ? "approved" : "signed", signerId: signer.id,
         payloadJson: JSON.stringify({
-          signerId: signer.id,
-          signatureType: payload.signatureType,
-          consentVersion: CONSENT_VERSION,
-          vaultDocumentId,
-          contractStatus: rolled,
+          signerId: signer.id, role, signatureType: payload.signatureType,
+          consentVersion: CONSENT_VERSION, consentLanguage: payload.language || "en",
+          documentHash, contractStatus: rolled,
+          authMethod: signer.accessCodeHash ? "email_link+access_code" : "email_link",
         }),
         ip: req.ip,
         userAgent: String(req.headers["user-agent"] || ""),
+      } as any);
+      // Compose the artifact from ALL parties + fields. Anchor tokens in
+      // the text are replaced with their stamped values.
+      const freshFields = await storage.getContractFieldsByContract(contract.id);
+      const pdfFields = placementFieldsForPdf(freshFields, signers);
+      let contentText = doc.content;
+      for (const f of pdfFields) {
+        const label = String(f.fieldLabel || "");
+        if (label.startsWith("{{") && f.value) {
+          contentText = contentText.split(label).join(
+            f.fieldType === "checkbox" ? (String(f.value) === "true" ? "[x]" : "[ ]") : String(f.value),
+          );
+        }
+      }
+      const events = (await storage.getContractEventsByContract(contract.id))
+        .slice().sort((a: any, b: any) => a.id - b.id);
+      const auditHead = [...events].reverse().find((e: any) => e.eventHash)?.eventHash || null;
+      let cert: ReturnType<typeof buildCertificate> | null = null;
+      if (isFinal) {
+        cert = buildCertificate({
+          kind: "contract", recordId: contract.id,
+          title: contractDisplayTitle(contract), documentHash,
+          completedAt: signedAt,
+          parties: signers.map((sg: any) => certificatePartyFromSigner(sg)),
+          auditHeadHash: auditHead,
+        });
+      }
+      const pdf = await generateSignedPdf({
+        title: doc.title || contractDisplayTitle(contract),
+        contentText,
+        documentHash,
+        signers: signers
+          .filter((sg: any) => ["signed", "approved"].includes(String(sg.status)))
+          .map((sg: any) => ({
+            name: safeParseJson(sg.signatureMetadataJson)?.legalName || sg.name,
+            email: sg.email, role: normalizeRole(sg.role), status: sg.status,
+            signedAt: sg.signedAt ? new Date(sg.signedAt).toISOString()
+              : sg.approvedAt ? new Date(sg.approvedAt).toISOString() : null,
+            signatureType: sg.signatureType || "typed",
+            signatureText: sg.signatureText || sg.name,
+            signatureImageBase64: sg.signatureImageBase64 || null,
+            initials: sg.initialsText || null,
+          })),
+        fields: pdfFields.filter((f: any) => !(String(f.fieldLabel || "").startsWith("{{"))),
+        auditLines: isFinal ? undefined : [
+          `Contract #${contract.id}`,
+          `Document SHA-256 (as presented): ${documentHash}`,
+          `Interim copy generated ${signedAt.toISOString()} — not all parties have signed yet.`,
+        ],
+        certificateLines: cert ? certificateLines(cert) : null,
+      });
+      if (cert) {
+        cert.sealedPdfHash = pdf.sha256;
+        const seal = sealPdfHash(pdf.sha256);
+        if (seal) { cert.sealSignature = seal.signature; cert.sealAlgorithm = seal.algorithm; }
+      }
+      const vaultDocumentId = await persistSignedPdfToVault({
+        contract, signer, signedPdfBase64: pdf.base64,
       });
       let notices: Array<{ email: string; emailSent: boolean; emailError: string | null }> = [];
       if (isFinal) {
+        await storage.updateContract(contract.id, {
+          status: "signed", signedAt, documentHash,
+          sealedPdfHash: pdf.sha256,
+          certificateJson: cert ? JSON.stringify(cert) : null,
+          ...(vaultDocumentId ? { executedDocumentId: vaultDocumentId } : {}),
+        } as any);
         await storage.createContractEvent({
-          contractId: contract.id,
-          actorType: "system",
-          eventType: "completed",
-          payloadJson: JSON.stringify({ signerCount: signers.length, executedDocumentId: vaultDocumentId }),
+          contractId: contract.id, actorType: "system", eventType: "completed",
+          payloadJson: JSON.stringify({
+            signerCount: signers.length, executedDocumentId: vaultDocumentId,
+            sealedPdfHash: pdf.sha256, certificateId: cert?.certificateId || null,
+            documentHash,
+          }),
         });
         notices = await notifyContractParties({
-          contract,
-          signers,
-          includeSigners: true,
-          summary: "All parties have signed. The signed document has been stored, and each signer can re-open their signing link to download a copy.",
+          contract, signers, includeSigners: true,
+          summary: "All parties have signed. The completed signed document, including its Certificate of Completion, is attached.",
+          attachment: { filename: `signed-contract-${contract.id}.pdf`, contentBase64: pdf.base64 },
+          sealedPdfHash: pdf.sha256,
         });
         try {
           await onContractSigned({
             documentId: Number(contract.generatedDocumentId),
             title: contractDisplayTitle(contract),
-            propertyId: (contract as any)?.propertyId ?? null,
+            propertyId: contract.propertyId ?? null,
           });
         } catch {}
+        await dispatchEsignWebhook(storage, {
+          ownerUserId: contract.ownerUserId, event: "esign.completed", kind: "contract",
+          recordId: contract.id, title: contractDisplayTitle(contract), status: "signed",
+          actorEmail: signer.email, documentHash, sealedPdfHash: pdf.sha256,
+        });
       } else {
+        if (rolled) await storage.updateContract(contract.id, { status: rolled } as any);
+        // Serial order: activate the next group now that this party acted.
+        if (mode === "serial") {
+          const nextGroup = signers.filter((sg: any) =>
+            String(sg.status) === "waiting" && canPartyActNow(sg, signers, mode).ok);
+          for (const next of nextGroup) {
+            const expiresAt = contract.expiresAt && new Date(contract.expiresAt).getTime() > Date.now()
+              ? new Date(contract.expiresAt) : signerLinkExpiry(new Date());
+            await issueAndEmailSignerLink({ req, contract, signer: next, expiresAt, resetReminderSchedule: true });
+            await storage.createContractEvent({
+              contractId: contract.id, actorType: "system", eventType: "sent",
+              signerId: next.id,
+              payloadJson: JSON.stringify({ signerId: next.id, serialNextGroup: true }),
+            } as any);
+          }
+        }
         const waitingOn = signers
-          .filter((s: any) => s.status !== "signed" && s.status !== "declined")
-          .map((s: any) => s.name)
-          .join(", ");
+          .filter((sg: any) => roleMustAct(sg.role) && !["signed", "approved", "declined"].includes(String(sg.status)))
+          .map((sg: any) => sg.name).join(", ");
         notices = await notifyContractParties({
-          contract,
-          signers,
-          includeSigners: false,
-          summary: `${signer.name} has signed. Still waiting on: ${waitingOn || "remaining signers"}.`,
+          contract, signers, includeSigners: false,
+          summary: `${signer.name} has ${isApprover ? "approved" : "signed"}. Still waiting on: ${waitingOn || "remaining signers"}.`,
         });
       }
+      await dispatchEsignWebhook(storage, {
+        ownerUserId: contract.ownerUserId,
+        event: isApprover ? "esign.approved" : "esign.signed", kind: "contract",
+        recordId: contract.id, title: contractDisplayTitle(contract),
+        status: rolled || contract.status, actorEmail: signer.email, documentHash,
+        sealedPdfHash: isFinal ? pdf.sha256 : null,
+      });
       res.json({
         ok: true,
         contractStatus: rolled || contract.status,
         vaultDocumentId,
-        signedPdfBase64,
+        signedPdfBase64: pdf.base64,
+        sealedPdfHash: isFinal ? pdf.sha256 : null,
+        certificateId: cert?.certificateId || null,
         notices,
       });
     } catch (error: any) {
@@ -12112,18 +13412,18 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
       res.status(400).json({ message: error.message });
     }
   });
-  // Signed-PDF download for a signer who re-opens their link after signing.
-  // Serves the vault copy linked on completion (executedDocumentId); for a
-  // partially-signed contract the final copy does not exist yet.
   reg("get", "/api/sign/signers/:token/pdf"); app.get("/api/sign/signers/:token/pdf", async (req, res) => {
     try {
       const token = String(req.params.token || "").trim();
-      const signer = await storage.getContractSignerByTokenHash(hashSignerToken(token));
+      const signer: any = await storage.getContractSignerByTokenHash(hashSignerToken(token));
       if (!signer) return res.status(404).json({ message: "Not found" });
-      if (signer.status !== "signed") return res.status(404).json({ message: "Not found" });
-      const contract = await storage.getContractById(signer.contractId);
+      if (!["signed", "approved"].includes(String(signer.status))
+        && normalizeRole(signer.role) !== "cc" && normalizeRole(signer.role) !== "viewer") {
+        return res.status(404).json({ message: "Not found" });
+      }
+      const contract: any = await storage.getContractById(signer.contractId);
       if (!contract) return res.status(404).json({ message: "Not found" });
-      const documentId = Number((contract as any).executedDocumentId) || null;
+      const documentId = Number(contract.executedDocumentId) || null;
       if (!documentId) return res.status(404).json({ message: "Signed copy is not available yet" });
       const vaultDoc = await storage.getDocumentById(documentId);
       if (!vaultDoc) return res.status(404).json({ message: "Not found" });
@@ -12131,7 +13431,217 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
       if (!content) return res.status(404).json({ message: "Not found" });
       res.setHeader("Content-Type", "application/pdf");
       res.setHeader("Content-Disposition", `inline; filename="signed-contract-${contract.id}.pdf"`);
+      if (contract.sealedPdfHash) res.setHeader("X-Sealed-Pdf-Sha256", String(contract.sealedPdfHash));
       res.send(content.body);
+    } catch (error: any) {
+      res.status(500).json({ message: error.message });
+    }
+  });
+  // ===== E-SIGN WEBHOOKS + API KEYS (slice 8) =====
+  reg("get", "/api/esign/webhooks"); app.get("/api/esign/webhooks", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      const subs = await storage.listEsignWebhookSubscriptions(user.id);
+      res.json(subs.map((sub: any) => ({ ...sub, events: safeParseJson(sub.events) || [] })));
+    } catch (error: any) {
+      res.status(500).json({ message: error.message });
+    }
+  });
+  reg("post", "/api/esign/webhooks"); app.post("/api/esign/webhooks", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      if (!String(process.env.ESIGN_WEBHOOK_SECRET || "").trim()) {
+        return res.status(503).json({ message: "Webhooks are not configured: set ESIGN_WEBHOOK_SECRET on the server first" });
+      }
+      const body = req.body || {};
+      const urlError = validateWebhookUrl(body.url);
+      if (urlError) return res.status(400).json({ message: urlError });
+      const events = Array.isArray(body.events) ? body.events.filter(isEsignWebhookEvent) : [];
+      if (Array.isArray(body.events) && body.events.length > 0 && events.length === 0) {
+        return res.status(400).json({ message: `events must be chosen from: ${ESIGN_WEBHOOK_EVENTS.join(", ")}` });
+      }
+      const sub = await storage.createEsignWebhookSubscription({
+        ownerUserId: user.id,
+        teamId: await getOrInitActiveTeamId(req, user.id),
+        url: String(body.url).trim(),
+        events: JSON.stringify(events),
+        isActive: true,
+      });
+      // Secret is derived, shown once here, never stored.
+      res.status(201).json({
+        ...sub, events,
+        signingSecret: deriveWebhookSecret(Number(sub.id), user.id),
+        signatureHeader: "X-Luxe-Esign-Signature: t=<unix>,v1=<hmac-sha256 of \"<t>.<body>\">",
+      });
+    } catch (error: any) {
+      res.status(400).json({ message: error.message });
+    }
+  });
+  reg("patch", "/api/esign/webhooks/:id"); app.patch("/api/esign/webhooks/:id", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      const sub: any = await storage.getEsignWebhookSubscriptionById(parseInt(req.params.id));
+      if (!sub || Number(sub.ownerUserId) !== Number(user.id)) return res.status(404).json({ message: "Not found" });
+      const body = req.body || {};
+      const patch: any = {};
+      if (body.url !== undefined) {
+        const urlError = validateWebhookUrl(body.url);
+        if (urlError) return res.status(400).json({ message: urlError });
+        patch.url = String(body.url).trim();
+      }
+      if (body.events !== undefined) {
+        const events = Array.isArray(body.events) ? body.events.filter(isEsignWebhookEvent) : [];
+        patch.events = JSON.stringify(events);
+      }
+      if (body.isActive !== undefined) patch.isActive = !!body.isActive;
+      const updated = await storage.updateEsignWebhookSubscription(sub.id, patch);
+      res.json({ ...updated, events: safeParseJson(updated.events) || [] });
+    } catch (error: any) {
+      res.status(400).json({ message: error.message });
+    }
+  });
+  reg("delete", "/api/esign/webhooks/:id"); app.delete("/api/esign/webhooks/:id", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      const sub: any = await storage.getEsignWebhookSubscriptionById(parseInt(req.params.id));
+      if (!sub || Number(sub.ownerUserId) !== Number(user.id)) return res.status(404).json({ message: "Not found" });
+      await storage.deleteEsignWebhookSubscription(sub.id);
+      res.json({ ok: true });
+    } catch (error: any) {
+      res.status(500).json({ message: error.message });
+    }
+  });
+  reg("get", "/api/esign/webhooks/:id/deliveries"); app.get("/api/esign/webhooks/:id/deliveries", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      const sub: any = await storage.getEsignWebhookSubscriptionById(parseInt(req.params.id));
+      if (!sub || Number(sub.ownerUserId) !== Number(user.id)) return res.status(404).json({ message: "Not found" });
+      const deliveries = await storage.listEsignWebhookDeliveries(sub.id, 50);
+      res.json(deliveries.map((d: any) => ({ ...d, payload: safeParseJson(d.payloadJson), payloadJson: undefined })));
+    } catch (error: any) {
+      res.status(500).json({ message: error.message });
+    }
+  });
+  reg("post", "/api/esign/webhooks/:id/test"); app.post("/api/esign/webhooks/:id/test", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      const sub: any = await storage.getEsignWebhookSubscriptionById(parseInt(req.params.id));
+      if (!sub || Number(sub.ownerUserId) !== Number(user.id)) return res.status(404).json({ message: "Not found" });
+      const delivery = await storage.createEsignWebhookDelivery({
+        subscriptionId: sub.id, eventType: "esign.sent",
+        payloadJson: JSON.stringify(buildWebhookPayload({
+          event: "esign.sent", kind: "envelope", recordId: 0,
+          title: "Webhook test", status: "test",
+        })),
+        status: "pending", attempts: 0, nextAttemptAt: new Date(),
+      });
+      await attemptEsignWebhookDelivery(storage, sub, delivery);
+      const deliveries = await storage.listEsignWebhookDeliveries(sub.id, 1);
+      res.json({ ok: true, lastDelivery: deliveries[0]
+        ? { status: deliveries[0].status, attempts: deliveries[0].attempts, lastError: deliveries[0].lastError }
+        : null });
+    } catch (error: any) {
+      res.status(500).json({ message: error.message });
+    }
+  });
+  reg("get", "/api/esign/api-keys"); app.get("/api/esign/api-keys", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      const keys = await storage.listEsignApiKeys(user.id);
+      res.json(keys.map((k: any) => ({ ...k, keyHash: undefined })));
+    } catch (error: any) {
+      res.status(500).json({ message: error.message });
+    }
+  });
+  reg("post", "/api/esign/api-keys"); app.post("/api/esign/api-keys", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      const name = String((req.body || {}).name || "").trim().slice(0, 120);
+      if (!name) return res.status(400).json({ message: "name is required" });
+      const scopes = String((req.body || {}).scopes || "read").toLowerCase() === "read,write"
+        || String((req.body || {}).scopes || "").toLowerCase() === "write"
+        ? "read,write" : "read";
+      const minted = mintApiKey();
+      const row = await storage.createEsignApiKey({
+        ownerUserId: user.id,
+        teamId: await getOrInitActiveTeamId(req, user.id),
+        name, keyHash: minted.keyHash, keyPrefix: minted.prefix, scopes,
+      });
+      // Raw key shown once; only its sha256 is stored.
+      res.status(201).json({ id: row.id, name, scopes, keyPrefix: minted.prefix, apiKey: minted.key });
+    } catch (error: any) {
+      res.status(400).json({ message: error.message });
+    }
+  });
+  reg("delete", "/api/esign/api-keys/:id"); app.delete("/api/esign/api-keys/:id", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      const keys = await storage.listEsignApiKeys(user.id);
+      const row = keys.find((k: any) => k.id === parseInt(req.params.id));
+      if (!row) return res.status(404).json({ message: "Not found" });
+      await storage.updateEsignApiKey(row.id, { revokedAt: new Date() });
+      res.json({ ok: true, revoked: true });
+    } catch (error: any) {
+      res.status(500).json({ message: error.message });
+    }
+  });
+  /** API-key auth for /api/esign/v1/* (X-Api-Key header). */
+  async function requireEsignApiKey(req: any, res: any, needWrite = false): Promise<any | null> {
+    const presented = String(req.headers["x-api-key"] || "").trim();
+    if (!presented) {
+      res.status(401).json({ message: "X-Api-Key header is required" });
+      return null;
+    }
+    const row: any = await storage.getEsignApiKeyByHash(hashApiKey(presented));
+    if (!row || row.revokedAt) {
+      res.status(401).json({ message: "Invalid or revoked API key" });
+      return null;
+    }
+    if (needWrite && !String(row.scopes || "").includes("write")) {
+      res.status(403).json({ message: "API key does not have write scope" });
+      return null;
+    }
+    await storage.updateEsignApiKey(row.id, { lastUsedAt: new Date() }).catch(() => {});
+    return row;
+  }
+  reg("get", "/api/esign/v1/contracts/:id"); app.get("/api/esign/v1/contracts/:id", async (req, res) => {
+    try {
+      const key = await requireEsignApiKey(req, res);
+      if (!key) return;
+      const contract: any = await storage.getContractById(parseInt(req.params.id));
+      if (!contract) return res.status(404).json({ message: "Not found" });
+      const owner = await storage.getUserByIdWithoutProfilePicture(key.ownerUserId).catch(() => null);
+      if (!owner || !(await requireEsignAccess(res, owner, contract))) return;
+      const signers = await storage.getContractSignersByContract(contract.id);
+      res.json({
+        id: contract.id, title: contractDisplayTitle(contract), status: contract.status,
+        signingMode: contract.signingMode, documentHash: contract.documentHash || null,
+        sealedPdfHash: contract.sealedPdfHash || null,
+        certificate: safeParseJson(contract.certificateJson),
+        signers: signers.map((sg: any) => sanitizeSignerForApi(sg)),
+      });
+    } catch (error: any) {
+      res.status(500).json({ message: error.message });
+    }
+  });
+  reg("get", "/api/esign/v1/envelopes/:id"); app.get("/api/esign/v1/envelopes/:id", async (req, res) => {
+    try {
+      const key = await requireEsignApiKey(req, res);
+      if (!key) return;
+      const env: any = await storage.getContractEnvelopeById(parseInt(req.params.id));
+      if (!env) return res.status(404).json({ message: "Not found" });
+      const owner = await storage.getUserByIdWithoutProfilePicture(key.ownerUserId).catch(() => null);
+      if (!owner || !(await requireEsignAccess(res, owner, env))) return;
+      res.json(sanitizeEnvelopeForApi(env));
     } catch (error: any) {
       res.status(500).json({ message: error.message });
     }
@@ -12199,8 +13709,21 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
       const user = await requireAuth(req, res);
       if (!user) return;
       const validated = insertContactSchema.parse(req.body);
-      const contact = await storage.createContact(validated);
-      res.status(201).json(contact);
+      const contactKey = contactIdentityKey(validated as any);
+      const existingContact: any = await db.execute(sql`SELECT * FROM contacts WHERE dedupe_key = ${contactKey} LIMIT 1`).catch(() => ({ rows: [] }));
+      if ((existingContact.rows || []).length) {
+        return res.status(200).json({ ...existingContact.rows[0], duplicate: true,
+          message: "This contact already exists — opened the existing record. No duplicate created." });
+      }
+      try {
+        const contact = await storage.createContact(validated);
+        res.status(201).json(contact);
+      } catch (e: any) {
+        if (!isUniqueViolation(e)) throw e;
+        const raced: any = await db.execute(sql`SELECT * FROM contacts WHERE dedupe_key = ${contactKey} LIMIT 1`);
+        return res.status(200).json({ ...(raced.rows || [])[0], duplicate: true,
+          message: "This contact already exists — opened the existing record. No duplicate created." });
+      }
     } catch (error: any) {
       res.status(400).json({ message: error.message });
     }
@@ -13015,7 +14538,19 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
       const id = parseInt(req.params.id);
       const current = await storage.getContractTemplateById(id);
       if (!current) return res.status(404).json({ message: "Template not found" });
+      if (current.ownerUserId && Number(current.ownerUserId) !== Number(user.id) && !isManagerUser(user)) {
+        return res.status(403).json({ message: "Only the template owner or a manager can edit this template" });
+      }
       const partial: any = insertContractTemplateSchema.partial().parse(req.body);
+      delete partial.ownerUserId; delete partial.approvedByUserId; delete partial.approvedAt;
+      if (partial.fieldsJson !== undefined && partial.fieldsJson !== null) {
+        const parsedFields = safeParseJson(partial.fieldsJson);
+        if (!Array.isArray(parsedFields)) return res.status(400).json({ message: "fieldsJson must be a JSON array of placement fields" });
+        for (const tf of parsedFields) {
+          const check = validatePlacementField(tf);
+          if (!check.ok) return res.status(400).json({ message: `Template field: ${check.message}` });
+        }
+      }
       // Editing content/name of an approved template is not allowed in place — require /revise.
       if (partial.content !== undefined && current.status === "approved") {
         return res.status(400).json({ message: "Approved templates are immutable. Use /revise to create a new version." });
@@ -13030,6 +14565,10 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
     try {
       const authCtx = await requireAuth(req, res);
       if (!authCtx) return;
+      const existingTemplate: any = await storage.getContractTemplateById(parseInt(req.params.id));
+      if (existingTemplate?.ownerUserId && Number(existingTemplate.ownerUserId) !== Number(authCtx.id) && !isManagerUser(authCtx)) {
+        return res.status(403).json({ message: "Only the template owner or a manager can delete this template" });
+      }
       await storage.deleteContractTemplate(parseInt(req.params.id));
       res.json({ message: "Template deleted" });
     } catch (error: any) {
@@ -15610,7 +17149,21 @@ reg("post", "/api/buyer-offers/:id/counter"); app.post("/api/buyer-offers/:id/co
       const buyerProgram = await resolveCreateProgram(req, res, user, validated.programSlug);
       if (!buyerProgram) return;
       validated.programSlug = buyerProgram;
-      const buyer = await storage.createBuyer(validated);
+      const buyerKey = buyerIdentityKey(validated);
+      const existingBuyer: any = await db.execute(sql`SELECT * FROM buyers WHERE dedupe_key = ${buyerKey} LIMIT 1`).catch(() => ({ rows: [] }));
+      if ((existingBuyer.rows || []).length) {
+        return res.status(200).json({ ...existingBuyer.rows[0], duplicate: true,
+          message: "This buyer already exists — opened the existing record. No duplicate created." });
+      }
+      let buyer: any;
+      try {
+        buyer = await storage.createBuyer(validated);
+      } catch (e: any) {
+        if (!isUniqueViolation(e)) throw e;
+        const raced: any = await db.execute(sql`SELECT * FROM buyers WHERE dedupe_key = ${buyerKey} LIMIT 1`);
+        return res.status(200).json({ ...(raced.rows || [])[0], duplicate: true,
+          message: "This buyer already exists — opened the existing record. No duplicate created." });
+      }
       // Hard invariant (audit C2): a create that does not return the persisted row
       // is a failure. Never report success without a real database record.
       if (!buyer || (buyer as any).id == null) {

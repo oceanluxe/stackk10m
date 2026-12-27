@@ -5,6 +5,7 @@ export type SendEmailInput = {
   html?: string | null;
   from?: string | null;
   headers?: Record<string, string>;
+  attachments?: Array<{ filename: string; contentBase64: string }>;
 };
 
 function requireEnv(name: string) {
@@ -37,6 +38,9 @@ export async function sendResendEmail(input: SendEmailInput): Promise<{ id: stri
       text: input.text || undefined,
       html: input.html || undefined,
       headers: input.headers || undefined,
+      attachments: input.attachments?.length
+        ? input.attachments.map((a) => ({ filename: a.filename, content: a.contentBase64 }))
+        : undefined,
     }),
   });
 
