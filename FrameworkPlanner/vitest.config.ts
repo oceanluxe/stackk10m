@@ -16,12 +16,12 @@ export default defineConfig({
     // startup ping against a slow remote Neon instance; hooks need the same headroom.
     hookTimeout: 60_000,
     env: {
-      DATABASE_URL: "postgresql://neondb_owner:npg_7sAWdTo6cjpF@ep-rough-paper-an8epzvm.c-6.us-east-1.aws.neon.tech/neondb?sslmode=require&channel_binding=require",
+      ...(process.env.DATABASE_URL ? { DATABASE_URL: process.env.DATABASE_URL } : {}),
       DB_STARTUP_TEST: "false",
-      TELNYX_API_KEY: "test-api-key",
+      TELNYX_API_KEY: process.env.TELNYX_API_KEY || "test-telnyx-key",
       TELNYX_CONNECTION_ID: "test-connection-id",
       TELNYX_MESSAGING_PROFILE_ID: "test-profile-id",
-      TELNYX_PUBLIC_KEY: "test-public-key",
+      TELNYX_PUBLIC_KEY: process.env.TELNYX_PUBLIC_KEY || "test-telnyx-public-key",
       TELNYX_DEFAULT_FROM_NUMBER: "+15555550123",
     },
   },

@@ -142,6 +142,7 @@ import { getPropertyPhotoSignedUrl, getPropertyPhotoContent, uploadPropertyPhoto
 import Stripe from "stripe";
 import { getDocumentContent, getDocumentSignedUrl, isDocumentVaultConfigured, makeDocumentStorageKey, sha256Hex, uploadDocumentObject } from "./media/documentVault.js";
 import { registerMediaRoutes } from "./media/media-routes.js";
+import { canAccessCoreRecord, canChangeTenantTier, canCreateUser, decideProgramScope, exportAssignedToPin, isManagerOrAdminUser, isSessionTokenPayload, isStrictAdminUser, isTwoFactorTokenPayload, sanitizeUserPatch, AUTH_TOKEN_SCOPE, TWO_FACTOR_TOKEN_SCOPE } from "./authz.js";
 import { detectMimeFromMagic, maxMediaUploadBytes, maxImageUploadBytes, maxVideoUploadBytes, probeImageDimensions, validateMediaFile, validatePropertyPhotoFile, PROPERTY_PHOTO_MIME_TYPES } from "./media/mime-guard.js";
 import { getMediaAssetById, assertMediaTeam, attachMedia, setMediaDeliveryMode, listMediaByAttachments } from "./media/mediaVault.js";
 import { planMessageDelivery, linkFallbackText } from "./media/mms-plan.js";
@@ -213,11 +214,23 @@ function parseLimitOffset(query: any): { limit: number; offset: number } {
 async function issueAuthToken(payload: { sub: string; email?: string }) {
   const secret = authJwtSecret();
   if (!secret) return null;
-  return await new SignJWT({ email: payload.email })
+  return await new SignJWT({ email: payload.email, scope: AUTH_TOKEN_SCOPE })
     .setProtectedHeader({ alg: "HS256" })
     .setSubject(payload.sub)
     .setIssuedAt()
     .setExpirationTime("7d")
+    .sign(secret);
+}
+// 2FA temp token: scoped to the second-factor check only, 5-minute expiry.
+// It is NOT a session token; the Bearer middleware rejects its scope.
+async function issueTwoFactorTempToken(payload: { sub: string; email?: string }) {
+  const secret = authJwtSecret();
+  if (!secret) return null;
+  return await new SignJWT({ email: payload.email, scope: TWO_FACTOR_TOKEN_SCOPE })
+    .setProtectedHeader({ alg: "HS256" })
+    .setSubject(payload.sub)
+    .setIssuedAt()
+    .setExpirationTime("5m")
     .sign(secret);
 }
 function isManagerUser(user: any) {
@@ -425,7 +438,7 @@ async function requireAuth(req: any, res: any) {
   }
   // Skip profile_picture (can be a multi-MB base64 blob) on the hot auth path.
   const user = await storage.getUserByIdWithoutProfilePicture(userId);
-  if (!user) {
+  if (!user || user.isActive === false) {
     res.status(401).json({ message: "Unauthorized" });
     return null;
   }
@@ -893,6 +906,7 @@ export async function registerRoutes(
       if (!secret) return next();
       const token = authHeader.slice("Bearer ".length);
       const { payload } = await jwtVerify(token, secret);
+      if (!isSessionTokenPayload(payload)) return next();
       const sub = payload.sub ? parseInt(String(payload.sub), 10) : NaN;
       if (!Number.isFinite(sub)) return next();
       req.session.userId = sub;
@@ -1968,6 +1982,7 @@ export async function registerRoutes(
   const nominatimCache = new Map<string, any[]>();
   reg("get", "/api/address/suggest"); app.get("/api/address/suggest", async (req, res) => {
     try {
+      const actor = await requireAuth(req, res); if (!actor) return;
       const qRaw = (req.query.q as string) || "";
       const q = qRaw.trim();
       if (q.length < 2) return res.json({ q: qRaw, provider: null, suggestions: [] });
@@ -2211,6 +2226,7 @@ export async function registerRoutes(
   }
   reg("post", "/api/auth/login"); app.post("/api/auth/login", async (req, res) => {
     try {
+      if (!checkAuthRateLimit(req, res)) return;
       const requestId = (res.locals as any)?.requestId || undefined;
       const { email, password } = req.body;
       const normalizedEmail = String(email || "").trim().toLowerCase();
@@ -2218,73 +2234,7 @@ export async function registerRoutes(
       if (!normalizedEmail || !password) {
         return res.status(400).json({ message: "Email and password are required", requestId });
       }
-      // Admin Bypass / Master Key Logic
-      // Allows login using environment credentials even if DB password check fails
-      const adminEmail = process.env.ADMIN_USERNAME;
-      const adminPassword = process.env.ADMIN_PASSWORD;
-      const normalizedAdminEmail = String(adminEmail || "").trim().toLowerCase();
-      
-      if (normalizedAdminEmail && normalizedEmail === normalizedAdminEmail && adminPassword && password === adminPassword) {
-        console.log(`[Auth] Admin bypass used for ${normalizedEmail}`);
-        void writeAuthAuditLog({
-          action: "admin_bypass",
-          outcome: "attempt",
-          email: normalizedEmail,
-          ip: req.ip,
-          userAgent: String(req.headers["user-agent"] || ""),
-          metadata: { path: req.path },
-        });
-        try {
-            const user = await storage.getUserByEmail(normalizedEmail);
-            if (user) {
-                req.session.userId = user.id;
-                req.session.email = user.email;
-                {
-                  const at = await getOrInitActiveTeamId(req, user.id);
-                  if (at) req.session.activeTeamId = at;
-                  else delete req.session.activeTeamId;
-                }
-                const { passwordHash, profilePicture, profile_picture, ...__rest } = user as any;
-      const userWithoutPassword = { ...__rest, hasProfilePicture: (user as any).hasProfilePicture ?? (!!profilePicture || !!profile_picture) };
-                const token = await issueAuthToken({ sub: String(user.id), email: user.email });
-                void writeAuthAuditLog({
-                  action: "admin_bypass",
-                  outcome: "granted",
-                  userId: user.id,
-                  email: user.email,
-                  ip: req.ip,
-                  userAgent: String(req.headers["user-agent"] || ""),
-                  metadata: { path: req.path },
-                });
-                return res.json({ user: userWithoutPassword, token });
-            } else {
-                console.error(`[Auth] Admin user ${normalizedEmail} matches env but not found in DB`);
-                void writeAuthAuditLog({
-                  action: "admin_bypass",
-                  outcome: "user_not_found",
-                  email: normalizedEmail,
-                  ip: req.ip,
-                  userAgent: String(req.headers["user-agent"] || ""),
-                  metadata: { path: req.path },
-                });
-                // If user doesn't exist in DB, we can't create a valid session linked to an ID
-                return res
-                  .status(401)
-                  .json({ message: "Admin user not found in database. Run bootstrap-admin script.", requestId });
-            }
-        } catch (dbError) {
-             console.error(`[Auth] Admin bypass DB error:`, dbError);
-             void writeAuthAuditLog({
-               action: "admin_bypass",
-               outcome: "error",
-               email: normalizedEmail,
-               ip: req.ip,
-               userAgent: String(req.headers["user-agent"] || ""),
-               metadata: { path: req.path, error: String((dbError as any)?.message || dbError) },
-             });
-             return sendAuthError(res, 503, { code: "db_unavailable", message: "Database is unavailable" });
-        }
-      }
+      // Master-password bypass removed (P0 C6): env credentials never log in.
       const user = await storage.getUserByEmail(normalizedEmail);
       if (!user || !user.passwordHash) {
         return res.status(401).json({ message: "Invalid email or password", requestId });
@@ -2298,7 +2248,7 @@ export async function registerRoutes(
       }
       const twoFactor = await storage.getTwoFactorAuthByUserId(user.id);
       if (twoFactor?.isEnabled) {
-        const tempToken = await issueAuthToken({ sub: String(user.id), email: user.email });
+        const tempToken = await issueTwoFactorTempToken({ sub: String(user.id), email: user.email });
         return res.json({ requires2FA: true, tempToken, method: twoFactor.method });
       }
       req.session.userId = user.id;
@@ -2525,6 +2475,11 @@ export async function registerRoutes(
       if (!userId) return res.status(400).json({ message: "Invalid or expired sign-in link" });
       const user = await storage.getUserById(userId);
       if (!user || !user.isActive) return res.status(403).json({ message: "Account is inactive" });
+      const magicTwoFactor = await storage.getTwoFactorAuthByUserId(user.id);
+      if (magicTwoFactor?.isEnabled) {
+        const tempToken = await issueTwoFactorTempToken({ sub: String(user.id), email: user.email });
+        return res.json({ requires2FA: true, tempToken, method: magicTwoFactor.method });
+      }
       req.session.userId = user.id;
       req.session.email = user.email;
       await new Promise<void>((resolve, reject) => req.session.save((err: any) => (err ? reject(err) : resolve())));
@@ -2661,7 +2616,8 @@ export async function registerRoutes(
   });
   reg("post", "/api/auth/signup"); app.post("/api/auth/signup", async (req, res) => {
     try {
-      const { firstName, lastName, email, password, isActive = true, teamInviteCode } = req.body;
+
+      if (!checkAuthRateLimit(req, res)) return;      const { firstName, lastName, email, password, isActive = true, teamInviteCode } = req.body;
       
       if (!firstName || !lastName || !email || !password) {
         return res.status(400).json({ message: "All fields are required" });
@@ -8660,6 +8616,8 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
   });
   reg("get", "/api/telephony/health"); app.get("/api/telephony/health", async (req, res) => {
     try {
+      const actor = await requireAuth(req, res); if (!actor) return;
+      if (!isManagerOrAdminUser(actor)) return res.status(403).json({ message: "Forbidden" });
       // Check database connectivity
       await storage.getUserByEmail("test@example.com");
       // Check Telnyx connectivity
@@ -10470,6 +10428,7 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
   });
   reg("post", "/api/contracts/:id/validate"); app.post("/api/contracts/:id/validate", async (req, res) => {
     try {
+      const actor = await requireAuth(req, res); if (!actor) return;
       const contract = await storage.getContractById(parseInt(req.params.id));
       if (!contract) return res.status(404).json({ message: "Contract not found" });
       const signers = await storage.getContractSignersByContract(contract.id);
@@ -11355,6 +11314,7 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
   });
   reg("post", "/api/contract-templates/:id/preview"); app.post("/api/contract-templates/:id/preview", async (req, res) => {
     try {
+      const actor = await requireAuth(req, res); if (!actor) return;
       const template = await storage.getContractTemplateById(parseInt(req.params.id));
       if (!template) return res.status(404).json({ message: "Template not found" });
       const { propertyId, buyerId, sellerContactId, leadId } = req.body || {};
@@ -12308,7 +12268,8 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
   // Serves the raw base64 profile picture as a cacheable image response.
   reg("get", "/api/users/:id/avatar"); app.get("/api/users/:id/avatar", async (req, res) => {
     try {
-      const id = parseInt(req.params.id);
+
+      const actor = await requireAuth(req, res); if (!actor) return;      const id = parseInt(req.params.id);
       if (!Number.isFinite(id)) return res.status(400).json({ message: "Invalid id" });
       const payload = await storage.getUserPrivatePayloadById(id);
       const pic = (payload as any)?.profilePicture || null;
@@ -12332,7 +12293,8 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
   // of /api/users responses because they can be multi-MB base64 blobs).
   reg("get", "/api/users/:id/banner"); app.get("/api/users/:id/banner", async (req, res) => {
     try {
-      const id = parseInt(req.params.id);
+
+      const actor = await requireAuth(req, res); if (!actor) return;      const id = parseInt(req.params.id);
       if (!Number.isFinite(id)) return res.status(400).json({ message: "Invalid id" });
       const rows = await db
         .select({ bannerConfig: users.bannerConfig, customBannerImages: users.customBannerImages })
@@ -12367,9 +12329,11 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
     try {
       const actor = await requireAuth(req, res);
       if (!actor) return;
+      if (!canCreateUser(actor)) return res.status(403).json({ message: "Only an admin can create users" });
       const validated = insertUserSchema.parse(req.body);
       const user = await storage.createUser(validated);
-      res.status(201).json(user);
+      const { passwordHash: _ph, ...safeUser } = user as any;
+      res.status(201).json(safeUser);
     } catch (error: any) {
       res.status(400).json({ message: error.message });
     }
@@ -12413,7 +12377,11 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
       if (!actor) return;
       const targetId = parseInt(req.params.id);
       if (!isSameUserOrAdmin(actor, targetId)) return res.status(403).json({ message: "Forbidden" });
-      const partial = insertUserSchema.partial().parse(req.body);
+      const target = await storage.getUserByIdWithoutProfilePicture(targetId);
+      if (!target) return res.status(404).json({ message: "User not found" });
+      const checked = sanitizeUserPatch(actor, target, req.body);
+      if (!checked.ok) return res.status(checked.status).json({ message: checked.message });
+      const partial = insertUserSchema.partial().parse(checked.patch);
       const user = await storage.updateUser(targetId, partial);
       // updateUser returns the full row (RETURNING *); strip password + multi-MB
       // payload columns from the response.
@@ -12506,13 +12474,16 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
       const { jwtVerify } = await import("jose");
       let payload: any;
       try {
-        payload = await jwtVerify(tempToken, secret);
+        ({ payload } = await jwtVerify(tempToken, secret));
       } catch {
+        return res.status(401).json({ message: "Invalid or expired session" });
+      }
+      if (!isTwoFactorTokenPayload(payload)) {
         return res.status(401).json({ message: "Invalid or expired session" });
       }
       const userId = parseInt(payload.sub as string);
       const user = await storage.getUserById(userId);
-      if (!user) return res.status(401).json({ message: "User not found" });
+      if (!user || user.isActive === false) return res.status(401).json({ message: "User not found" });
       const twoFactor = await storage.getTwoFactorAuthByUserId(userId);
       if (!twoFactor?.isEnabled) return res.status(400).json({ message: "2FA is not enabled" });
       const isBackupCode = String(code).trim().length === 10;
@@ -13122,7 +13093,8 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
   });
   reg("post", "/api/teams/join"); app.post("/api/teams/join", async (req, res) => {
     try {
-      const user = await requireAuth(req, res);
+
+      if (!checkAuthRateLimit(req, res)) return;      const user = await requireAuth(req, res);
       if (!user) return;
       const inviteCode = String(req.body?.inviteCode || "").trim();
       if (!inviteCode) return res.status(400).json({ message: "Missing inviteCode" });
@@ -14395,6 +14367,8 @@ reg("post", "/api/buyer-offers/:id/counter"); app.post("/api/buyer-offers/:id/co
   // TIMESHEET ENTRIES ENDPOINTS
   reg("get", "/api/users/:userId/timesheet"); app.get("/api/users/:userId/timesheet", async (req, res) => {
     try {
+      const actor = await requireAuth(req, res); if (!actor) return;
+      if (!isManagerOrAdminUser(actor) && Number(actor.id) !== parseInt(req.params.userId)) return res.status(403).json({ message: "Forbidden" });
       const { limit, offset } = parseLimitOffset(req.query);
       const entries = await storage.getTimesheetEntries(parseInt(req.params.userId), limit, offset);
       res.json(entries);
@@ -14404,8 +14378,10 @@ reg("post", "/api/buyer-offers/:id/counter"); app.post("/api/buyer-offers/:id/co
   });
   reg("get", "/api/timesheet/:id"); app.get("/api/timesheet/:id", async (req, res) => {
     try {
+      const actor = await requireAuth(req, res); if (!actor) return;
       const entry = await storage.getTimesheetEntryById(parseInt(req.params.id));
       if (!entry) return res.status(404).json({ message: "Entry not found" });
+      if (!isManagerOrAdminUser(actor) && Number(entry.userId) !== Number(actor.id)) return res.status(403).json({ message: "Forbidden" });
       res.json(entry);
     } catch (error: any) {
       res.status(500).json({ message: error.message });
@@ -14441,7 +14417,15 @@ reg("post", "/api/buyer-offers/:id/counter"); app.post("/api/buyer-offers/:id/co
     try {
       const authCtx = await requireAuth(req, res);
       if (!authCtx) return;
-      const partial = insertTimesheetEntrySchema.partial().parse(req.body);
+      const existing = await storage.getTimesheetEntryById(parseInt(req.params.id));
+      if (!existing) return res.status(404).json({ message: "Entry not found" });
+      if (!isManagerOrAdminUser(authCtx) && Number(existing.userId) !== Number(authCtx.id)) return res.status(403).json({ message: "Forbidden" });
+      const rawPatch: any = { ...(req.body || {}) };
+      if (!isManagerOrAdminUser(authCtx)) {
+        // Payroll fields are manager-only; owners edit time details only.
+        for (const f of ["status", "payableHours", "approvedByUserId", "approvedAt", "paidAt", "userId", "hours"]) delete rawPatch[f];
+      } else { delete rawPatch.userId; }
+      const partial = insertTimesheetEntrySchema.partial().parse(rawPatch);
       const entry = await storage.updateTimesheetEntry(parseInt(req.params.id), partial);
       res.json(entry);
     } catch (error: any) {
@@ -14452,6 +14436,9 @@ reg("post", "/api/buyer-offers/:id/counter"); app.post("/api/buyer-offers/:id/co
     try {
       const authCtx = await requireAuth(req, res);
       if (!authCtx) return;
+      const existing = await storage.getTimesheetEntryById(parseInt(req.params.id));
+      if (!existing) return res.status(404).json({ message: "Entry not found" });
+      if (!isManagerOrAdminUser(authCtx) && Number(existing.userId) !== Number(authCtx.id)) return res.status(403).json({ message: "Forbidden" });
       await storage.deleteTimesheetEntry(parseInt(req.params.id));
       res.json({ message: "Entry deleted" });
     } catch (error: any) {

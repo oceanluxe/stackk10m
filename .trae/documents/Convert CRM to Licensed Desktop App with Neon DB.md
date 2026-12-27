@@ -5,7 +5,7 @@
 ## Correct Values (Vercel → Project → Settings → Environment Variables)
 - `EMPLOYEE_ACCESS_CODE=3911`
 - `SESSION_SECRET=e9a2d8b7-6f5c-4d3e-8a1b-0c9d8e7f6a5b`
-- `DATABASE_URL=postgresql://neondb_owner:npg_CouIeypSA80K@ep-damp-bonus-adm8s91b-pooler.c-2.us-east-1.aws.neon.tech/neondb?sslmode=require`
+- `DATABASE_URL=postgresql://<user>:<password>@<host>/<db> (set DATABASE_URL in env; value removed Dec 27 2026, rotate)`
 - `NODE_ENV=production`
 
 ## Steps

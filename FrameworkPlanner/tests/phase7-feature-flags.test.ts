@@ -72,7 +72,7 @@ function baseUrl() {
     const body = await res.json();
     const json = JSON.stringify(body);
     // Ensure no API keys leak
-    expect(json).not.toContain("KEY019FB0AA881CB723E3D634E8E87724BD");
+    expect(json).not.toMatch(/KEY[0-9A-F]{24,}/);
     expect(json).not.toContain("npg_7sAWdTo6cjpF");
     // Ensure features don't contain action field with credential values
     for (const f of body.features) {
