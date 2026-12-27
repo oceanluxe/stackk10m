@@ -69,6 +69,7 @@ const AuditLogPage = React.lazy(() => import("@/pages/audit-log"));
 const EnrichmentReviewPage = React.lazy(() => import("@/pages/enrichment-review"));
 const ProgramsPage = React.lazy(() => import("@/pages/programs"));
 const SetupWizardPage = React.lazy(() => import("@/pages/programs").then(m => ({ default: m.SetupWizardPage })));
+const AiTrainingPage = React.lazy(() => import("@/pages/ai-training"));
 
 function ProtectedRoute({ component: Component }: { component: React.ComponentType }) {
   const { isAuthenticated, loading } = useAuth();
@@ -232,6 +233,7 @@ function Router() {
       <Route path="/audit" component={() => <ProtectedRoute component={AuditPage} />} />
       <Route path="/audit-log" component={() => <ProtectedRoute component={AuditLogPage} />} />
       <Route path="/enrichment-review" component={() => <ProtectedRoute component={EnrichmentReviewPage} />} />
+      <Route path="/ai-training" component={() => <ProtectedRoute component={AiTrainingPage} />} />
 
       {/* Fallback */}
       <Route component={NotFound} />

@@ -37,6 +37,7 @@ import {
   BarChart3,
   Wrench,
   Sparkles,
+  GraduationCap,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useAuth } from "@/contexts/AuthContext";
@@ -123,6 +124,7 @@ const menuGroups = [
       { name: "Playground", href: "/playground", icon: Lightbulb },
       { name: "Scripts", href: "/scripts", icon: FileText },
       { name: "Call Audit", href: "/call-audit", icon: ScrollText },
+      { name: "AI Training", href: "/ai-training", icon: GraduationCap },
     ],
   },
 ];
