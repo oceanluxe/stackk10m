@@ -162,6 +162,7 @@ import { opportunityAssetToLegacyShape, universalOpportunitiesEnabled, validateA
 import { applyBackfillPlan, createAsset, createUniversalOpportunity, getUniversalOpportunity, listAssets, listUniversalOpportunities, planBackfillFromDb, updateAsset, updateUniversalOpportunity } from "./services/opportunities/universal-store.js";
 import { SEED_PROGRAMS, WIZARD_STEPS, PROGRAM_BUILD_FORBIDDEN, ALL_PROGRAMS, canBuildPrograms, canUseGardenView, isGardenScope, moduleEnabledForProgram, programFeaturesForTier, scopeByProgram, seedProgram, validateCustomFieldValues, validateProgramConfig } from "../shared/programs.js";
 import { PROGRAM_DEPTH, SOFI_LANES, countByProgramStage, depthForProgram, mainPipeline, sofiBankingEstimate, validateStageAdvance } from "../shared/program-depth.js";
+import { registerWorkingProsRoutes } from "./working-pros-routes.js";
 import { buildPlaybookMarkdown, buildTrainingSheetMarkdown } from "../shared/program-playbooks.js";
 import { INVENTORY_ITEMS, inventoryBySku, inventorySummary, repairQuote, retailPrice, searchInventory } from "../shared/inventory.js";
 import { FEATURE_LABELS, INTERNAL_ONLY_FEATURES, activationProgress, setActivationStep, tenantFeatureForApiPath, validateBranding } from "../shared/tenant.js";
@@ -7190,6 +7191,11 @@ export async function registerRoutes(
         retail: retailPrice(inventoryBySku(sku)!, markup) });
     } catch (e:any) { res.status(500).json({ message:e.message }); }
   });
+  // Working Pros launch slice (Dec 27, 2026): jobs/pros/links/affiliates/
+  // dashboard + bot V3/extension ingest contract. Prod-safe storage
+  // (leads/contacts JSON envelope) until parked migrations apply.
+  // Build/prep only today — no hunting, minting, sending, or outreach.
+  registerWorkingProsRoutes({ app, reg, requireAuth, db, sql });
   // Radar → CRM intake. Radars authenticate with an lxrm_ API key (or a
   // session) and POST here; Discord stays the notification layer. Intake
   // validates per-program required fields, dedupes on source+externalId,
