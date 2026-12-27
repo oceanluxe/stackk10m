@@ -388,3 +388,56 @@ export function canBuildPrograms(
   const team = String(teamRole || "").trim().toLowerCase();
   return team === "admin" || team === "owner";
 }
+
+// ── P0 slice 6 (mobile): active-program validation + bottom nav ────────────
+/** Validate a stored (localStorage) program slug against the programs the
+ *  server actually returned and the caller's memberships. A stale slug —
+ *  deleted program, membership revoked, garden on an external tenant — must
+ *  never silently file phone work under the wrong program: it resolves to
+ *  the caller's first membership program (or the default) and reports
+ *  `cleared: true` so the client rewrites storage. Mirrors the server's
+ *  decideProgramScope rules. */
+export function resolveActiveProgramSlug(input: {
+  stored?: string | null;
+  programs: Array<{ slug: string }>;
+  memberships?: string[] | null;
+  isAdmin?: boolean;
+  gardenViewAvailable?: boolean;
+}): { slug: string; valid: boolean; cleared: boolean } {
+  const slugs = (input.programs || []).map((p) => p.slug).filter(Boolean);
+  const memberships = (input.memberships || []).filter((m) => slugs.includes(m));
+  const fallback = memberships[0]
+    || (slugs.includes(DEFAULT_PROGRAM_SLUG) ? DEFAULT_PROGRAM_SLUG : slugs[0] || DEFAULT_PROGRAM_SLUG);
+  const stored = String(input.stored || "").trim();
+  if (!stored) return { slug: fallback, valid: false, cleared: false };
+  if (stored === ALL_PROGRAMS) {
+    return input.gardenViewAvailable
+      ? { slug: ALL_PROGRAMS, valid: true, cleared: false }
+      : { slug: fallback, valid: false, cleared: true };
+  }
+  if (!slugs.includes(stored)) return { slug: fallback, valid: false, cleared: true };
+  if (!input.isAdmin && memberships.length > 0 && !memberships.includes(stored)) {
+    return { slug: fallback, valid: false, cleared: true };
+  }
+  return { slug: stored, valid: true, cleared: false };
+}
+
+/** Program-aware mobile bottom nav: the four doors come from the active
+ *  program's modules/labels, not hardcoded Wholesaling routes. Dialer only
+ *  appears when the program has the dialer module; otherwise partners /
+ *  documents / calculator fill in. Labels are the program's own. */
+export function mobileBottomNavItems(
+  program: ProgramConfig,
+  tier: TenantTier,
+): Array<{ href: string; label: string }> {
+  const candidates: Array<{ href: string; label: string }> = [
+    { href: "/leads", label: programLabel(program, "leads") },
+    { href: "/opportunities", label: programLabel(program, "pipeline") },
+    { href: "/dialer-workspace", label: "Dial" },
+    { href: "/today", label: "Today" },
+    { href: "/buyers", label: programLabel(program, "partners") },
+    { href: "/contracts", label: programLabel(program, "documents") },
+    { href: "/tasks", label: programLabel(program, "tasks") },
+  ];
+  return candidates.filter((c) => programNavVisible(program, tier, c.href)).slice(0, 4);
+}

@@ -17,6 +17,7 @@ import { useAuth } from "@/contexts/AuthContext";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { useLocation } from "wouter";
+import { ProgramSwitcher } from "./ProgramSwitcher";
 
 interface NotificationItem {
   id: number;
@@ -158,6 +159,11 @@ export function Header() {
           </TooltipContent>
         </Tooltip>
       </TooltipProvider>
+
+      {/* Active program visible + switchable below 1024px (P0 slice 6) */}
+      <div className={isIconOnly ? "shrink-0" : "shrink-0 lg:hidden"}>
+        <ProgramSwitcher compact />
+      </div>
 
       <div className="flex min-w-0 flex-1 items-center gap-4">
         {/* Date & Time */}

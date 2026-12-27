@@ -1,22 +1,35 @@
-import { Building2, Lightbulb, Menu, Phone, Users } from "lucide-react";
+import { Building2, CalendarCheck2, CheckSquare, FileText, Menu, Phone, UserCheck, Users } from "lucide-react";
 import { useLocation, Link } from "wouter";
 import { cn } from "@/lib/utils";
 import { useTenant } from "@/lib/tenant";
+import { useActiveProgramConfig } from "@/lib/programConfig";
+import { mobileBottomNavItems } from "@shared/programs";
 
 type MobileBottomNavProps = {
   onMore: () => void;
 };
 
+const ICON_BY_HREF: Record<string, any> = {
+  "/leads": Users,
+  "/opportunities": Building2,
+  "/dialer-workspace": Phone,
+  "/today": CalendarCheck2,
+  "/buyers": UserCheck,
+  "/contracts": FileText,
+  "/tasks": CheckSquare,
+};
+
+/** Program-aware bottom nav (P0 slice 6): doors + labels come from the
+ *  active program's modules, intersected with tenant visibility — no more
+ *  four hardcoded Wholesaling doors on every program. */
 export function MobileBottomNav({ onMore }: MobileBottomNavProps) {
   const [location] = useLocation();
   const tenant = useTenant();
+  const { program, tier } = useActiveProgramConfig();
 
-  const items = [
-    { label: "Leads", href: "/leads", icon: Users },
-    { label: "Opps", href: "/opportunities", icon: Building2 },
-    { label: "Dial", href: "/dialer-workspace", icon: Phone },
-    { label: "Play", href: "/playground", icon: Lightbulb },
-  ].filter((i) => tenant.navVisible(i.href));
+  const items = mobileBottomNavItems(program, tier)
+    .filter((i) => tenant.navVisible(i.href))
+    .map((i) => ({ ...i, icon: ICON_BY_HREF[i.href] || Users }));
 
   return (
     <nav
@@ -32,12 +45,12 @@ export function MobileBottomNav({ onMore }: MobileBottomNavProps) {
             <Link key={item.href} href={item.href} className="flex flex-1 min-w-0">
               <div
                 className={cn(
-                  "flex flex-1 flex-col items-center justify-center gap-1 rounded-md px-1 text-[10px] font-medium",
+                  "flex flex-1 min-w-0 flex-col items-center justify-center gap-1 rounded-md px-1 text-[10px] font-medium",
                   active ? "text-primary" : "text-muted-foreground"
                 )}
               >
-                <Icon className="h-5 w-5" />
-                <span className="leading-none">{item.label}</span>
+                <Icon className="h-5 w-5 shrink-0" />
+                <span className="max-w-full truncate leading-none">{item.label}</span>
               </div>
             </Link>
           );
