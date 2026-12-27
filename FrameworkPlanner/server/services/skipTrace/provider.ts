@@ -7,6 +7,11 @@ export type SkipTraceInput = {
   city: string;
   state: string;
   zipCode: string;
+  /** Owner mailing address (absentee owners are often findable there). */
+  mailingAddress?: string | null;
+  mailingCity?: string | null;
+  mailingState?: string | null;
+  mailingZip?: string | null;
 };
 
 export type SkipTraceOutput =

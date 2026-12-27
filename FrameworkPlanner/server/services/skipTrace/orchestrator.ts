@@ -4,6 +4,8 @@ import { getSkipTraceProvider } from "./provider.js";
 import { computeLeadScore } from "../leadScoring/engine.js";
 import { deriveRelasInput } from "../leadScoring/derive.js";
 import { getPublicResearchRunner, type PublicResearchRunner } from "./publicResearch/runner.js";
+import { candidatesFromOwnedData, rankContactCandidates, type ContactCandidate, type RankedContacts } from "./matching.js";
+import { applySuppressionChecks } from "./suppression-check.js";
 
 export type SkipTraceEntityType = "lead" | "opportunity";
 export type SkipTraceMode = "provider" | "public_research" | "both";
@@ -120,7 +122,13 @@ function requireProviderInput(input: {
     const state = String(lead?.state || "").trim();
     const zipCode = String(lead?.zipCode || "").trim();
     if (!ownerName || !address || !city || !state || !zipCode) throw new HttpError({ statusCode: 400, message: "Lead is missing required fields" });
-    return { ownerName, address, city, state, zipCode };
+    return {
+      ownerName, address, city, state, zipCode,
+      mailingAddress: String(lead?.ownerMailingAddress || "").trim() || null,
+      mailingCity: String(lead?.ownerMailingCity || "").trim() || null,
+      mailingState: String(lead?.ownerMailingState || "").trim() || null,
+      mailingZip: String(lead?.ownerMailingZip || "").trim() || null,
+    };
   }
 
   const property = input.property as any;
@@ -130,7 +138,14 @@ function requireProviderInput(input: {
   const state = String(property?.state || "").trim();
   const zipCode = String(property?.zipCode || "").trim();
   if (!ownerName || !address || !city || !state || !zipCode) throw new HttpError({ statusCode: 400, message: "Opportunity is missing required fields" });
-  return { ownerName, address, city, state, zipCode };
+  const mailSrc: any = input.sourceLead ?? property;
+  return {
+    ownerName, address, city, state, zipCode,
+    mailingAddress: String(mailSrc?.ownerMailingAddress || "").trim() || null,
+    mailingCity: String(mailSrc?.ownerMailingCity || "").trim() || null,
+    mailingState: String(mailSrc?.ownerMailingState || "").trim() || null,
+    mailingZip: String(mailSrc?.ownerMailingZip || "").trim() || null,
+  };
 }
 
 export async function createSkipTraceJob(input: {
@@ -173,12 +188,26 @@ async function persistLeadScoreSnapshot(input: {
   // relasScore is the OUTPUT of scoring, never an input (the old code
   // fed it back in as "motivation").
   const derived = deriveRelasInput(leadAny || {});
+  // Best-candidate confidence from the provider result's contact scores,
+  // when present, feeds RELAS contactability (presence alone is weak).
+  let bestPhoneConfidence: number | null = derived.input.bestPhoneConfidence ?? null;
+  let bestEmailConfidence: number | null = derived.input.bestEmailConfidence ?? null;
+  try {
+    const raw = JSON.parse(String((input.providerResult as any)?.rawResponseJson || "{}"));
+    const scores = raw?.contactScores;
+    const top = (list: any) => Array.isArray(list) && list.length
+      ? Math.max(...list.map((x: any) => Number(x?.confidence) || 0)) : null;
+    bestPhoneConfidence = top(scores?.phones) ?? bestPhoneConfidence;
+    bestEmailConfidence = top(scores?.emails) ?? bestEmailConfidence;
+  } catch {}
   const r = computeLeadScore(
     {
       ...derived.input,
       tags,
       hasPhone,
       hasEmail,
+      bestPhoneConfidence,
+      bestEmailConfidence,
     },
     {},
   );
@@ -191,11 +220,38 @@ async function persistLeadScoreSnapshot(input: {
     scoreTotal,
     confidence: confidenceBucket(r.confidence),
     urgencyTier: urgencyTier(scoreTotal),
-    reasonSummary: summarizeReasons(r.reasons),
-    factorsJson: r.factorsJson,
+    reasonSummary: summarizeReasons([...r.reasons, ...r.signalReasons]),
+    factorsJson: [
+      ...r.factorsJson,
+      { key: "contactability", label: `Contactability: ${r.contactability.tier}`, weight: 0, value: r.contactability.score, points: 0, confidenceWeight: 0, urgencyPoints: 0 },
+      { key: "effective_score", label: `Effective score (core ${r.score} + signals ${r.signalPoints})`, weight: 0, value: r.effectiveScore, points: 0, confidenceWeight: 0, urgencyPoints: 0 },
+    ],
   } as any);
 
   return snapshot;
+}
+
+/** Score candidates (own-code matching) after a fail-closed suppression
+ *  check. Only an unsuppressed candidate at/above the confidence threshold
+ *  may be written onto the lead — a low-confidence guess stays in the
+ *  result/evidence for a human, it does not become the lead's phone. */
+async function rankWithSuppression(
+  candidates: ContactCandidate[],
+  ctx: { ownerName: string; address: string; state: string },
+): Promise<{ ranked: RankedContacts; checkErrors: string[] }> {
+  const { checkErrors } = await applySuppressionChecks(candidates);
+  return { ranked: rankContactCandidates(candidates, ctx), checkErrors };
+}
+
+function contactScoresJson(ranked: RankedContacts, checkErrors: string[]) {
+  return {
+    phones: ranked.phones.map((p) => ({ value: p.value, confidence: p.confidence, grade: p.grade, suppressed: p.suppressed, reasons: p.reasons, warnings: p.warnings })),
+    emails: ranked.emails.map((e) => ({ value: e.value, confidence: e.confidence, grade: e.grade, suppressed: e.suppressed, reasons: e.reasons, warnings: e.warnings })),
+    bestPhone: ranked.bestPhone?.value ?? null,
+    bestEmail: ranked.bestEmail?.value ?? null,
+    accuracyReport: ranked.report,
+    suppressionCheckErrors: checkErrors,
+  };
 }
 
 async function runProviderStep(input: {
@@ -284,22 +340,30 @@ async function runProviderStep(input: {
   try {
     const out = await provider.skipTrace(providerInput);
     if (out.status === "success") {
+      const candidates: ContactCandidate[] = [
+        ...(out.phones || []).map((value) => ({ kind: "phone" as const, value, sources: [{ sourceType: provider.name, nameOnSource: providerInput.ownerName, addressOnSource: providerInput.address, seenAt: new Date().toISOString() }] })),
+        ...(out.emails || []).map((value) => ({ kind: "email" as const, value, sources: [{ sourceType: provider.name, nameOnSource: providerInput.ownerName, addressOnSource: providerInput.address, seenAt: new Date().toISOString() }] })),
+      ];
+      const { ranked, checkErrors } = await rankWithSuppression(candidates, providerInput);
+      const rawObj = out.raw && typeof out.raw === "object" ? out.raw as Record<string, unknown> : { raw: out.raw ?? null };
       updated = (await storage.updateSkipTraceResult(pendingRow.id, {
         status: "success",
-        phonesJson: JSON.stringify(out.phones || []),
-        emailsJson: JSON.stringify(out.emails || []),
+        // Ranked best-first; suppressed candidates stay visible for audit.
+        phonesJson: JSON.stringify(ranked.phones.filter((p) => p.valid).map((p) => p.value)),
+        emailsJson: JSON.stringify(ranked.emails.filter((e) => e.valid).map((e) => e.value)),
         costCents: out.costCents,
         completedAt: new Date(),
-        rawResponseJson: JSON.stringify(out.raw ?? null),
+        rawResponseJson: JSON.stringify({ ...rawObj, contactScores: contactScoresJson(ranked, checkErrors) }),
       } as any)) as any;
 
       const leadToPatch = input.entityType === "lead" ? entity.lead : entity.sourceLead;
       const leadId = (leadToPatch as any)?.id ? Number((leadToPatch as any).id) : null;
       // Mock contacts are synthetic — never write them onto real lead records.
+      // Only the best unsuppressed, above-threshold candidate is written.
       if (leadId && provider.name !== "mock") {
         const leadPatch: any = {};
-        if (!String((leadToPatch as any).ownerPhone || "").trim() && out.phones?.[0]) leadPatch.ownerPhone = out.phones[0];
-        if (!String((leadToPatch as any).ownerEmail || "").trim() && out.emails?.[0]) leadPatch.ownerEmail = out.emails[0];
+        if (!String((leadToPatch as any).ownerPhone || "").trim() && ranked.bestPhone) leadPatch.ownerPhone = ranked.bestPhone.value;
+        if (!String((leadToPatch as any).ownerEmail || "").trim() && ranked.bestEmail) leadPatch.ownerEmail = ranked.bestEmail.value;
         if (Object.keys(leadPatch).length) await storage.updateLead(leadId, leadPatch);
       }
 
@@ -511,13 +575,21 @@ export async function runSkipTraceJob(jobId: number, input?: { ownerNameOverride
           await storage.updateSkipTraceJob(running.id, { providerName: runner.name } as any);
         }
 
-        // Fill empty lead contact fields from public research (same semantics as the provider step)
+        // Fill empty lead contact fields from public research: only the
+        // best unsuppressed, above-threshold candidate (same rule as the
+        // provider step), scored from the evidence that produced it.
         const leadToPatch = entityType === "lead" ? lead : sourceLead;
         const leadId = (leadToPatch as any)?.id ? Number((leadToPatch as any).id) : null;
         if (leadId && runner.name !== "mock") {
+          const ent2 = await loadEntity({ entityType, entityId });
+          const pi2 = requireProviderInput({ entityType, ...ent2, ownerNameOverride: input?.ownerNameOverride ?? null });
+          const { ranked } = await rankWithSuppression(
+            candidatesFromOwnedData({ evidence: (pubOut.evidence || []).map((ev) => ({ sourceType: ev.sourceType, sourceUrl: ev.sourceUrl, extracted: ev.extracted ?? null })) }),
+            pi2,
+          );
           const leadPatch: any = {};
-          if (!String((leadToPatch as any).ownerPhone || "").trim() && pubPhones[0]) leadPatch.ownerPhone = pubPhones[0];
-          if (!String((leadToPatch as any).ownerEmail || "").trim() && pubEmails[0]) leadPatch.ownerEmail = pubEmails[0];
+          if (!String((leadToPatch as any).ownerPhone || "").trim() && ranked.bestPhone) leadPatch.ownerPhone = ranked.bestPhone.value;
+          if (!String((leadToPatch as any).ownerEmail || "").trim() && ranked.bestEmail) leadPatch.ownerEmail = ranked.bestEmail.value;
           if (Object.keys(leadPatch).length) await storage.updateLead(leadId, leadPatch);
         }
       }

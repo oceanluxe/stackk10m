@@ -5,6 +5,14 @@
 // the tested prototype and stops feeding stored relasScore back in as
 // "motivation". Unknown factors are null and contribute nothing.
 // Confidence = known factors / 10.
+// Dec 27 2026: DOM/equity/stacking signal points + contactability are
+// reported beside the core score (shared/relas-signals.ts).
+import {
+  staleListingSignal, equitySignal, stackingSignal, contactabilitySignal,
+  type Contactability, type EquitySignal, type StaleListingSignal,
+} from "../../../shared/relas-signals.js";
+export type { Contactability, EquitySignal, StaleListingSignal };
+
 
 export type LeadScoringWeights = {
   motivationScale: number; absentee: number; outOfState: number;
@@ -50,6 +58,19 @@ export type LeadScoringInput = {
   hasPhone?: boolean | null;
   hasEmail?: boolean | null;
   nextTouchAt?: Date | string | null;
+  // Bonus-signal inputs (Dec 27 2026): reported beside the core score.
+  domDays?: number | null;
+  priceCutCount?: number | null;
+  photoCount?: number | null;
+  isFsbo?: boolean | null;
+  relistedAfterFallThrough?: boolean | null;
+  equityPercent?: number | null;
+  ltvPercent?: number | null;
+  estimatedValue?: number | null;
+  mortgageBalance?: number | null;
+  bestPhoneConfidence?: number | null;
+  bestEmailConfidence?: number | null;
+  suppressed?: boolean | null;
 };
 
 export type LeadScoringReason = { key: string; label: string; points: number };
@@ -61,6 +82,14 @@ export type LeadScoringResult = {
   score: number; confidence: number; urgency: number;
   contactPoints: number; factorsKnown: number; factorsTotal: number;
   reasons: LeadScoringReason[]; factorsJson: LeadScoringFactor[];
+  /** DOM/equity/stacking bonus points (cap 25), beside the core score. */
+  signalPoints: number;
+  /** clamp(core score + signalPoints) — ranking score; core stays comparable. */
+  effectiveScore: number;
+  signalReasons: LeadScoringReason[];
+  staleListing: StaleListingSignal;
+  equity: EquitySignal;
+  contactability: Contactability;
 };
 export type ComputeLeadScoreOptions = {
   now?: Date; weights?: Partial<LeadScoringWeights>;
@@ -187,16 +216,51 @@ export function computeLeadScore(input: LeadScoringInput, options: ComputeLeadSc
     factors.push({ key: "next_touch_at", label: "Next touch time", weight: 0, value: nextTouchAt.toISOString(), points: 0, confidenceWeight: 0, urgencyPoints });
   }
 
+  // Bonus signals: stale DOM tiers + equity room + stacking. Core score and
+  // confidence (known/10) are unchanged so historical scores stay comparable.
+  const stale = staleListingSignal({
+    domDays: input.domDays, priceCutCount: input.priceCutCount,
+    photoCount: input.photoCount, isFsbo: input.isFsbo,
+    relistedAfterFallThrough: input.relistedAfterFallThrough,
+  });
+  const equity = equitySignal({
+    equityPercent: input.equityPercent, ltvPercent: input.ltvPercent,
+    estimatedValue: input.estimatedValue, mortgageBalance: input.mortgageBalance,
+  });
+  const stacking = stackingSignal({
+    absentee: boolOrNull(input.isAbsentee),
+    vacant: distress.vacancy, probate: distress.probate,
+    pre_foreclosure: distress.preForeclosure, tax_delinquent: distress.taxDelinquent,
+    code_violations: distress.codeViolations, distressed_sale: distress.distressedSale,
+    stale_listing: stale.tier !== null && stale.tier.startsWith("stale") ? true : null,
+    equity_room: equity.canAcceptLowCash,
+  });
+  const signalReasons: LeadScoringReason[] = [...stale.reasons, ...equity.reasons, ...stacking.reasons];
+  const signalPoints = Math.min(25, stale.points + equity.points + stacking.points);
+  urgency += stale.urgencyPoints;
+  // Signal reasons stay out of factorsJson (core-factor audit list);
+  // callers that persist snapshots append signalReasons explicitly.
+  const contactability = contactabilitySignal({
+    hasPhone, hasEmail,
+    bestPhoneConfidence: input.bestPhoneConfidence,
+    bestEmailConfidence: input.bestEmailConfidence,
+    suppressed: input.suppressed,
+  });
+
   const reasons = factors
     .filter((f) => f.points > 0 && RELAS_KEYS.has(f.key))
     .map((f) => ({ key: f.key, label: f.label, points: f.points }))
     .sort((a, b) => (b.points - a.points) || a.key.localeCompare(b.key));
 
+  const coreScore = Math.round(clamp(score, 0, 100));
   return {
-    score: Math.round(clamp(score, 0, 100)),
+    score: coreScore,
     confidence: Math.round((factorsKnown / RELAS_FACTORS_TOTAL) * 100) / 100,
     urgency: Math.round(clamp(urgency, 0, 100)),
     contactPoints, factorsKnown, factorsTotal: RELAS_FACTORS_TOTAL,
     reasons, factorsJson: factors,
+    signalPoints,
+    effectiveScore: Math.round(clamp(coreScore + signalPoints, 0, 100)),
+    signalReasons, staleListing: stale, equity, contactability,
   };
 }
