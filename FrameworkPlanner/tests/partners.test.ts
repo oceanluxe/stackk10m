@@ -124,7 +124,7 @@ describe("Phase C Partners", () => {
     const routes = readFileSync(new URL("../server/routes.ts", import.meta.url), "utf8");
     expect(routes).toContain("universalPartnersEnabled(process.env)");
     expect(routes).toContain('"/api/universal/partners"');
-    expect(routes).toContain("GARDEN_INTERNAL_ONLY"); // garden internal-only via scope resolver
+    expect(routes + readFileSync(new URL("../server/authz.ts", import.meta.url), "utf8")).toContain("GARDEN_INTERNAL_ONLY"); // garden internal-only via scope resolver (authz.ts since P0 slice 2)
     expect(routes).toContain("storage.getBuyers("); // legacy path intact
     expect(routes).toContain('app.post("/api/admin/partner-backfill", async (req, res) => {\n    try { const ctx = await requireProgramBuilder(req, res)');
     // opportunity partner link validated same-program

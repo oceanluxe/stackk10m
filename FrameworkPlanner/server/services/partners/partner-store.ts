@@ -40,10 +40,21 @@ export async function createPartner(v: Partial<PartnerRecord>) {
     RETURNING ${PARTNER_COLS}`);
   return rows(res)[0];
 }
+// P0 slice 4: partial PATCH merge — absent fields keep current values; JSON
+// bags merge by key (buy-box nested under attributes.buyBox merges too).
+export function mergePartnerPatch(current: any, v: Partial<PartnerRecord>) {
+  const mergedAttributes = v.attributes
+    ? { ...(current.attributes || {}), ...v.attributes,
+        ...((v.attributes as any).buyBox || (current.attributes as any)?.buyBox
+          ? { buyBox: { ...((current.attributes as any)?.buyBox || {}), ...((v.attributes as any).buyBox || {}) } } : {}) }
+    : current.attributes;
+  return { ...current, ...v, attributes: mergedAttributes,
+    customFields: v.customFields ? { ...(current.customFields || {}), ...v.customFields } : current.customFields };
+}
 export async function updatePartner(id: number, v: Partial<PartnerRecord>) {
   const current = await getPartner(id);
   if (!current) return null;
-  const merged = { ...current, ...v };
+  const merged = mergePartnerPatch(current, v);
   const res: any = await db.execute(sql`
     UPDATE partners SET program_slug=${merged.programSlug}, type=${merged.type},
       name=${merged.name}, company=${merged.company ?? null}, email=${merged.email ?? null},

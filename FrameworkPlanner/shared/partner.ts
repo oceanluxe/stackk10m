@@ -163,28 +163,61 @@ export function partnerToLegacyBuyerShape(partner: PartnerRecord & { id?: number
   };
 }
 
+// P0 slice 4: emit ONLY present fields (see opportunity-asset.ts) — a
+// one-field PATCH must not reset program/type/status or wipe the buy-box.
+const hasField = (input: any, key: string) =>
+  input !== null && typeof input === "object" && key in input && input[key] !== undefined;
+
 export function validatePartnerInput(input: any, allowedTypes?: PartnerType[]):
   { ok: true; value: Partial<PartnerRecord> } | { ok: false; error: string } {
-  const name = str(input?.name);
-  if (input?.name !== undefined && !name) return { ok: false, error: "Partner name required" };
-  const type = (str(input?.type) || "generic") as PartnerType;
-  if (!PARTNER_TYPES.includes(type))
-    return { ok: false, error: `Partner type must be one of ${PARTNER_TYPES.join(", ")}` };
-  if (allowedTypes?.length && !allowedTypes.includes(type))
-    return { ok: false, error: `Partner type for this program must be one of ${allowedTypes.join(", ")}` };
-  const email = str(input?.email);
-  if (email && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email))
-    return { ok: false, error: "Partner email must be a valid email" };
-  return { ok: true, value: {
-    ...(name ? { name } : {}), type,
-    programSlug: str(input?.programSlug) || DEFAULT_PROGRAM_SLUG,
-    legacyBuyerId: num(input?.legacyBuyerId), company: str(input?.company),
-    email, phone: str(input?.phone), status: str(input?.status) || "active",
-    tags: arr(input?.tags), notes: str(input?.notes),
-    attributes: (input?.attributes && typeof input.attributes === "object") ? input.attributes : {},
-    customFields: (input?.customFields && typeof input.customFields === "object") ? input.customFields : {},
-    lastContactAt: iso(input?.lastContactAt ?? input?.lastContactDate),
-  } };
+  const value: Partial<PartnerRecord> = {};
+  if (hasField(input, "name")) {
+    const name = str(input.name);
+    if (!name) return { ok: false, error: "Partner name required" };
+    value.name = name;
+  }
+  if (hasField(input, "type")) {
+    const type = str(input.type) as PartnerType | null;
+    if (!type || !PARTNER_TYPES.includes(type))
+      return { ok: false, error: `Partner type must be one of ${PARTNER_TYPES.join(", ")}` };
+    if (allowedTypes?.length && !allowedTypes.includes(type))
+      return { ok: false, error: `Partner type for this program must be one of ${allowedTypes.join(", ")}` };
+    value.type = type;
+  }
+  if (hasField(input, "programSlug")) {
+    const slug = str(input.programSlug);
+    if (!slug) return { ok: false, error: "programSlug must not be empty" };
+    value.programSlug = slug;
+  }
+  if (hasField(input, "email")) {
+    const email = str(input.email);
+    if (email && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email))
+      return { ok: false, error: "Partner email must be a valid email" };
+    value.email = email;
+  }
+  if (hasField(input, "company")) value.company = str(input.company);
+  if (hasField(input, "phone")) value.phone = str(input.phone);
+  if (hasField(input, "status")) {
+    const status = str(input.status);
+    if (!status) return { ok: false, error: "Partner status must not be empty" };
+    value.status = status;
+  }
+  if (hasField(input, "tags")) value.tags = arr(input.tags);
+  if (hasField(input, "notes")) value.notes = str(input.notes);
+  if (hasField(input, "attributes")) {
+    if (!input.attributes || typeof input.attributes !== "object" || Array.isArray(input.attributes))
+      return { ok: false, error: "attributes must be an object" };
+    value.attributes = input.attributes;
+  }
+  if (hasField(input, "customFields")) {
+    if (!input.customFields || typeof input.customFields !== "object" || Array.isArray(input.customFields))
+      return { ok: false, error: "customFields must be an object" };
+    value.customFields = input.customFields;
+  }
+  if (hasField(input, "lastContactAt") || hasField(input, "lastContactDate"))
+    value.lastContactAt = iso(input.lastContactAt ?? input.lastContactDate);
+  // legacyBuyerId is system-owned (backfill); client values are stripped.
+  return { ok: true, value };
 }
 
 /**

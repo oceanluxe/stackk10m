@@ -76,7 +76,7 @@ describe("Phase B Opportunity/Asset split", () => {
     expect(routes).toContain('requireProgramModule(req, res, user, "assets")');
     expect(routes).toContain('"/api/universal/opportunities"');
     expect(routes).toContain('"/api/universal/assets"');
-    expect(routes).toContain("GARDEN_INTERNAL_ONLY"); // garden internal-only via scope resolver
+    expect(routes + readFileSync(new URL("../server/authz.ts", import.meta.url), "utf8")).toContain("GARDEN_INTERNAL_ONLY"); // garden internal-only via scope resolver (authz.ts since P0 slice 2)
   });
   it("cutover flag defaults off = legacy behaviour unchanged", () => {
     expect(universalOpportunitiesEnabled({})).toBe(false);

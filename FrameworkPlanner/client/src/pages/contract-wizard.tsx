@@ -14,6 +14,7 @@ import { useToast } from "@/hooks/use-toast";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { useLocation, useSearch } from "wouter";
 import { apiRequest } from "@/lib/queryClient";
+import { getActiveProgram } from "@/lib/activeProgram";
 import { FileText, Plus, Send, Save, Eye, ChevronRight, ChevronLeft, CheckCircle, AlertCircle, Users, FileSignature } from "lucide-react";
 
 const STEPS = ["Template", "Records", "Review", "Signers", "Send"] as const;
@@ -140,7 +141,7 @@ export default function ContractWizard() {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         credentials: "include",
-        body: JSON.stringify(data),
+        body: JSON.stringify({ ...data, programSlug: data?.programSlug || (getActiveProgram() === "all" ? undefined : getActiveProgram()) }),
       });
       if (!res.ok) {
         const text = await res.text().catch(() => "");

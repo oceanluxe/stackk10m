@@ -17,6 +17,8 @@ import { toast } from "sonner";
 import { PipelineBoard } from "@/components/pipeline/PipelineBoard";
 import { useTruthfulCounts } from "@/hooks/useTruthfulCounts";
 import { useActiveProgram } from "@/lib/activeProgram";
+import { useActiveProgramConfig } from "@/lib/programConfig";
+import { boardColumnsForProgram } from "@shared/programs";
 import { OpportunityPipelineCard } from "@/components/pipeline/OpportunityPipelineCard";
 import { EntityActivity } from "@/components/activity/EntityActivity";
 import { CrmImportExportDialog } from "@/components/crm/CrmImportExportDialog";
@@ -781,33 +783,29 @@ export default function Opportunities() {
     },
   });
 
-  // Disposition audit fix #1: one canonical stage list drives both the Move
-  // Stage dialog and this board. Custom pipeline configs that still carry the
-  // legacy vocabulary (active/pending/withdrawn) fall back to the canonical
-  // stages so every real stage has a home (including a Closed column).
-  const CANONICAL_OPPORTUNITY_STAGES: Array<{ value: string; label: string }> = [
-    { value: "lead", label: "Lead" },
-    { value: "contacted", label: "Contacted" },
-    { value: "negotiating", label: "Negotiating" },
-    { value: "under_contract", label: "Under Contract" },
-    { value: "in_disposition", label: "In Disposition" },
-    { value: "reserved", label: "Reserved" },
-    { value: "sold", label: "Sold" },
-    { value: "closed", label: "Closed" },
-    { value: "dead", label: "Dead" },
-    { value: "voided", label: "Voided" },
-  ];
-  const canonicalStageValues = new Set(CANONICAL_OPPORTUNITY_STAGES.map((s) => s.value));
+  // P0 slice 4: board columns are the active program's stages (closed_paid
+  // included, no "Other" bucket for it); legacy stage keys still present on
+  // loaded rows are appended so no card is orphaned. A custom pipeline
+  // config, when set, still wins for column order/labels.
+  const { program: activeProgramConfig } = useActiveProgramConfig();
   const pipelineColumns = useMemo(() => {
     const cols = (opportunityPipelineConfig as any)?.columns;
     if (Array.isArray(cols) && cols.length) {
       const mapped = cols
         .map((c: any) => ({ value: String(c.value || ""), label: String(c.label || "") }))
         .filter((c: any) => c.value && c.label);
-      if (mapped.some((c: any) => canonicalStageValues.has(c.value))) return mapped;
+      if (mapped.length) {
+        const present = (properties as any[]).map((prop: any) => prop.stage);
+        return boardColumnsForProgram(mapped.map((c: any) => c.value), [...(activeProgramConfig?.pipelineStages || []), ...present])
+          .map((c) => mapped.find((m: any) => m.value === c.value) || c);
+      }
     }
-    return CANONICAL_OPPORTUNITY_STAGES;
-  }, [opportunityPipelineConfig]);
+    return boardColumnsForProgram(
+      activeProgramConfig?.pipelineStages,
+      (properties as any[]).map((prop: any) => prop.stage),
+    );
+  }, [opportunityPipelineConfig, activeProgramConfig, properties]);
+  const boardStageValues = useMemo(() => new Set(pipelineColumns.map((c) => c.value)), [pipelineColumns]);
   const statusFilterToStage = (value: string): string | null => {
     const map: Record<string, string> = { active: "lead", negotiation: "negotiating", pending: "in_disposition", withdrawn: "dead" };
     return map[value] ?? value;
@@ -818,7 +816,7 @@ export default function Opportunities() {
       const res = await fetch("/api/opportunities", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(data),
+        body: JSON.stringify({ ...data, programSlug: data?.programSlug || (activeProgram === "all" ? undefined : activeProgram) }),
       });
       if (!res.ok) {
         let detail = "";
@@ -874,7 +872,7 @@ export default function Opportunities() {
     mutationFn: async ({ id, data }: { id: number; data: any }) => {
       // Disposition audit fix #1: the board's stage dropdown must drive the same
       // validated lifecycle as the Move Stage dialog, not the legacy status field.
-      if (typeof data?.status === "string" && canonicalStageValues.has(data.status)) {
+      if (typeof data?.status === "string" && boardStageValues.has(data.status)) {
         const res2 = await fetch(`/api/opportunities/${id}/stage-change`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },

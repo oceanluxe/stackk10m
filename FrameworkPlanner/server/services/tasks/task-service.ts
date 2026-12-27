@@ -50,6 +50,7 @@ export async function createTask(input: {
   recurrenceRule?: string | null;
   isPrivate?: boolean | null;
   createdBy: number;
+  programSlug?: string | null;
 }) {
   const now = new Date();
   const row = await storage.createTask({
@@ -66,6 +67,7 @@ export async function createTask(input: {
     isRecurring: !!input.isRecurring,
     recurrenceRule: input.recurrenceRule ?? null,
     createdBy: input.createdBy,
+    programSlug: input.programSlug || "wholesaling",
     isPrivate: !!input.isPrivate,
     reminderSentAt: null,
     overdueAlertSentAt: null,

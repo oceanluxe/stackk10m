@@ -125,6 +125,7 @@ export default function Contracts() {
         amount: data.amount,
         status: data.status,
         notes: data.notes || null,
+        programSlug: garden ? undefined : activeProgram,
       });
       if (!res.ok) {
         const text = await res.text().catch(() => "");

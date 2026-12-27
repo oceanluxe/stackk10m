@@ -16,6 +16,7 @@ import {
   Loader2, MessageSquare, Video, Send, StickyNote, CalendarClock, Clock, Plus, Users,
 } from "lucide-react";
 import { apiRequest } from "@/lib/queryClient";
+import { getActiveProgram } from "@/lib/activeProgram";
 import { useAuth } from "@/contexts/AuthContext";
 import { useSignalWire } from "@/hooks/useSignalWire";
 import { useTelephonyEvents } from "@/hooks/useTelephonyEvents";
@@ -316,6 +317,7 @@ export default function CommunicationsWorkspace() {
         priority: "normal",
         relatedEntityType: "lead",
         relatedEntityId: selectedLeadId,
+        programSlug: getActiveProgram() === "all" ? undefined : getActiveProgram(),
         dueDate: input.dueDate ? new Date(input.dueDate).toISOString() : null,
       });
       const json = await res.json();

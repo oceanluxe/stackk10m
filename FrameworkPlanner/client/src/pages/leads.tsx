@@ -835,6 +835,7 @@ export default function Leads() {
       const payload = {
         ...lead,
         estimatedValue: lead.estimatedValue ? parseFloat(lead.estimatedValue) : null,
+        programSlug: activeProgram === "all" ? undefined : activeProgram,
       };
       const res = await apiRequest("POST", "/api/leads", payload);
       return await res.json();

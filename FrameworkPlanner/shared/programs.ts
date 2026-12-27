@@ -167,6 +167,27 @@ export const ALL_PROGRAMS = "all";
 export function isGardenScope(program:unknown):boolean { return program === ALL_PROGRAMS; }
 /** Garden view aggregates every program; external customers never see it. */
 export function canUseGardenView(tier:TenantTier):boolean { return tier === "internal"; }
+/** Human label for a stage key. closed_paid keeps its meaning visible. */
+export function stageLabel(stage: string): string {
+  if (stage === "closed_paid") return "Closed — Paid";
+  return stage.split("_").filter(Boolean).map(w => w[0].toUpperCase() + w.slice(1)).join(" ") || stage;
+}
+/** P0 slice 4: pipeline board columns come from the active program's stages
+ *  (closed_paid included — never an "Other" bucket). Legacy stage keys still
+ *  present on loaded rows are appended so no card is orphaned during the
+ *  vocabulary transition. */
+export function boardColumnsForProgram(
+  programStages: string[] | null | undefined,
+  presentStages: Array<string | null | undefined> = [],
+): Array<{ value: string; label: string }> {
+  const seen = new Set<string>(); const columns: Array<{ value: string; label: string }> = [];
+  for (const raw of [...(programStages || []), ...presentStages]) {
+    const value = String(raw || "").trim();
+    if (!value || seen.has(value)) continue;
+    seen.add(value); columns.push({ value, label: stageLabel(value) });
+  }
+  return columns;
+}
 export function scopeByProgram<T extends {programSlug?:string|null}>(rows:T[], program?:string|null):T[] {
   if (!program || isGardenScope(program)) return rows;
   return rows.filter(r => (r.programSlug || DEFAULT_PROGRAM_SLUG) === program);
