@@ -109,6 +109,10 @@ import { getAiAssistantConfig } from "./services/telecom/ai-config.js";
 import * as callSessions from "./services/telecom/call-sessions.js";
 import { writeAuditEvent } from "./services/audit/writeAuditEvent.js";
 import { dispatchAutomationEvent, dryRunAutomation } from "./services/automations/engine.js";
+import {
+  applyEmailUnsubscribe, campaignCanSend, checkEmailContactable, checkPhoneContactable,
+  preserveRedactedSecrets, quietHoursDecision, redactSecretsDeep, verifyUnsubscribeToken,
+} from "./outreach-safety.js";
 const require = createRequire(import.meta.url);
 const packageJson: any = (() => {
   try {
@@ -189,7 +193,7 @@ const BOOT_TIME = new Date();
 // Item 9 (2026-09-16 audit): this build registers 474 routes statically (470
 // at runtime); the floor must sit below runtime counts so healthy boots don't
 // warn with "470/450".
-const EXPECTED_ROUTE_COUNT = 465;
+const EXPECTED_ROUTE_COUNT = 467;
 
 function parseLimitOffset(query: any, maxLimitOverride?: number): { limit: number; offset: number } {
   const DEFAULT_LIMIT = 50;
@@ -5104,6 +5108,26 @@ export async function registerRoutes(
       res.status(400).json({ message: error.message });
     }
   });
+  // Email unsubscribe (P0 slice 5): signed-token link from campaign /
+  // automation email footers + List-Unsubscribe one-click POST. The token
+  // is the credential; no login (recipients are not users). Suppresses the
+  // email across all programs.
+  const handleUnsubscribe = async (req: any, res: any) => {
+    const email = verifyUnsubscribeToken(req.query?.token || req.body?.token);
+    if (!email) return res.status(400).type("text/plain").send("Invalid or expired unsubscribe link.");
+    try {
+      await applyEmailUnsubscribe(email);
+    } catch (e) {
+      console.error("Unsubscribe failed:", e);
+      return res.status(503).type("text/plain").send("Unsubscribe could not be recorded. Please try again.");
+    }
+    return res.status(200).type("text/html").send(
+      "<!doctype html><html><body style=\"font-family:sans-serif;padding:2rem\">" +
+      "<h1>Unsubscribed</h1><p>You will no longer receive campaign emails at this address.</p></body></html>",
+    );
+  };
+  reg("get", "/api/unsubscribe"); app.get("/api/unsubscribe", handleUnsubscribe);
+  reg("post", "/api/unsubscribe"); app.post("/api/unsubscribe", handleUnsubscribe);
   reg("get", "/api/campaigns"); app.get("/api/campaigns", async (req, res) => {
     try {
       const user = await requireAuth(req, res);
@@ -5123,7 +5147,9 @@ export async function registerRoutes(
       if (!(await isFeatureEnabled(user.id, "campaigns", isFeatureBypassUser(user)))) return res.status(404).json({ message: "Not found" });
       const schema = z.object({ name: z.string().trim().min(1).max(120), programSlug: z.string().trim().max(60).optional() });
       const payload = schema.parse(req.body || {});
-      const row = await storage.createCampaign({ userId: user.id, name: payload.name, status: "active", programSlug: payload.programSlug || "wholesaling" } as any);
+      // P0 slice 5: campaigns start as draft — activation is an explicit,
+      // readiness-checked step, never the creation default.
+      const row = await storage.createCampaign({ userId: user.id, name: payload.name, status: "draft", programSlug: payload.programSlug || "wholesaling" } as any);
       res.status(201).json(row);
     } catch (error: any) {
       res.status(400).json({ message: error.message });
@@ -5140,16 +5166,21 @@ export async function registerRoutes(
         status: z.string().trim().min(1).max(20).optional(),
       });
       const payload = schema.parse(req.body || {});
-      // M20: refuse to activate while SMS cannot send - an "Active" campaign
-      // with no provider is inert and misleading.
+      if (payload.status && !["draft", "active", "paused", "archived", "completed"].includes(payload.status)) {
+        return res.status(400).json({ message: "Invalid campaign status", code: "INVALID_STATUS" });
+      }
+      // M20 + P0 slice 5: refuse to activate while SMS cannot send, and
+      // fail closed if readiness cannot be verified (was: exception =
+      // proceed).
       if (payload.status === "active") {
+        let smsOk = false;
         try {
           const readiness = await getProviderReadiness();
-          const smsOk = Boolean((readiness as any)?.sms?.configured && (readiness as any)?.sms?.reachable);
-          if (!smsOk) {
-            return res.status(409).json({ message: "SMS is not configured. Configure Telnyx SMS before activating this campaign.", code: "sms_not_configured" });
-          }
-        } catch {}
+          smsOk = Boolean((readiness as any)?.sms?.configured && (readiness as any)?.sms?.reachable);
+        } catch { smsOk = false; }
+        if (!smsOk) {
+          return res.status(409).json({ message: "SMS is not configured. Configure Telnyx SMS before activating this campaign.", code: "sms_not_configured" });
+        }
       }
       const row = await storage.updateCampaign(id, payload as any);
       res.json(row);
@@ -5225,14 +5256,43 @@ export async function registerRoutes(
       const id = parseInt(req.params.id);
       const schema = z.object({ leadIds: z.array(z.number().int().positive()).min(1) });
       const payload = schema.parse(req.body || {});
-      await storage.enrollCampaignLeads(id, payload.leadIds);
+      // P0 slice 5: suppressed destinations are not enrolled. A lead is
+      // skipped when every reachable channel (phone/email) is suppressed;
+      // the scheduler still re-checks per send. Lookup failure = fail
+      // closed, enroll nobody.
+      const eligibleIds: number[] = [];
+      const skippedSuppressed: number[] = [];
+      for (const leadId of payload.leadIds) {
+        const lead: any = await storage.getLeadById(leadId);
+        if (!lead) { skippedSuppressed.push(leadId); continue; }
+        const phone = String(lead.ownerPhone || "").trim();
+        const email = String(lead.ownerEmail || "").trim();
+        let phoneOk = false, emailOk = false;
+        if (phone && !lead.doNotText && !lead.doNotCall) {
+          const d = await checkPhoneContactable(phone, "sms");
+          if (!d.allowed && d.code !== "DNC_BLOCKED") {
+            return res.status(d.status).json({ message: d.message, code: d.code });
+          }
+          phoneOk = d.allowed;
+        }
+        if (email && !lead.doNotEmail) {
+          const d = await checkEmailContactable(email);
+          if (!d.allowed && d.code !== "DNC_BLOCKED") {
+            return res.status(d.status).json({ message: d.message, code: d.code });
+          }
+          emailOk = d.allowed;
+        }
+        if (phoneOk || emailOk) eligibleIds.push(leadId);
+        else skippedSuppressed.push(leadId);
+      }
+      if (eligibleIds.length) await storage.enrollCampaignLeads(id, eligibleIds);
       await storage.createGlobalActivity({
         userId: user.id,
         action: "campaign_enrolled",
-        description: `Enrolled ${payload.leadIds.length} lead(s) into campaign`,
-        metadata: JSON.stringify({ campaignId: id, leadIds: payload.leadIds }),
+        description: `Enrolled ${eligibleIds.length} lead(s) into campaign (${skippedSuppressed.length} suppressed/skipped)`,
+        metadata: JSON.stringify({ campaignId: id, leadIds: eligibleIds, skippedSuppressed }),
       } as any);
-      res.json({ enrolled: payload.leadIds.length });
+      res.json({ enrolled: eligibleIds.length, skippedSuppressed });
     } catch (error: any) {
       res.status(400).json({ message: error.message });
     }
@@ -5396,87 +5456,69 @@ export async function registerRoutes(
         audioAssetId: z.number().int().positive().optional().nullable(),
       });
       const payload = schema.parse(req.body || {});
-      const campaignRows: any = await db.execute(sql`
-        SELECT id, user_id, name, send_window_start, send_window_end, daily_cap, audio_asset_id
-        FROM rvm_campaigns
-        WHERE id = ${id}
-        LIMIT 1
-      `);
-      const campaign = (campaignRows as any).rows?.[0];
+      const campaign: any = await storage.getRvmCampaignById(id);
       if (!campaign) return res.status(404).json({ message: "Campaign not found" });
-      if (Number(campaign.user_id) !== user.id) return res.status(403).json({ message: "Forbidden" });
-      const audioAssetId = payload.audioAssetId || Number(campaign.audio_asset_id || 0);
+      if (Number(campaign.userId) !== user.id) return res.status(403).json({ message: "Forbidden" });
+      // P0 slice 5: a paused/archived RVM campaign cannot launch. Draft and
+      // previously-launched campaigns may launch (relaunch is a new batch,
+      // still suppression/quiet-hours gated per lead below).
+      const campaignStatus = String(campaign.status || "draft").toLowerCase();
+      if (["paused", "archived", "completed"].includes(campaignStatus)) {
+        return res.status(409).json({ message: `Campaign is ${campaignStatus} and cannot launch`, code: "CAMPAIGN_NOT_ACTIVE" });
+      }
+      const audioAssetId = payload.audioAssetId || Number(campaign.audioAssetId || 0);
       if (!audioAssetId) return res.status(400).json({ message: "Audio asset is required" });
       const now = new Date();
-      if (!inSendWindow(now, campaign.send_window_start, campaign.send_window_end)) {
+      if (!inSendWindow(now, campaign.sendWindowStart, campaign.sendWindowEnd)) {
         return res.status(400).json({ message: "Outside allowed send window" });
       }
-      const todayRows: any = await db.execute(sql`
-        SELECT COUNT(*)::int AS cnt
-        FROM rvm_drops d
-        JOIN rvm_campaigns c ON c.id = d.campaign_id
-        WHERE c.user_id = ${user.id}
-          AND d.requested_at >= date_trunc('day', NOW())
-      `);
-      const todayCount = Number((todayRows as any).rows?.[0]?.cnt || 0);
-      const dailyCap = Number(campaign.daily_cap || 0) || 500;
+      const todayCount = await storage.countRvmDropsTodayForUser(user.id);
+      const dailyCap = Number(campaign.dailyCap || 0) || 500;
       const remaining = Math.max(0, dailyCap - todayCount);
       if (remaining <= 0) return res.status(400).json({ message: "Daily RVM cap reached" });
-      const toLaunch = payload.leadIds.slice(0, remaining);
-      const leadsRows: any = await db.execute(sql`
-        SELECT id, owner_phone, do_not_call, do_not_text
-        FROM leads
-        WHERE id = ANY(${toLaunch})
-      `);
-      const leadRows = (leadsRows as any).rows || [];
+      const toLaunch = [...new Set(payload.leadIds)].slice(0, remaining);
       const eligible: { leadId: number; to: string }[] = [];
       const failed: any[] = [];
-      for (const r of leadRows) {
-        const leadId = Number(r.id);
-        const phone = String(r.owner_phone || "").trim();
-        const blocked = !!r.do_not_call || !!r.do_not_text;
-        if (blocked) {
-          failed.push({ leadId, reason: "DNC" });
+      for (const leadId of toLaunch) {
+        const lead: any = await storage.getLeadById(leadId);
+        if (!lead) { failed.push({ leadId, reason: "Lead not found" }); continue; }
+        const phone = String(lead.ownerPhone || "").trim();
+        if (!phone) { failed.push({ leadId, reason: "Missing phone" }); continue; }
+        if (lead.doNotCall || lead.doNotText) { failed.push({ leadId, reason: "DNC" }); continue; }
+        // Destination-keyed suppression, fail closed (P0 slice 5).
+        const suppression = await checkPhoneContactable(phone, "call");
+        if (!suppression.allowed) {
+          failed.push({ leadId, reason: suppression.code === "DNC_BLOCKED" ? "DNC" : "Suppression check failed (fail closed)" });
           continue;
         }
-        if (!phone) {
-          failed.push({ leadId, reason: "Missing phone" });
-          continue;
-        }
+        // Automated voice drop: quiet-hours gate in recipient timezone.
+        const quiet = quietHoursDecision({ state: lead.state });
+        if (!quiet.allowed) { failed.push({ leadId, reason: "Quiet hours (8am-9pm recipient local)" }); continue; }
         eligible.push({ leadId, to: phone });
       }
-      const provider = getRvmProvider();
-      const results = await provider.requestDrops({ audioAssetId, toNumbers: eligible.map((x) => x.to) });
+      const results = eligible.length
+        ? await getRvmProvider().requestDrops({ audioAssetId, toNumbers: eligible.map((x) => x.to) })
+        : [];
       const nowIso = new Date();
       const dropsToInsert: any[] = [];
       for (const e of eligible) {
         const r = results.find((x) => x.toNumber === e.to);
         const status = r?.status || "failed";
         dropsToInsert.push({
-          campaignId: id,
-          leadId: e.leadId,
-          toNumber: e.to,
-          status,
-          providerId: r?.providerId || null,
-          requestedAt: nowIso,
+          campaignId: id, leadId: e.leadId, toNumber: e.to, status,
+          providerId: r?.providerId || null, requestedAt: nowIso,
           completedAt: status === "sent" || status === "failed" ? nowIso : null,
           error: r?.error || null,
         });
       }
       for (const f of failed) {
         dropsToInsert.push({
-          campaignId: id,
-          leadId: f.leadId,
-          toNumber: "",
-          status: "failed",
-          providerId: null,
-          requestedAt: nowIso,
-          completedAt: nowIso,
-          error: f.reason,
+          campaignId: id, leadId: f.leadId, toNumber: "", status: "failed",
+          providerId: null, requestedAt: nowIso, completedAt: nowIso, error: f.reason,
         });
       }
       await storage.createRvmDrops(dropsToInsert as any);
-      await storage.updateRvmCampaign(id, { status: "launched", audioAssetId } as any);
+      if (eligible.length) await storage.updateRvmCampaign(id, { status: "launched", audioAssetId } as any);
       await storage.createGlobalActivity({
         userId: user.id,
         action: "rvm_campaign_launched",
@@ -6275,8 +6317,11 @@ export async function registerRoutes(
         membership = await storage.getTeamMemberByTeamAndUser(teamId, user.id);
         if (membership && String(membership.status || "").toLowerCase() !== "active") membership = null;
       }
+      const memberships = await storage.listUserProgramMemberships(user.id).catch(() => []);
       res.json({ tier: config.tier, canBuildPrograms: canBuildPrograms(user, membership?.role),
         gardenViewAvailable: canUseGardenView(config.tier),
+        memberships,
+        isAdmin: Boolean(user.isSuperAdmin || ["admin", "owner"].includes(String(user.role || "").toLowerCase())),
         programs: programs.map(p => ({ ...p, features: programFeaturesForTier(p, config.tier) })) });
     } catch (e:any) { res.status(500).json({ message:e.message }); }
   });
@@ -9374,48 +9419,23 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
         return res.status(400).json({ error: "SMS body cannot be empty", code: "EMPTY_BODY" });
       }
 
-      // ── Buyer DNC gate: never text a buyer that opted out ──
+      // ── Suppression gate (P0 slice 5): checked by DESTINATION NUMBER
+      // against the registry + every matching lead/contact/buyer flag,
+      // fail closed. A mismatched/absent metadata.buyerId or leadId can
+      // no longer bypass DNC (audit R1-06).
       const metaBuyerId = (metadata as any)?.buyerId ? Number((metadata as any).buyerId) : null;
       const buyerId = metaBuyerId && Number.isFinite(metaBuyerId) && metaBuyerId > 0 ? metaBuyerId : null;
-      if (buyerId) {
-        try {
-          const dncBuyer = await storage.getBuyerById(buyerId);
-          if (dncBuyer?.doNotCall) {
-            return res.status(403).json({ error: "Buyer is marked do-not-call", code: "DNC_BLOCKED" });
-          }
-        } catch (e) {
-          console.error("Buyer DNC check failed (non-blocking):", e);
-        }
+      const suppression = await checkPhoneContactable(String(to), "sms");
+      if (!suppression.allowed) {
+        return res.status(suppression.status).json({ error: suppression.message, code: suppression.code });
       }
-
-      // ── Lead & contact DNC gate (item 2, 2026-09-16 audit): a DNC flag on
-      // the lead or the contact record blocks outbound SMS to that number ──
-      try {
-        const digits = String(to).replace(/\D/g, "");
-        const last10 = digits.slice(-10);
-        if (last10.length >= 7) {
-          const like = `%${last10}`;
-          const leadRows: any = await db.execute(sql`
-            SELECT id, do_not_call, do_not_text FROM leads
-            WHERE regexp_replace(COALESCE(owner_phone, ''), '\\D', '', 'g') LIKE ${like}
-            ORDER BY id DESC LIMIT 1
-          `);
-          const leadHit = (leadRows as any).rows?.[0];
-          if (leadHit && (leadHit.do_not_call || leadHit.do_not_text)) {
-            return res.status(403).json({ error: "This lead is marked Do Not Contact and cannot be texted.", code: "DNC_BLOCKED" });
-          }
-          const contactRows: any = await db.execute(sql`
-            SELECT id, do_not_call, do_not_text FROM contacts
-            WHERE regexp_replace(COALESCE(phone, ''), '\\D', '', 'g') LIKE ${like}
-            ORDER BY id DESC LIMIT 1
-          `);
-          const contactHit = (contactRows as any).rows?.[0];
-          if (contactHit && (contactHit.do_not_call || contactHit.do_not_text)) {
-            return res.status(403).json({ error: "This contact is marked Do Not Contact and cannot be texted.", code: "DNC_BLOCKED" });
-          }
+      // Additional belt: a specifically-addressed buyer marked DNC blocks
+      // even if their stored number differs from the destination.
+      if (buyerId) {
+        const dncBuyer = await storage.getBuyerById(buyerId).catch(() => null);
+        if (dncBuyer?.doNotCall) {
+          return res.status(403).json({ error: "Buyer is marked do-not-call", code: "DNC_BLOCKED" });
         }
-      } catch (e) {
-        console.error("Lead/contact DNC check failed (non-blocking):", e);
       }
 
       // ── Media attachments: MMS when carrier-safe, secure-link otherwise ──
@@ -9584,66 +9604,44 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
         return res.status(400).json({ error: "Invalid E.164 destination number", code: "INVALID_TO" });
       }
 
-      // Resolve the lead this call is about (best-effort DB lookup) so we can
-      // enforce do-not-call at dispatch and persist lead_id on the call log.
+      // Suppression gate (P0 slice 5): by DESTINATION NUMBER, fail
+      // closed. Supplying any lead ID no longer skips the number-based
+      // lookup (audit R1-06), and buyer DNC is checked too.
+      const suppression = await checkPhoneContactable(String(toNumber), "call");
+      if (!suppression.allowed) {
+        return res.status(suppression.status).json({
+          error: suppression.message,
+          code: suppression.code === "DNC_BLOCKED" ? "DO_NOT_CALL" : suppression.code,
+        });
+      }
+      // Resolve the lead this call is about for call-log attribution only
+      // (never for the DNC decision above).
       const metaLeadIdRaw = (metadata as any)?.leadId ? Number((metadata as any).leadId) : null;
       let effectiveLeadId: number | null =
         metaLeadIdRaw && Number.isFinite(metaLeadIdRaw) && metaLeadIdRaw > 0 ? metaLeadIdRaw : null;
-      let dncBlocked = false;
-      try {
-        if (effectiveLeadId) {
-          const lead = await storage.getLeadById(effectiveLeadId);
-          if (lead?.doNotCall) dncBlocked = true;
-        } else {
-          const digits = String(toNumber).replace(/\D/g, "");
-          const last10 = digits.slice(-10);
-          if (last10.length >= 7) {
-            const rows: any = await db.execute(sql`
-              SELECT id, do_not_call FROM leads
-              WHERE regexp_replace(COALESCE(owner_phone, ''), '\\D', '', 'g') LIKE ${`%${last10}`}
-              ORDER BY id DESC LIMIT 1
-            `);
-            const row = (rows as any).rows?.[0];
-            if (row?.id) {
-              effectiveLeadId = Number(row.id);
-              if (row.do_not_call) dncBlocked = true;
-            }
-          }
+      if (effectiveLeadId) {
+        const lead = await storage.getLeadById(effectiveLeadId).catch(() => null);
+        if (lead?.doNotCall) {
+          return res.status(403).json({
+            error: "This lead is marked Do Not Call and cannot be dialed.",
+            code: "DO_NOT_CALL",
+            leadId: effectiveLeadId,
+          });
         }
-      } catch (e) {
-        // Non-blocking: if the DB is unavailable, do not silently block dialing.
-        console.error("Dispatch lead lookup failed (non-blocking):", e);
-      }
-      if (dncBlocked) {
-        return res.status(403).json({
-          error: "This lead is marked Do Not Call and cannot be dialed.",
-          code: "DO_NOT_CALL",
-          leadId: effectiveLeadId,
-        });
-      }
-      // Item 2 (2026-09-16 audit): a contact record flagged DNC blocks calls
-      // to that number too — DNC must hold wherever the phone number appears.
-      if (!dncBlocked) {
+      } else {
         try {
           const digits = String(toNumber).replace(/\D/g, "");
           const last10 = digits.slice(-10);
           if (last10.length >= 7) {
-            const contactRows: any = await db.execute(sql`
-              SELECT id FROM contacts
-              WHERE do_not_call = true
-                AND regexp_replace(COALESCE(phone, ''), '\\D', '', 'g') LIKE ${`%${last10}`}
+            const rows: any = await db.execute(sql`
+              SELECT id FROM leads
+              WHERE regexp_replace(COALESCE(owner_phone, ''), '\\D', '', 'g') LIKE ${`%${last10}`}
               ORDER BY id DESC LIMIT 1
             `);
-            if ((contactRows as any).rows?.[0]) {
-              return res.status(403).json({
-                error: "This contact is marked Do Not Call and cannot be dialed.",
-                code: "DO_NOT_CALL",
-              });
-            }
+            const row = (rows as any).rows?.[0];
+            if (row?.id) effectiveLeadId = Number(row.id);
           }
-        } catch (e) {
-          console.error("Dispatch contact DNC lookup failed (non-blocking):", e);
-        }
+        } catch { /* attribution only; suppression already enforced */ }
       }
 
       // Reject a second simultaneous outbound call for the same user.
@@ -9850,38 +9848,64 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
       if (action !== "start" && action !== "stop") {
         return res.status(400).json({ error: "action must be 'start' or 'stop'", code: "INVALID_ACTION" });
       }
-      const aiConfig = await getAiAssistantConfig();
-      if (!aiConfig.enabled) {
-        return res.status(403).json({ error: "AI assistant is not enabled. Enable it in Settings → System (AI Assistant).", code: "AI_ASSISTANT_DISABLED" });
-      }
-      if (action === "start") {
-        const assistantId = String(req.body?.assistantId || aiConfig.assistantId || "").trim();
-        if (!assistantId) {
-          return res.status(400).json({ error: "assistantId is required (or set TELNYX_AI_ASSISTANT_ID)", code: "MISSING_ASSISTANT_ID" });
-        }
+      // Stop is ALWAYS allowed — disabling AI must never trap a running
+      // assistant on a live call (audit R1-09).
+      if (action === "stop") {
         try {
-          await telnyx.startAiAssistant(callControlId, assistantId);
+          await telnyx.stopAiAssistant(callControlId);
         } catch (error: any) {
           if (error instanceof TelnyxConfigError) {
             return res.status(503).json({ error: `Telnyx not configured: ${error.missingEnv.join(", ")}`, code: "TELNYX_NOT_CONFIGURED" });
           }
-          return res.status(error?.status || 502).json({ error: error?.message || "AI assistant start failed", code: error?.code || "AI_ASSISTANT_START_ERROR" });
+          return res.status(error?.status || 502).json({ error: error?.message || "AI assistant stop failed", code: error?.code || "AI_ASSISTANT_STOP_ERROR" });
         }
-        return res.json({ ok: true, action, callControlId, assistantId });
+        return res.json({ ok: true, action, callControlId });
+      }
+      const aiConfig = await getAiAssistantConfig();
+      if (!aiConfig.enabled) {
+        return res.status(403).json({ error: "AI assistant is not enabled. Enable it in Settings → System (AI Assistant).", code: "AI_ASSISTANT_DISABLED" });
+      }
+      // Only the configured assistant may speak — no arbitrary assistantId.
+      const requestedAssistantId = String(req.body?.assistantId || "").trim();
+      const assistantId = String(aiConfig.assistantId || "").trim();
+      if (!assistantId) {
+        return res.status(400).json({ error: "assistantId is required (or set TELNYX_AI_ASSISTANT_ID)", code: "MISSING_ASSISTANT_ID" });
+      }
+      if (requestedAssistantId && requestedAssistantId !== assistantId) {
+        return res.status(403).json({ error: "Only the configured AI assistant may be started", code: "ASSISTANT_NOT_CONFIGURED" });
+      }
+      // Auto-respond respects suppression (P0 slice 5): resolve the called
+      // number from the call log / session leg; unknown number = fail closed.
+      let calledNumber = "";
+      try {
+        const log: any = await storage.getCallLogByCallControlId(callControlId).catch(() => null);
+        calledNumber = String(log?.number || "").trim();
+        if (!calledNumber) {
+          const session: any = await (storage as any).getCallSessionByLegCallControlId?.(callControlId).catch(() => null);
+          calledNumber = String(session?.leadPhoneE164 || "").trim();
+        }
+      } catch { calledNumber = ""; }
+      if (!calledNumber) {
+        return res.status(403).json({ error: "Cannot verify the called number for suppression — AI start blocked (fail closed)", code: "SUPPRESSION_CHECK_FAILED" });
+      }
+      const suppression = await checkPhoneContactable(calledNumber, "call");
+      if (!suppression.allowed) {
+        return res.status(suppression.status).json({ error: suppression.message, code: suppression.code });
       }
       try {
-        await telnyx.stopAiAssistant(callControlId);
+        await telnyx.startAiAssistant(callControlId, assistantId);
       } catch (error: any) {
         if (error instanceof TelnyxConfigError) {
           return res.status(503).json({ error: `Telnyx not configured: ${error.missingEnv.join(", ")}`, code: "TELNYX_NOT_CONFIGURED" });
         }
-        return res.status(error?.status || 502).json({ error: error?.message || "AI assistant stop failed", code: error?.code || "AI_ASSISTANT_STOP_ERROR" });
+        return res.status(error?.status || 502).json({ error: error?.message || "AI assistant start failed", code: error?.code || "AI_ASSISTANT_START_ERROR" });
       }
-      res.json({ ok: true, action, callControlId });
+      return res.json({ ok: true, action, callControlId, assistantId });
     } catch (error: any) {
       res.status(500).json({ error: error?.message || "Internal error", code: "INTERNAL_ERROR" });
     }
-  });  // ── Inbound Call Accept / Decline ────────────────────────────────────  // ── Admin Call Audit ─────────────────────────────────────────────────
+  });
+  // ── Inbound Call Accept / Decline ────────────────────────────────────  // ── Admin Call Audit ─────────────────────────────────────────────────
   reg("get", "/api/telephony/admin/calls"); app.get("/api/telephony/admin/calls", async (req, res) => {
     try {
       const user = await requireAuth(req, res);
@@ -12389,12 +12413,12 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
         }))
         .filter((a: any) => a.actionType);
       await storage.replaceAutomationActions(ctx.teamId, automation.id, actions);
-      const out = {
+      const out = redactSecretsDeep({
         automation,
         triggers: await storage.getAutomationTriggers(automation.id),
         condition: await storage.getAutomationCondition(automation.id),
         actions: await storage.getAutomationActions(automation.id),
-      };
+      });
       try {
         await writeAuditEvent({
           teamId: ctx.teamId,
@@ -12422,12 +12446,12 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
       const id = parseInt(req.params.id, 10);
       const automation = await storage.getAutomationById(id);
       if (!automation || automation.teamId !== ctx.teamId) return res.status(404).json({ message: "Not found" });
-      res.json({
+      res.json(redactSecretsDeep({
         automation,
         triggers: await storage.getAutomationTriggers(id),
         condition: await storage.getAutomationCondition(id),
         actions: await storage.getAutomationActions(id),
-      });
+      }));
     } catch (error: any) {
       res.status(500).json({ message: error.message });
     }
@@ -12465,14 +12489,17 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
             sortOrder: typeof a?.sortOrder === "number" ? a.sortOrder : idx,
           }))
           .filter((a: any) => a.actionType);
-        await storage.replaceAutomationActions(ctx.teamId, id, actions);
+        // Reads are redacted; a "[redacted]"/blank secret on edit means
+        // "keep the stored one", never wipe it (P0 slice 5).
+        const existingActions = await storage.getAutomationActions(id).catch(() => []);
+        await storage.replaceAutomationActions(ctx.teamId, id, preserveRedactedSecrets(actions, existingActions as any));
       }
-      const out = {
+      const out = redactSecretsDeep({
         automation: updated,
         triggers: await storage.getAutomationTriggers(id),
         condition: await storage.getAutomationCondition(id),
         actions: await storage.getAutomationActions(id),
-      };
+      });
       try {
         await writeAuditEvent({
           teamId: ctx.teamId,
@@ -12480,7 +12507,7 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
           entityType: "automation",
           entityId: id,
           action: "automation_updated",
-          before,
+          before: redactSecretsDeep(before),
           after: out,
           kind: "update",
           ip: req.ip,
@@ -12508,7 +12535,7 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
           entityType: "automation",
           entityId: id,
           action: "automation_deleted",
-          before,
+          before: redactSecretsDeep(before),
           after: null,
           kind: "delete",
           ip: req.ip,
@@ -12530,7 +12557,7 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
       if (!automation || automation.teamId !== ctx.teamId) return res.status(404).json({ message: "Not found" });
       const { limit, offset } = parseLimitOffset(req.query);
       const items = await storage.listAutomationRuns(ctx.teamId, id, limit, offset);
-      res.json(items);
+      res.json(redactSecretsDeep(items));
     } catch (error: any) {
       res.status(500).json({ message: error.message });
     }

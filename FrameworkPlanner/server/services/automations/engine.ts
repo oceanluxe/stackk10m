@@ -3,6 +3,10 @@ import { storage } from "../../storage.js";
 import { createTask } from "../tasks/task-service.js";
 import { sendResendEmail } from "../messaging/resend.js";
 import { telnyx } from "../telecom/telnyx-client.js";
+import {
+  checkEmailContactable, checkPhoneContactable, minimizeEventForStorage,
+  quietHoursDecision, redactSecretsDeep, withUnsubscribeFooter,
+} from "../../outreach-safety.js";
 
 type AutomationEvent = {
   eventType: string;
@@ -174,8 +178,16 @@ async function executeAction(event: AutomationEvent, automationName: string, act
         const u = await storage.getUserById(toUserId);
         const email = String((u as any)?.email || "").trim();
         if (email) {
-          const sent = await sendResendEmail({ to: email, subject: title, text: description || "" });
-          delivery.email = { ok: true, id: sent.id };
+          // Automation email respects unsubscribe suppression and carries a
+          // signed unsubscribe footer (P0 slice 5); fail closed.
+          const decision = await checkEmailContactable(email);
+          if (!decision.allowed) {
+            delivery.email = { ok: false, skipped: true, error: decision.message, code: decision.code };
+          } else {
+            const footered = withUnsubscribeFooter({ to: email, text: description || "" });
+            const sent = await sendResendEmail({ to: email, subject: title, text: footered.text, html: footered.html, headers: footered.headers });
+            delivery.email = { ok: true, id: sent.id };
+          }
         } else {
           delivery.email = { ok: false, skipped: true, error: "Missing email" };
         }
@@ -189,8 +201,15 @@ async function executeAction(event: AutomationEvent, automationName: string, act
         const u = await storage.getUserById(toUserId);
         const phone = String((u as any)?.phone || "").trim();
         if (phone) {
-          const sent = await telnyx.sendSms({ to: phone, body: [title, description].filter(Boolean).join("\n") });
-          delivery.sms = { ok: true, sid: sent.messageId };
+          // Automated SMS: suppression + quiet-hours gates, fail closed.
+          const suppression = await checkPhoneContactable(phone, "sms");
+          const quiet = suppression.allowed ? quietHoursDecision({}) : suppression;
+          if (!quiet.allowed) {
+            delivery.sms = { ok: false, skipped: true, error: quiet.message, code: quiet.code };
+          } else {
+            const sent = await telnyx.sendSms({ to: phone, body: [title, description].filter(Boolean).join("\n") });
+            delivery.sms = { ok: true, sid: sent.messageId };
+          }
         } else {
           delivery.sms = { ok: false, skipped: true, error: "Missing phone" };
         }
@@ -300,7 +319,7 @@ export async function dispatchAutomationEvent(input: Omit<AutomationEvent, "occu
       teamId: event.teamId,
       automationId: (automation as any).id,
       eventType: event.eventType,
-      eventJson: JSON.stringify(event),
+      eventJson: JSON.stringify(minimizeEventForStorage(event)),
       status: "running",
       error: null,
       deliveryId: null,
@@ -384,7 +403,7 @@ export async function dryRunAutomation(
     if (actionType === "webhook.post" && !cfg.url) { wouldRun = false; reason = "Missing webhook URL"; }
     if ((actionType === "tag.add" || actionType === "tag.remove") && !cfg.tag) { wouldRun = false; reason = "Missing tag name"; }
     if (actionType === "stage.change" && !cfg.stage) { wouldRun = false; reason = "Missing target stage"; }
-    actionResults.push({ actionType, wouldRun, reason, config: cfg });
+    actionResults.push({ actionType, wouldRun, reason, config: redactSecretsDeep(cfg) });
   }
   return { matched, actions: actionResults, conditions: conditionResults };
 }

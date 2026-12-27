@@ -273,6 +273,8 @@ export interface IStorage {
   createRvmAudioAsset(input: InsertRvmAudioAsset): Promise<RvmAudioAsset>;
   deleteRvmAudioAsset(id: number): Promise<void>;
   getRvmCampaigns(userId: number): Promise<RvmCampaign[]>;
+  getRvmCampaignById(id: number): Promise<RvmCampaign | undefined>;
+  countRvmDropsTodayForUser(userId: number): Promise<number>;
   createRvmCampaign(input: InsertRvmCampaign): Promise<RvmCampaign>;
   updateRvmCampaign(id: number, patch: Partial<InsertRvmCampaign>): Promise<RvmCampaign>;
   deleteRvmCampaign(id: number): Promise<void>;
@@ -1606,6 +1608,22 @@ export class DatabaseStorage implements IStorage {
 
   async getRvmCampaigns(userId: number): Promise<RvmCampaign[]> {
     return db.select().from(rvmCampaigns).where(eq(rvmCampaigns.userId, userId)).orderBy(desc(rvmCampaigns.createdAt));
+  }
+
+  async getRvmCampaignById(id: number): Promise<RvmCampaign | undefined> {
+    const rows = await db.select().from(rvmCampaigns).where(eq(rvmCampaigns.id, id)).limit(1);
+    return rows[0];
+  }
+
+  async countRvmDropsTodayForUser(userId: number): Promise<number> {
+    const res: any = await db.execute(sql`
+      SELECT COUNT(*)::int AS cnt
+      FROM rvm_drops d
+      JOIN rvm_campaigns c ON c.id = d.campaign_id
+      WHERE c.user_id = ${userId}
+        AND d.requested_at >= date_trunc('day', NOW())
+    `);
+    return Number((res as any).rows?.[0]?.cnt || 0);
   }
 
   async createRvmCampaign(input: InsertRvmCampaign): Promise<RvmCampaign> {

@@ -4,6 +4,7 @@ export type SendEmailInput = {
   text?: string | null;
   html?: string | null;
   from?: string | null;
+  headers?: Record<string, string>;
 };
 
 function requireEnv(name: string) {
@@ -35,6 +36,7 @@ export async function sendResendEmail(input: SendEmailInput): Promise<{ id: stri
       subject,
       text: input.text || undefined,
       html: input.html || undefined,
+      headers: input.headers || undefined,
     }),
   });
 
