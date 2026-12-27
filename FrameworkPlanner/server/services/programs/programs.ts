@@ -54,3 +54,18 @@ export async function wizardImport(input: { programSlug: string; csv: string; dr
   return { programSlug: input.programSlug, dryRun: Boolean(input.dryRun), total: parsed.total,
     accepted: parsed.accepted.length, inserted, rejected: errors.length, errors };
 }
+
+/** Program memberships for a user (program_members). Empty = no explicit
+ *  memberships recorded (seed-catalog legacy); callers decide policy. */
+export async function listUserProgramMemberships(userId: number): Promise<string[]> {
+  try {
+    const res: any = await db.execute(sql`SELECT program_slug FROM program_members WHERE user_id = ${userId}`);
+    return (res?.rows || []).map((r: any) => String(r.program_slug)).filter(Boolean);
+  } catch { return []; }
+}
+export async function programHasMembers(slug: string): Promise<boolean> {
+  try {
+    const res: any = await db.execute(sql`SELECT 1 FROM program_members WHERE program_slug = ${slug} LIMIT 1`);
+    return (res?.rows || []).length > 0;
+  } catch { return false; }
+}

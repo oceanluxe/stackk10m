@@ -1374,6 +1374,8 @@ export async function processExportJob(exportId: number, limits: JobRunLimits = 
         if (value instanceof Date) return value.toISOString();
         if (Array.isArray(value)) return value.join(", ");
         if (typeof value === "boolean") return value ? "true" : "false";
+        // CSV/XLSX formula injection: neutralize leading = + - @ cells.
+        if (typeof value === "string" && /^[=+\-@\t\r]/.test(value)) return `'${value}`;
         return value;
       };
       const records = rows.map((r) => {

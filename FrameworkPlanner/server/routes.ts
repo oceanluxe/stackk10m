@@ -129,7 +129,7 @@ import { queueMailer, mailerSteps } from "./services/mailer/mailer.js";
 import { generateOfferLetterPdf } from "./services/mailer/offer-letter.js";
 import { createMailerEnrollment, getMailerEnrollment, getMailerPdfBase64, listMailerEnrollments, markMailerEnrollment } from "./services/mailer/mailer-store.js";
 import { resolveTenant, saveTenantConfig } from "./services/tenant/tenant-store.js";
-import { listPrograms, getProgram, saveProgram, cloneProgram, wizardImport } from "./services/programs/programs.js";
+import { listPrograms, getProgram, saveProgram, cloneProgram, wizardImport, listUserProgramMemberships, programHasMembers } from "./services/programs/programs.js";
 import { opportunityAssetToLegacyShape, universalOpportunitiesEnabled, validateAssetInput, validateOpportunityInput } from "../shared/opportunity-asset.js";
 import { applyBackfillPlan, createAsset, createUniversalOpportunity, getUniversalOpportunity, listAssets, listUniversalOpportunities, planBackfillFromDb, updateAsset, updateUniversalOpportunity } from "./services/opportunities/universal-store.js";
 import { partnerToLegacyBuyerShape, scoreWholesalePartnerMatches, universalPartnersEnabled, validatePartnerInput } from "../shared/partner.js";
@@ -524,20 +524,25 @@ async function requireProgramBuilder(req: any, res: any) {
   }
   return { user, membership, teamId };
 }
-// Phase A: resolve ?program= scope. "all" = internal-only garden view;
-// external tenants get 403, never an aggregate. Absent = unscoped (legacy).
-async function resolveProgramScope(req:any, res:any, user:any): Promise<{program:string|null;garden:boolean;tier:string}|null> {
+// Program scope = authorization (P0 slice 2). Omission resolves to the
+// caller's own program (first membership, else default) — never all rows.
+// Garden (all) is internal-tier only. Explicit slug requires membership
+// when memberships exist for the caller or the program.
+async function resolveProgramScope(req:any, res:any, user:any): Promise<{program:string;garden:boolean;tier:string}|null> {
   const raw = typeof req.query?.program === "string" ? req.query.program.trim() : "";
   const teamId = await getOrInitActiveTeamId(req, user.id);
   const { config } = await resolveTenant(teamId);
-  if (isGardenScope(raw)) {
-    if (!canUseGardenView(config.tier)) {
-      res.status(403).json({ code:"GARDEN_INTERNAL_ONLY", message:"All-programs view is internal only" });
-      return null;
-    }
-    return { program: ALL_PROGRAMS, garden:true, tier:config.tier };
+  const memberships = await listUserProgramMemberships(user.id);
+  const decision = decideProgramScope({
+    requested: raw, tier: config.tier, userMemberships: memberships,
+    programHasMembers: raw && raw !== "all" ? await programHasMembers(raw) : false,
+    isAdmin: isStrictAdminUser(user),
+  });
+  if (!decision.ok) {
+    res.status(decision.status).json({ code: decision.code, message: decision.message });
+    return null;
   }
-  return { program: raw || null, garden:false, tier:config.tier };
+  return { program: decision.program, garden: decision.garden, tier: config.tier };
 }
 async function requireProgramModule(req:any, res:any, user:any, module:any): Promise<boolean> {
   const raw = typeof req.query?.program === "string" ? req.query.program.trim()
@@ -921,9 +926,9 @@ export async function registerRoutes(
   // skip-trace APIs; internal tenants get everything. Unauthenticated requests
   // fall through to each route's own auth. Webhooks are not tier-gated.
   app.use("/api", async (req, res, next) => {
+    const feature = tenantFeatureForApiPath(String(req.originalUrl || req.url || ""));
+    if (!feature) return next();
     try {
-      const feature = tenantFeatureForApiPath(String(req.originalUrl || req.url || ""));
-      if (!feature) return next();
       const userId = typeof req.session?.userId === "number" ? req.session.userId : null;
       if (!userId) return next();
       const teamId = await getOrInitActiveTeamId(req, userId);
@@ -934,7 +939,48 @@ export async function registerRoutes(
         message: `${FEATURE_LABELS[feature] || feature} is not included in the ${config.tier} plan.`,
         action: "This feature is internal-only. Contact support about plan options.",
       });
-    } catch { return next(); }
+    } catch {
+      // Fail closed: a tier lookup failure never grants internal features.
+      return res.status(403).json({ code: "FEATURE_NOT_IN_TIER", feature, message: "Plan check unavailable" });
+    }
+  });
+  // Core-record isolation (P0 slice 2): leads/properties/opportunities/
+  // buyers/contacts/contracts require an active team; by-id access is
+  // owner-scoped for regular members (managers/admins work the team pool).
+  // A login with no team (bare signup) reaches none of the core tables.
+  app.use("/api", async (req, res, next) => {
+    try {
+      const path = String(req.path || "");
+      const m = /^\/(leads|properties|opportunities|buyers|contacts|contracts)(?:\/(\d+))?(?:\/|$)/.exec(path);
+      if (!m) return next();
+      const userId = typeof req.session?.userId === "number" ? req.session.userId : null;
+      if (!userId) return next(); // handler returns 401
+      const user = await storage.getUserByIdWithoutProfilePicture(userId);
+      if (!user || user.isActive === false) return res.status(401).json({ message: "Unauthorized" });
+      if (isStrictAdminUser(user)) return next();
+      let teamId: number | null = null;
+      try { teamId = await getOrInitActiveTeamId(req, user.id); } catch { teamId = null; }
+      if (!teamId) return res.status(403).json({ code: "NO_TEAM", message: "Join a team to access CRM records" });
+      const recordId = m[2] ? parseInt(m[2], 10) : null;
+      if (recordId && !isManagerOrAdminUser(user)) {
+        const entity = m[1];
+        let ownerId: number | null | undefined = undefined;
+        let found = true;
+        if (entity === "leads") { const r: any = await storage.getLeadById(recordId); found = !!r; ownerId = r?.assignedTo; }
+        else if (entity === "properties" || entity === "opportunities") { const r: any = await storage.getPropertyById(recordId); found = !!r; ownerId = r?.assignedTo; }
+        else if (entity === "contracts") { const r: any = await storage.getContractById(recordId); found = !!r; ownerId = r?.ownerUserId; }
+        if (found && ownerId !== undefined) {
+          const { config } = await resolveTenant(teamId);
+          if (!canAccessCoreRecord({ user, hasTeam: true, tier: config.tier, ownerId })) {
+            return res.status(403).json({ code: "RECORD_FORBIDDEN", message: "This record belongs to another team member" });
+          }
+        }
+      }
+      return next();
+    } catch (error: any) {
+      if (isDbConnectivityError(error)) return res.status(503).json({ message: "Database is unavailable" });
+      return next();
+    }
   });
   reg("get", "/api/crm/fields"); app.get("/api/crm/fields", async (req, res) => {
     const user = await requireAuth(req, res);
@@ -1032,7 +1078,7 @@ export async function registerRoutes(
       .where(eq(crmImportJobs.createdBy, user.id))
       .orderBy(desc(crmImportJobs.updatedAt))
       .limit(20);
-    return res.json({ jobs: rows });
+    return res.json({ jobs: rows.map((r: any) => { const { contentBase64, tokenHash, ...safe } = r; return safe; }) });
   });
   reg("get", "/api/crm/import/jobs/:id"); app.get("/api/crm/import/jobs/:id", async (req, res) => {
     const user = await requireAuth(req, res);
@@ -1074,7 +1120,16 @@ export async function registerRoutes(
     }
     const format = String(req.body.format || "csv");
     if (format !== "csv" && format !== "xlsx") return res.status(400).json({ message: "Invalid format" });
-    const filters = req.body.filters || {};
+    let filters = req.body.filters || {};
+    const pin = exportAssignedToPin(user);
+    if (pin !== null) {
+      // Regular members export only rows assigned to them; buyer/contact
+      // tables have no owner column, so those exports are manager/admin.
+      if (entityType === "buyer" || entityType === "contact") {
+        return res.status(403).json({ message: "Buyer/contact export requires a manager or admin" });
+      }
+      filters = { ...filters, assignedTo: pin, ids: undefined };
+    }
     const columns = Array.isArray(req.body.columns) ? req.body.columns : [];
     const { job, token } = await createExportJob({
       entityType: entityType as any,
@@ -1133,7 +1188,8 @@ export async function registerRoutes(
     const job = await getExportJob(exportId);
     if (!job) return res.status(404).json({ message: "Not found" });
     if (job.createdBy !== user.id) return res.status(403).json({ message: "Forbidden" });
-    return res.json({ job });
+    const { contentBase64, tokenHash, ...safeJob } = job as any;
+    return res.json({ job: safeJob });
   });
   reg("post", "/api/crm/export/jobs/:id/renew-download"); app.post("/api/crm/export/jobs/:id/renew-download", async (req, res) => {
     const user = await requireAuth(req, res);
@@ -5911,6 +5967,12 @@ export async function registerRoutes(
         const checked = validateBranding(req.body.branding || {});
         if (!checked.ok) return res.status(422).json({ message: checked.error });
         branding = checked.branding;
+      }
+      if (tier !== undefined) {
+        const current = await resolveTenant(ctx.teamId);
+        if (!canChangeTenantTier(ctx.user, current.config.tier, tier)) {
+          return res.status(403).json({ code: "TIER_CHANGE_FORBIDDEN", message: "Plan tier can only be changed by a platform super-admin" });
+        }
       }
       const resolved = await saveTenantConfig({ teamId: ctx.teamId, updatedBy: ctx.user.id, tier, branding });
       res.json({ teamId: ctx.teamId, source: resolved.source, ...resolved.config,
