@@ -144,10 +144,17 @@ function Router() {
         </Suspense>
       )} />
 
-      {/* Public E-Sign Route (no auth, token-authenticated) */}
+      {/* Public E-Sign Routes (no auth, token-authenticated).
+          /sign/signer/:token = multi-signer contracts (Slice 1);
+          /sign/:token = single-signer envelopes. */}
+      <Route path="/sign/signer/:token" component={() => (
+        <Suspense fallback={<div className="flex items-center justify-center min-h-screen"><LogoLoader size={72} /></div>}>
+          <SignContractPage kind="signer" />
+        </Suspense>
+      )} />
       <Route path="/sign/:token" component={() => (
         <Suspense fallback={<div className="flex items-center justify-center min-h-screen"><LogoLoader size={72} /></div>}>
-          <SignContractPage />
+          <SignContractPage kind="envelope" />
         </Suspense>
       )} />
 

@@ -61,13 +61,25 @@ export default function ContractDetail() {
       const res = await fetch(`/api/contracts/${contractId}/send`, { method: "POST", credentials: "include" });
       if (!res.ok) {
         const text = await res.text().catch(() => "");
-        throw new Error(text || `Failed to send (${res.status})`);
+        let msg = text;
+        try { msg = JSON.parse(text)?.message || text; } catch {}
+        throw new Error(msg || `Failed to send (${res.status})`);
       }
       return res.json();
     },
-    onSuccess: () => {
-      toast({ title: "Contract sent for signature" });
+    onSuccess: (result: any) => {
+      const failed = (result?.signerResults || []).filter((r: any) => !r.emailSent);
+      if (failed.length > 0) {
+        toast({
+          title: "Contract sent, but some emails failed",
+          description: failed.map((r: any) => `${r.email || `signer ${r.signerId}`}: ${r.emailError || "delivery failed"}`).join("; "),
+          variant: "destructive",
+        });
+      } else {
+        toast({ title: "Contract sent for signature" });
+      }
       queryClient.invalidateQueries({ queryKey: [`/api/contracts/${contractId}`] });
+      queryClient.invalidateQueries({ queryKey: [`/api/contracts/${contractId}/signers`] });
       setSendOpen(false);
     },
     onError: (e: any) => toast({ title: e?.message || "Failed to send", variant: "destructive" }),
@@ -165,16 +177,42 @@ export default function ContractDetail() {
     onError: (e: any) => toast({ title: e?.message || "Failed to upload", variant: "destructive" }),
   });
 
-  const copySigningLink = async (signer: any) => {
-    if (!signer.tokenHash) return;
-    const url = `${window.location.origin}/api/sign/signers/${signer.tokenHash}`;
-    try {
-      await navigator.clipboard.writeText(url);
-      toast({ title: "Signing link copied" });
-    } catch {
-      toast({ title: "Copy failed", variant: "destructive" });
-    }
-  };
+  // E-sign Slice 1: raw signing tokens are unrecoverable by design (only a
+  // hash is stored), so there is no link to copy — Resend re-mints a fresh
+  // link (killing the old one) and re-emails it. If email delivery fails,
+  // the fresh link is copied to the clipboard as the fallback.
+  const resendMutation = useMutation({
+    mutationFn: async (signer: any) => {
+      const res = await fetch(`/api/contracts/${contractId}/signers/${signer.id}/resend`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "include",
+        body: JSON.stringify({}),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error((json as any).message || `Failed to resend (${res.status})`);
+      return json;
+    },
+    onSuccess: async (result: any) => {
+      if (result.emailSent) {
+        toast({ title: "Signing email resent", description: `Fresh link sent to ${result.email}. The previous link no longer works.` });
+      } else {
+        try {
+          await navigator.clipboard.writeText(result.signingUrl);
+          toast({
+            title: "Email failed — fresh link copied",
+            description: `${result.emailError || "Email delivery failed"}. Paste the copied link to the signer yourself.`,
+            variant: "destructive",
+          });
+        } catch {
+          toast({ title: "Email failed", description: result.emailError || "Email delivery failed", variant: "destructive" });
+        }
+      }
+      queryClient.invalidateQueries({ queryKey: [`/api/contracts/${contractId}/signers`] });
+      queryClient.invalidateQueries({ queryKey: [`/api/contracts/${contractId}`] });
+    },
+    onError: (e: any) => toast({ title: e?.message || "Failed to resend", variant: "destructive" }),
+  });
 
   if (isLoading) {
     return (
@@ -331,10 +369,15 @@ export default function ContractDetail() {
                             </div>
                           </div>
                           <div className="flex items-center gap-2">
-                            <Badge variant="outline" className="capitalize">{signer.status}</Badge>
-                            {signer.tokenHash && (
-                              <Button variant="outline" size="sm" onClick={() => copySigningLink(signer)}>
-                                Copy Link
+                            <Badge variant="outline" className="capitalize">{String(signer.status).replace(/_/g, " ")}</Badge>
+                            {!["signed", "declined"].includes(String(signer.status)) && (
+                              <Button
+                                variant="outline"
+                                size="sm"
+                                onClick={() => resendMutation.mutate(signer)}
+                                disabled={resendMutation.isPending}
+                              >
+                                <Send className="w-3 h-3 mr-1" /> Resend
                               </Button>
                             )}
                           </div>

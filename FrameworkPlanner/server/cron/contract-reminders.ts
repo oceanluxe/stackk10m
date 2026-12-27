@@ -1,5 +1,6 @@
 import { storage } from "../storage.js";
 import { sendContractReminderEmail } from "../services/contracts/email.js";
+import { mintSignerToken, signerSigningUrl } from "../services/esign/signer-flow.js";
 
 const REMINDER_HOURS = [24, 72, 168];
 const REMINDER_LIMIT = 50;
@@ -35,11 +36,18 @@ export async function runContractReminders() {
 
         if (sinceSent >= nextReminderHours && (sinceLastReminder >= nextReminderHours || reminderCount === 0)) {
           try {
-            const signingUrl = `${process.env.APP_URL || "http://localhost:3000"}/api/sign/signers/${signer.tokenHash}`;
+            // E-sign Slice 1: raw tokens are unrecoverable by design (only
+            // sha256(token) is stored), so a reminder re-mints and rotates
+            // the hash — the previous link stops working, the reminder link
+            // is the live one. It points at the public signer PAGE, not the
+            // /api/sign/signers JSON endpoint the old cron emailed.
+            const { token, tokenHash } = mintSignerToken();
+            await storage.updateContractSigner(signer.id, { tokenHash } as any);
+            const signingUrl = signerSigningUrl(process.env.APP_URL || "http://localhost:3000", token);
             await sendContractReminderEmail({
               to: signer.email,
               signerName: signer.name,
-              contractTitle: contract.notes || `Contract #${contract.id}`,
+              contractTitle: contract.title || contract.notes || `Contract #${contract.id}`,
               signingUrl,
               expiresAt: signer.expiresAt ? new Date(signer.expiresAt).toISOString() : undefined,
             });

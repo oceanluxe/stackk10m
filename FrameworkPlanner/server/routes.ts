@@ -140,7 +140,12 @@ import { partnerToLegacyBuyerShape, scoreWholesalePartnerMatches, universalPartn
 import { applyPartnerBackfillPlan, createPartner, getPartner, listPartners, listWholesaleCashBuyerPartners, planPartnerBackfillFromDb, updatePartner } from "./services/partners/partner-store.js";
 import { SEED_PROGRAMS, WIZARD_STEPS, PROGRAM_BUILD_FORBIDDEN, ALL_PROGRAMS, canBuildPrograms, canUseGardenView, isGardenScope, moduleEnabledForProgram, programFeaturesForTier, scopeByProgram, seedProgram, validateCustomFieldValues, validateProgramConfig } from "../shared/programs.js";
 import { FEATURE_LABELS, INTERNAL_ONLY_FEATURES, activationProgress, setActivationStep, tenantFeatureForApiPath, validateBranding } from "../shared/tenant.js";
-import { sendContractSigningEmail, sendContractReminderEmail } from "./services/contracts/email.js";
+import { sendContractSigningEmail, sendContractReminderEmail, sendContractNoticeEmail } from "./services/contracts/email.js";
+import {
+  CONSENT_TEXT, CONSENT_VERSION, collectNoticeEmails, guardSignerLink, hashSignerToken,
+  mintSignerToken, rollContractStatus, sanitizeSignerForApi,
+  signerLinkExpiry, signerSendErrors, signerSigningUrl,
+} from "./services/esign/signer-flow.js";
 import { startContractReminderWorker } from "./cron/contract-reminders.js";
 import { getPropertyPhotoSignedUrl, getPropertyPhotoContent, uploadPropertyPhoto, propertyPhotoStorageHealth } from "./media/propertyPhotos.js";
 import Stripe from "stripe";
@@ -678,6 +683,153 @@ async function requireAssigneeInActiveTeam(req: any, res: any, user: any, assign
   return true;
 }
 const isFeatureEnabled = createIsFeatureEnabled(storage.getUserFeatureFlag.bind(storage));
+
+// ===== E-sign Slice 1 helpers (Store A multi-signer flow) =====
+// Token/link/status rules live in services/esign/signer-flow.ts (unit-tested);
+// these helpers wire them to storage/email/vault. Raw signer tokens are never
+// persisted or logged — only sha256(token) is stored, matching envelopes.
+function appOrigin(req: any): string {
+  const configured = String(process.env.APP_URL || "").trim().replace(/\/+$/, "");
+  if (configured) return configured;
+  return `${req.protocol}://${req.get("host")}`;
+}
+function contractDisplayTitle(contract: any): string {
+  return contract?.title || contract?.notes || `Contract #${contract?.id}`;
+}
+/** Mint + persist a fresh signer link and email it. Re-minting invalidates
+ *  any previous link for this signer. Returns delivery outcome; the raw
+ *  signingUrl is returned only to the authenticated sender (same precedent
+ *  as envelope send) so a failed email does not strand the deal. */
+async function issueAndEmailSignerLink(input: {
+  req: any; contract: any; signer: any; expiresAt: Date; resetReminderSchedule?: boolean;
+}): Promise<{ signerId: number; email: string | null; emailSent: boolean; emailError: string | null; signingUrl: string; expiresAt: string }> {
+  const { token, tokenHash } = mintSignerToken();
+  await storage.updateContractSigner(input.signer.id, {
+    tokenHash,
+    expiresAt: input.expiresAt,
+    status: input.signer.status === "viewed" ? "viewed" : "sent",
+    sentAt: new Date(),
+    ...(input.resetReminderSchedule ? { reminderCount: 0, lastReminderAt: null } : {}),
+  } as any);
+  const signingUrl = signerSigningUrl(appOrigin(input.req), token);
+  let emailSent = false;
+  let emailError: string | null = null;
+  if (input.signer.email) {
+    try {
+      await sendContractSigningEmail({
+        to: input.signer.email,
+        signerName: input.signer.name,
+        contractTitle: contractDisplayTitle(input.contract),
+        signingUrl,
+        expiresAt: input.expiresAt,
+      });
+      emailSent = true;
+    } catch (e: any) {
+      emailError = String(e?.message || e);
+      console.error(`[Contracts] Failed to send signing email to ${input.signer.email}:`, emailError);
+    }
+  } else {
+    emailError = "Signer has no email address";
+  }
+  return {
+    signerId: input.signer.id,
+    email: input.signer.email || null,
+    emailSent,
+    emailError,
+    signingUrl,
+    expiresAt: input.expiresAt.toISOString(),
+  };
+}
+/** Rendered document text for a contract's generated document, or null when
+ *  no document has been generated yet (signing must not proceed on empty). */
+async function loadContractDocumentText(contract: any): Promise<{ title: string; content: string } | null> {
+  if (!contract?.generatedDocumentId) return null;
+  const doc = await storage.getContractDocumentById(contract.generatedDocumentId);
+  if (!doc) return null;
+  let mergeData: any = {};
+  try { mergeData = (doc as any).mergeData ? JSON.parse(String((doc as any).mergeData)) : {}; } catch { mergeData = {}; }
+  const fallback = (contract as any).mergeDataSnapshot || {};
+  const content = contractPreviewText(mergeTemplate(String((doc as any).content || ""), { ...fallback, ...mergeData }), {});
+  return { title: doc.title, content };
+}
+/** Persist a signed PDF into the document vault (same pattern as wet-ink
+ *  upload-signed). Returns the vault document id, or null when no team can be
+ *  resolved for the contract owner — signing still succeeds, the failure is
+ *  logged and recorded on the contract event, never silently swallowed. */
+async function persistSignedPdfToVault(input: {
+  contract: any; signer: any; signedPdfBase64: string;
+}): Promise<number | null> {
+  try {
+    const ownerUserId = Number((input.contract as any).ownerUserId) || null;
+    const teamId = ownerUserId
+      ? await getOrInitActiveTeamId({ session: {} } as any, ownerUserId)
+      : null;
+    if (!teamId) {
+      console.error(`[Contracts] Signed PDF for contract ${input.contract.id} not vaulted: no team for owner ${ownerUserId}`);
+      return null;
+    }
+    const buf = Buffer.from(input.signedPdfBase64, "base64");
+    const storageKey = makeDocumentStorageKey({
+      teamId,
+      originalName: `signed-contract-${input.contract.id}-signer-${input.signer.id}.pdf`,
+    });
+    await uploadDocumentObject({ storageKey, contentType: "application/pdf", body: buf });
+    const doc = await storage.createDocument({
+      teamId,
+      title: `Signed — ${contractDisplayTitle(input.contract)} (${input.signer.name})`,
+      kind: "signed_contract",
+      mimeType: "application/pdf",
+      sizeBytes: buf.length,
+      storageKey,
+      sha256: sha256Hex(buf),
+      isPrivate: false,
+      createdBy: ownerUserId,
+    } as any);
+    return doc.id;
+  } catch (e: any) {
+    console.error(`[Contracts] Signed PDF vault persist failed for contract ${input.contract.id}:`, e?.message || e);
+    return null;
+  }
+}
+/** Email the parties a signing update (completion / decline / progress).
+ *  Best-effort: failures are logged and returned, never thrown into signing. */
+async function notifyContractParties(input: {
+  contract: any; signers: any[]; summary: string; includeSigners: boolean;
+}): Promise<Array<{ email: string; emailSent: boolean; emailError: string | null }>> {
+  let ownerEmail: string | null = null;
+  let ownerName: string | null = null;
+  const ownerUserId = Number((input.contract as any).ownerUserId) || null;
+  if (ownerUserId) {
+    try {
+      const owner: any = await storage.getUserByIdWithoutProfilePicture(ownerUserId);
+      ownerEmail = owner?.email || null;
+      ownerName = owner?.name || owner?.fullName || null;
+    } catch {}
+  }
+  const recipients = collectNoticeEmails(input.includeSigners ? input.signers : [], [ownerEmail]);
+  const nameByEmail = new Map<string, string>();
+  for (const s of input.signers || []) {
+    if (s?.email) nameByEmail.set(String(s.email).toLowerCase(), s.name || "");
+  }
+  if (ownerEmail && ownerName) nameByEmail.set(ownerEmail.toLowerCase(), ownerName);
+  const results: Array<{ email: string; emailSent: boolean; emailError: string | null }> = [];
+  for (const email of recipients) {
+    try {
+      await sendContractNoticeEmail({
+        to: email,
+        recipientName: nameByEmail.get(email.toLowerCase()) || "",
+        contractTitle: contractDisplayTitle(input.contract),
+        summary: input.summary,
+      });
+      results.push({ email, emailSent: true, emailError: null });
+    } catch (e: any) {
+      const emailError = String(e?.message || e);
+      console.error(`[Contracts] Notice email to ${email} failed:`, emailError);
+      results.push({ email, emailSent: false, emailError });
+    }
+  }
+  return results;
+}
 function isImportExportEntityType(entityType: string) {
   return entityType === "lead" || entityType === "opportunity" || entityType === "contact" || entityType === "buyer";
 }
@@ -10684,48 +10836,135 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
     try {
       const user = await requireAuth(req, res);
       if (!user) return;
-      const contract = await storage.getContractById(parseInt(req.params.id));
+      // E-sign Slice 1: same feature gate as envelopes — the flag now
+      // actually turns e-sign off for both stores.
+      if (!(await isFeatureEnabled(user.id, "esign", isFeatureBypassUser(user)))) return res.status(403).json({ message: "E-sign is not enabled for this account. Ask an administrator to enable the esign feature." });
+      let contract: any = await storage.getContractById(parseInt(req.params.id));
       if (!contract) return res.status(404).json({ message: "Contract not found" });
-      if (contract.status === "sent" || contract.status === "viewed" || contract.status === "partially_signed" || contract.status === "signed" || contract.status === "executed") {
+      if (["sent", "viewed", "partially_signed", "signed", "executed"].includes(String(contract.status))) {
         return res.status(400).json({ message: `Contract already sent or executed` });
       }
-      const updated = await storage.updateContract(contract.id, { status: "sent", sentAt: new Date() } as any);
+      if (["voided", "declined", "expired"].includes(String(contract.status))) {
+        return res.status(400).json({ message: `Cannot send contract from status: ${contract.status}` });
+      }
       const signers = await storage.getContractSignersByContract(contract.id);
-      const signingUrlBase = `${process.env.APP_URL || "http://localhost:3000"}/api/sign/signers/`;
+      const fields = await storage.getContractFieldsByContract(contract.id);
+      // Require a generated document: auto-generate from the template when
+      // the wizard skipped that step, otherwise fail validation below.
+      if (!contract.generatedDocumentId && contract.templateId) {
+        const template = await storage.getContractTemplateById(contract.templateId);
+        if (template) {
+          const [property, buyer, seller, lead] = await Promise.all([
+            contract.propertyId ? storage.getPropertyById(contract.propertyId) : null,
+            contract.buyerId ? storage.getBuyerById(contract.buyerId) : null,
+            contract.sellerContactId ? storage.getContactById(contract.sellerContactId) : null,
+            contract.leadId ? storage.getLeadById(contract.leadId) : null,
+          ]);
+          const mergeData = buildMergeData({
+            property: property || undefined,
+            buyer: buyer || undefined,
+            seller: seller || undefined,
+            lead: lead || undefined,
+          });
+          const content = applyTemplateToContract(contract, template, mergeData);
+          const doc = await storage.createContractDocument({
+            templateId: template.id,
+            propertyId: contract.propertyId,
+            title: `${template.name} - Contract #${contract.id}`,
+            documentType: "contract",
+            status: "draft",
+            content,
+            mergeData: JSON.stringify(mergeData),
+            createdBy: String(user.id),
+          } as any);
+          contract = await storage.updateContract(contract.id, { generatedDocumentId: doc.id } as any);
+          await storage.createContractEvent({
+            contractId: contract.id,
+            actorType: "user",
+            actorUserId: user.id,
+            eventType: "generated",
+            payloadJson: JSON.stringify({ documentId: doc.id, autoGeneratedOnSend: true }),
+          });
+        }
+      }
+      const errors = [...new Set([...validateContractForSend(contract, signers, fields), ...signerSendErrors(contract, signers)])];
+      if (errors.length > 0) {
+        return res.status(422).json({ message: errors.join("; "), errors });
+      }
+      const expiresAt = signerLinkExpiry(new Date(), (req.body || {}).expiresInDays);
+      const signerResults = [];
       for (const signer of signers) {
         if (signer.status === "signed" || signer.status === "declined") continue;
-        const token = signer.tokenHash || crypto.createHash("sha256").update(`${signer.id}-${Date.now()}`).digest("hex");
-        if (token !== signer.tokenHash) {
-          await storage.updateContractSigner(signer.id, { tokenHash: token } as any);
-        }
-        if (signer.email) {
-          try {
-            await sendContractSigningEmail({
-              to: signer.email,
-              signerName: signer.name,
-              contractTitle: contract.title || contract.notes || `Contract #${contract.id}`,
-              signingUrl: `${signingUrlBase}${token}`,
-              expiresAt: signer.expiresAt || undefined,
-            });
-          } catch (e) {
-            console.error(`[Contracts] Failed to send email to ${signer.email}:`, e);
-          }
-        }
-        await storage.updateContractSigner(signer.id, {
-          status: "sent",
-          sentAt: new Date(),
-        } as any);
+        signerResults.push(await issueAndEmailSignerLink({
+          req, contract, signer, expiresAt, resetReminderSchedule: true,
+        }));
       }
+      const updated = await storage.updateContract(contract.id, {
+        status: "sent", sentAt: new Date(), expiresAt,
+        // Wizard creates contracts with no owner; the sender becomes the
+        // owner of record so completion notices and the signed-PDF vault
+        // copy (team-scoped) have somewhere to land at sign time.
+        ...(!contract.ownerUserId ? { ownerUserId: user.id } : {}),
+      } as any);
       await storage.createContractEvent({
         contractId: contract.id,
         actorType: "user",
         actorUserId: user.id,
         eventType: "sent",
-        payloadJson: JSON.stringify({ signerCount: signers.length }),
+        payloadJson: JSON.stringify({
+          signerCount: signerResults.length,
+          expiresAt: expiresAt.toISOString(),
+          emailResults: signerResults.map((r) => ({ signerId: r.signerId, emailSent: r.emailSent, emailError: r.emailError })),
+        }),
         ip: req.ip,
         userAgent: String(req.headers["user-agent"] || ""),
       });
-      res.json(updated);
+      res.json({ ...updated, signerResults });
+    } catch (error: any) {
+      if (mergeFieldsErrorResponse(res, error)) return;
+      res.status(500).json({ message: error.message });
+    }
+  });
+  // E-sign Slice 1: resend replaces the old "Copy Link" (which copied the raw
+  // tokenHash into an API URL). Re-mints the token — previous link dies —
+  // extends expiry, and re-emails. Authenticated sender also gets the fresh
+  // signingUrl back (envelope-send precedent) in case email delivery fails.
+  reg("post", "/api/contracts/:id/signers/:signerId/resend"); app.post("/api/contracts/:id/signers/:signerId/resend", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      if (!(await isFeatureEnabled(user.id, "esign", isFeatureBypassUser(user)))) return res.status(403).json({ message: "E-sign is not enabled for this account. Ask an administrator to enable the esign feature." });
+      const contract = await storage.getContractById(parseInt(req.params.id));
+      if (!contract) return res.status(404).json({ message: "Contract not found" });
+      if (!["sent", "viewed", "partially_signed"].includes(String(contract.status))) {
+        return res.status(400).json({ message: `Cannot resend signing link from status: ${contract.status}. Send the contract first.` });
+      }
+      const signers = await storage.getContractSignersByContract(contract.id);
+      const signer = signers.find((s: any) => s.id === parseInt(req.params.signerId));
+      if (!signer) return res.status(404).json({ message: "Signer not found" });
+      if (signer.status === "signed") return res.status(400).json({ message: "Signer already signed" });
+      if (signer.status === "declined") return res.status(400).json({ message: "Signer declined" });
+      if (!contract.generatedDocumentId) {
+        return res.status(422).json({ message: "Generated document is required before sending for signature" });
+      }
+      const expiresAt = signerLinkExpiry(new Date(), (req.body || {}).expiresInDays);
+      const result = await issueAndEmailSignerLink({
+        req, contract, signer, expiresAt, resetReminderSchedule: true,
+      });
+      if (String(contract.status) === "sent" || String(contract.status) === "viewed" || String(contract.status) === "partially_signed") {
+        await storage.updateContract(contract.id, { expiresAt } as any);
+      }
+      await storage.createContractEvent({
+        contractId: contract.id,
+        actorType: "user",
+        actorUserId: user.id,
+        eventType: "resent",
+        payloadJson: JSON.stringify({ signerId: signer.id, emailSent: result.emailSent, emailError: result.emailError, expiresAt: result.expiresAt }),
+        ip: req.ip,
+        userAgent: String(req.headers["user-agent"] || ""),
+      });
+      const fresh = await storage.getContractSignersByContract(contract.id);
+      res.json({ ok: true, ...result, signer: sanitizeSignerForApi(fresh.find((s: any) => s.id === signer.id) || signer) });
     } catch (error: any) {
       res.status(500).json({ message: error.message });
     }
@@ -10911,7 +11150,8 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
       const authCtx = await requireAuth(req, res);
       if (!authCtx) return;
       const signers = await storage.getContractSignersByContract(parseInt(req.params.id));
-      res.json(signers);
+      // E-sign Slice 1: never expose tokenHash / signature evidence.
+      res.json(signers.map((s: any) => sanitizeSignerForApi(s)));
     } catch (error: any) {
       res.status(500).json({ message: error.message });
     }
@@ -10920,7 +11160,10 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
     try {
       const user = await requireAuth(req, res);
       if (!user) return;
-      const validated = insertContractSignerSchema.parse(req.body);
+      // Signer lifecycle/credential fields are server-owned; a client must
+      // not mint its own token or pre-mark a signer signed.
+      const { tokenHash, status, signedAt, declinedAt, viewedAt, sentAt, expiresAt, reminderCount, lastReminderAt, signatureMetadataJson, ...body } = req.body || {};
+      const validated = insertContractSignerSchema.parse(body);
       const signer = await storage.createContractSigner({ ...validated, contractId: parseInt(req.params.id) });
       await storage.createContractEvent({
         contractId: parseInt(req.params.id),
@@ -10929,7 +11172,7 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
         eventType: "signer_added",
         payloadJson: JSON.stringify({ signerId: signer.id }),
       });
-      res.status(201).json(signer);
+      res.status(201).json(sanitizeSignerForApi(signer as any));
     } catch (error: any) {
       res.status(400).json({ message: error.message });
     }
@@ -10938,9 +11181,10 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
     try {
       const user = await requireAuth(req, res);
       if (!user) return;
-      const partial = insertContractSignerSchema.partial().parse(req.body);
+      const { tokenHash, status, signedAt, declinedAt, viewedAt, sentAt, expiresAt, reminderCount, lastReminderAt, signatureMetadataJson, contractId, ...body } = req.body || {};
+      const partial = insertContractSignerSchema.partial().parse(body);
       const signer = await storage.updateContractSigner(parseInt(req.params.signerId), partial);
-      res.json(signer);
+      res.json(sanitizeSignerForApi(signer as any));
     } catch (error: any) {
       res.status(400).json({ message: error.message });
     }
@@ -11450,6 +11694,8 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
           declinedAt: (env as any).declinedAt,
         },
         document: { id: doc.id, title: doc.title, content: merged },
+        consentText: CONSENT_TEXT,
+        consentVersion: CONSENT_VERSION,
       });
     } catch (error: any) {
       if (mergeFieldsErrorResponse(res, error)) return;
@@ -11518,6 +11764,8 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
         signatureType: z.enum(["typed", "drawn"]),
         signatureText: z.string().trim().max(255).optional().nullable(),
         signatureImageBase64: z.string().trim().optional().nullable(),
+        legalName: z.string().trim().max(255).optional(),
+        consent: z.boolean().optional(),
       });
       const payload = schema.parse(req.body || {});
       if (payload.signatureType === "typed" && !String(payload.signatureText || "").trim()) return res.status(400).json({ message: "Signature text is required" });
@@ -11539,11 +11787,16 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
           return [];
         }
       })();
-      audit.push({ event: "signed", at: new Date().toISOString(), ip: req.ip, ua: req.headers["user-agent"] || "" });
+      audit.push({
+        event: "signed", at: new Date().toISOString(), ip: req.ip, ua: req.headers["user-agent"] || "",
+        consent: payload.consent === true, consentVersion: payload.consent === true ? CONSENT_VERSION : undefined,
+        legalName: payload.legalName || env.signerName || undefined,
+      });
       const auditLines = [
         `Envelope #${env.id}`,
         `Signer: ${String(env.signerName || "")} <${String(env.signerEmail || "")}>`,
         `Signed at: ${new Date().toISOString()}`,
+        ...(payload.consent === true ? [`Electronic-signing consent recorded (v${CONSENT_VERSION})`] : []),
       ];
       const signedPdfBase64 = await generateSignedPdfBase64({
         title: String(doc.title || "Document"),
@@ -11599,30 +11852,29 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
       res.status(500).json({ message: error.message });
     }
   });
+  // ===== PUBLIC SIGNER ROUTES (Store A, token-authenticated, no session) =====
+  // E-sign Slice 1: lookup is by sha256(presented token) — send/resend/reminder
+  // mint a random token and store only its hash (signer-flow.ts), so the
+  // emailed /sign/signer/:token link round-trips. Responses never carry
+  // tokenHash or signature evidence.
   reg("get", "/api/sign/signers/:token"); app.get("/api/sign/signers/:token", async (req, res) => {
     try {
       const token = String(req.params.token || "").trim();
       if (!token) return res.status(404).json({ message: "Not found" });
-      const tokenHash = crypto.createHash("sha256").update(token).digest("hex");
-      const signer = await storage.getContractSignerByTokenHash(tokenHash);
+      const signer = await storage.getContractSignerByTokenHash(hashSignerToken(token));
       if (!signer) return res.status(404).json({ message: "Not found" });
-      if (signer.expiresAt && new Date(signer.expiresAt).getTime() < Date.now()) return res.status(410).json({ message: "Link expired" });
-      if (signer.status === "signed") return res.status(400).json({ message: "Already signed" });
-      if (signer.status === "declined") return res.status(400).json({ message: "Declined" });
       const contract = await storage.getContractById(signer.contractId);
       if (!contract) return res.status(404).json({ message: "Not found" });
-      let docContent = "";
-      let docTitle = "Contract";
-      if ((contract as any).generatedDocumentId) {
-        const doc = await storage.getContractDocumentById((contract as any).generatedDocumentId);
-        if (doc) {
-          docTitle = doc.title;
-          let mergeData: any = {};
-          try { mergeData = (doc as any).mergeData ? JSON.parse(String((doc as any).mergeData)) : {}; } catch { mergeData = {}; }
-          const fallback = (contract as any).mergeDataSnapshot || {};
-          const merged = contractPreviewText(mergeTemplate(String((doc as any).content || ""), { ...fallback, ...mergeData }), {});
-          docContent = merged;
-        }
+      const alreadyDone = signer.status === "signed" || signer.status === "declined";
+      if (!alreadyDone) {
+        const guard = guardSignerLink({
+          signerStatus: signer.status, contractStatus: contract.status, expiresAt: signer.expiresAt,
+        });
+        if (!guard.ok) return res.status(guard.status).json({ message: guard.message });
+      }
+      const doc = await loadContractDocumentText(contract);
+      if (!doc && !alreadyDone) {
+        return res.status(409).json({ message: "Document is not ready for signing yet" });
       }
       res.json({
         signer: {
@@ -11635,9 +11887,12 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
           sentAt: signer.sentAt,
           viewedAt: signer.viewedAt,
           signedAt: signer.signedAt,
+          declinedAt: signer.declinedAt,
         },
-        contract: { id: contract.id, status: contract.status },
-        document: { title: docTitle, content: docContent },
+        contract: { id: contract.id, status: contract.status, title: contractDisplayTitle(contract) },
+        document: { title: doc?.title || contractDisplayTitle(contract), content: doc?.content || "" },
+        consentText: CONSENT_TEXT,
+        consentVersion: CONSENT_VERSION,
       });
     } catch (error: any) {
       if (mergeFieldsErrorResponse(res, error)) return;
@@ -11647,15 +11902,30 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
   reg("post", "/api/sign/signers/:token/viewed"); app.post("/api/sign/signers/:token/viewed", async (req, res) => {
     try {
       const token = String(req.params.token || "").trim();
-      const tokenHash = crypto.createHash("sha256").update(token).digest("hex");
-      const signer = await storage.getContractSignerByTokenHash(tokenHash);
+      const signer = await storage.getContractSignerByTokenHash(hashSignerToken(token));
       if (!signer) return res.status(404).json({ message: "Not found" });
-      if (signer.expiresAt && new Date(signer.expiresAt).getTime() < Date.now()) return res.status(410).json({ message: "Link expired" });
-      const updated = await storage.updateContractSigner(signer.id, {
+      const contract = await storage.getContractById(signer.contractId);
+      const guard = guardSignerLink({
+        signerStatus: signer.status, contractStatus: contract?.status, expiresAt: signer.expiresAt,
+      });
+      if (!guard.ok) return res.status(guard.status).json({ message: guard.message });
+      await storage.updateContractSigner(signer.id, {
         status: signer.status === "sent" ? "viewed" : signer.status,
-        viewedAt: new Date(),
+        viewedAt: signer.viewedAt || new Date(),
       } as any);
-      res.json(updated);
+      if (contract && String(contract.status) === "sent") {
+        await storage.updateContract(contract.id, { status: "viewed", viewedAt: new Date() } as any);
+      }
+      await storage.createContractEvent({
+        contractId: signer.contractId,
+        actorType: "contact",
+        actorContactId: signer.contactId || undefined,
+        eventType: "viewed",
+        payloadJson: JSON.stringify({ signerId: signer.id }),
+        ip: req.ip,
+        userAgent: String(req.headers["user-agent"] || ""),
+      });
+      res.json({ ok: true });
     } catch (error: any) {
       res.status(500).json({ message: error.message });
     }
@@ -11663,25 +11933,40 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
   reg("post", "/api/sign/signers/:token/decline"); app.post("/api/sign/signers/:token/decline", async (req, res) => {
     try {
       const token = String(req.params.token || "").trim();
-      const tokenHash = crypto.createHash("sha256").update(token).digest("hex");
-      const signer = await storage.getContractSignerByTokenHash(tokenHash);
+      const signer = await storage.getContractSignerByTokenHash(hashSignerToken(token));
       if (!signer) return res.status(404).json({ message: "Not found" });
-      if (signer.expiresAt && new Date(signer.expiresAt).getTime() < Date.now()) return res.status(410).json({ message: "Link expired" });
-      if (signer.status === "signed") return res.status(400).json({ message: "Already signed" });
-      const updated = await storage.updateContractSigner(signer.id, {
+      const contract = await storage.getContractById(signer.contractId);
+      if (!contract) return res.status(404).json({ message: "Not found" });
+      const guard = guardSignerLink({
+        signerStatus: signer.status, contractStatus: contract.status, expiresAt: signer.expiresAt,
+      });
+      if (!guard.ok) return res.status(guard.status).json({ message: guard.message });
+      const reason = String((req.body || {}).reason || "").trim().slice(0, 1000) || null;
+      await storage.updateContractSigner(signer.id, {
         status: "declined",
         declinedAt: new Date(),
       } as any);
+      const signers = await storage.getContractSignersByContract(contract.id);
+      const rolled = rollContractStatus(signers);
+      if (rolled) {
+        await storage.updateContract(contract.id, { status: rolled } as any);
+      }
       await storage.createContractEvent({
         contractId: signer.contractId,
         actorType: "contact",
         actorContactId: signer.contactId || undefined,
         eventType: "declined",
-        payloadJson: JSON.stringify({ signerId: signer.id }),
+        payloadJson: JSON.stringify({ signerId: signer.id, reason, contractStatus: rolled }),
         ip: req.ip,
         userAgent: String(req.headers["user-agent"] || ""),
       });
-      res.json(updated);
+      const notices = await notifyContractParties({
+        contract,
+        signers,
+        includeSigners: true,
+        summary: `${signer.name} declined to sign.${reason ? ` Reason given: ${reason}` : ""} This signing request is closed; the sender can correct and re-send it.`,
+      });
+      res.json({ ok: true, contractStatus: rolled || contract.status, notices });
     } catch (error: any) {
       res.status(500).json({ message: error.message });
     }
@@ -11689,73 +11974,166 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
   reg("post", "/api/sign/signers/:token/sign"); app.post("/api/sign/signers/:token/sign", async (req, res) => {
     try {
       const token = String(req.params.token || "").trim();
-      const tokenHash = crypto.createHash("sha256").update(token).digest("hex");
-      const signer = await storage.getContractSignerByTokenHash(tokenHash);
+      const signer = await storage.getContractSignerByTokenHash(hashSignerToken(token));
       if (!signer) return res.status(404).json({ message: "Not found" });
-      if (signer.expiresAt && new Date(signer.expiresAt).getTime() < Date.now()) return res.status(410).json({ message: "Link expired" });
-      if (signer.status === "signed") return res.status(400).json({ message: "Already signed" });
-      if (signer.status === "declined") return res.status(400).json({ message: "Declined" });
+      const contract = await storage.getContractById(signer.contractId);
+      if (!contract) return res.status(404).json({ message: "Not found" });
+      const guard = guardSignerLink({
+        signerStatus: signer.status, contractStatus: contract.status, expiresAt: signer.expiresAt,
+      });
+      if (!guard.ok) return res.status(guard.status).json({ message: guard.message });
       const schema = z.object({
         signatureType: z.enum(["typed", "drawn"]),
         signatureText: z.string().trim().max(255).optional().nullable(),
         signatureImageBase64: z.string().trim().optional().nullable(),
         legalName: z.string().trim().max(255).optional(),
-        consent: z.boolean().optional(),
+        consent: z.boolean(),
       });
       const payload = schema.parse(req.body || {});
+      if (payload.consent !== true) {
+        return res.status(400).json({ message: "Consent to sign electronically is required" });
+      }
       if (payload.signatureType === "typed" && !String(payload.signatureText || "").trim()) return res.status(400).json({ message: "Signature text is required" });
       if (payload.signatureType === "drawn" && !String(payload.signatureImageBase64 || "").trim()) return res.status(400).json({ message: "Signature image is required" });
-      const contract = await storage.getContractById(signer.contractId);
-      if (!contract) return res.status(404).json({ message: "Not found" });
-      let docContent = "";
-      if ((contract as any).generatedDocumentId) {
-        const doc = await storage.getContractDocumentById((contract as any).generatedDocumentId);
-        if (doc) {
-          let mergeData: any = {};
-          try { mergeData = (doc as any).mergeData ? JSON.parse(String((doc as any).mergeData)) : {}; } catch { mergeData = {}; }
-          const fallback = (contract as any).mergeDataSnapshot || {};
-          docContent = contractPreviewText(mergeTemplate(String((doc as any).content || ""), { ...fallback, ...mergeData }), {});
-        }
+      const doc = await loadContractDocumentText(contract);
+      if (!doc || !doc.content.trim()) {
+        return res.status(409).json({ message: "Document is not ready for signing yet" });
       }
+      const signedAt = new Date();
+      // Name every signer who has signed so far on the artifact. Composing
+      // all signature stamps + a certificate page into one final PDF is
+      // Slice 3; until then each signer's own vault copy + these audit
+      // lines + contract_events are the record.
+      const priorSigners = await storage.getContractSignersByContract(contract.id);
       const auditLines = [
         `Contract #${contract.id}`,
+        ...priorSigners
+          .filter((s: any) => s.status === "signed" && s.id !== signer.id)
+          .map((s: any) => `Signer: ${s.name} <${s.email || ""}> signed at ${s.signedAt ? new Date(s.signedAt).toISOString() : ""}`),
         `Signer: ${signer.name} <${signer.email || ""}>`,
-        `Signed at: ${new Date().toISOString()}`,
+        `Signed at: ${signedAt.toISOString()}`,
+        `Electronic-signing consent recorded (v${CONSENT_VERSION})`,
+        `IP: ${String(req.ip || "")}`,
       ];
       const signedPdfBase64 = await generateSignedPdfBase64({
-        title: `Contract #${contract.id}`,
-        contentText: docContent,
+        title: doc.title || contractDisplayTitle(contract),
+        contentText: doc.content,
         signatureType: payload.signatureType,
         signatureText: payload.signatureText || null,
         signatureImageBase64: payload.signatureImageBase64 || null,
         auditLines,
       });
+      // Persist before marking signed: the vault copy is the record; the
+      // base64 in this response is only the signer's immediate download.
+      const vaultDocumentId = await persistSignedPdfToVault({ contract, signer, signedPdfBase64 });
       const signatureMetadata = {
         signatureType: payload.signatureType,
         legalName: payload.legalName || signer.name,
-        consent: payload.consent || false,
-        signedAt: new Date().toISOString(),
+        consent: true,
+        consentVersion: CONSENT_VERSION,
+        consentText: CONSENT_TEXT,
+        signedAt: signedAt.toISOString(),
         ip: req.ip,
         userAgent: String(req.headers["user-agent"] || ""),
+        vaultDocumentId,
       };
       await storage.updateContractSigner(signer.id, {
         status: "signed",
-        signedAt: new Date(),
+        signedAt,
         signatureMetadataJson: JSON.stringify(signatureMetadata),
       } as any);
+      const signers = await storage.getContractSignersByContract(contract.id);
+      const rolled = rollContractStatus(signers);
+      const isFinal = rolled === "signed";
+      if (rolled) {
+        await storage.updateContract(contract.id, {
+          status: rolled,
+          ...(isFinal ? { signedAt } : {}),
+          ...(isFinal && vaultDocumentId ? { executedDocumentId: vaultDocumentId } : {}),
+        } as any);
+      }
       await storage.createContractEvent({
         contractId: signer.contractId,
         actorType: "contact",
         actorContactId: signer.contactId || undefined,
         eventType: "signed",
-        payloadJson: JSON.stringify({ signerId: signer.id, signatureType: payload.signatureType }),
+        payloadJson: JSON.stringify({
+          signerId: signer.id,
+          signatureType: payload.signatureType,
+          consentVersion: CONSENT_VERSION,
+          vaultDocumentId,
+          contractStatus: rolled,
+        }),
         ip: req.ip,
         userAgent: String(req.headers["user-agent"] || ""),
       });
-      res.json({ ok: true, signedPdfBase64 });
+      let notices: Array<{ email: string; emailSent: boolean; emailError: string | null }> = [];
+      if (isFinal) {
+        await storage.createContractEvent({
+          contractId: contract.id,
+          actorType: "system",
+          eventType: "completed",
+          payloadJson: JSON.stringify({ signerCount: signers.length, executedDocumentId: vaultDocumentId }),
+        });
+        notices = await notifyContractParties({
+          contract,
+          signers,
+          includeSigners: true,
+          summary: "All parties have signed. The signed document has been stored, and each signer can re-open their signing link to download a copy.",
+        });
+        try {
+          await onContractSigned({
+            documentId: Number(contract.generatedDocumentId),
+            title: contractDisplayTitle(contract),
+            propertyId: (contract as any)?.propertyId ?? null,
+          });
+        } catch {}
+      } else {
+        const waitingOn = signers
+          .filter((s: any) => s.status !== "signed" && s.status !== "declined")
+          .map((s: any) => s.name)
+          .join(", ");
+        notices = await notifyContractParties({
+          contract,
+          signers,
+          includeSigners: false,
+          summary: `${signer.name} has signed. Still waiting on: ${waitingOn || "remaining signers"}.`,
+        });
+      }
+      res.json({
+        ok: true,
+        contractStatus: rolled || contract.status,
+        vaultDocumentId,
+        signedPdfBase64,
+        notices,
+      });
     } catch (error: any) {
       if (mergeFieldsErrorResponse(res, error)) return;
       res.status(400).json({ message: error.message });
+    }
+  });
+  // Signed-PDF download for a signer who re-opens their link after signing.
+  // Serves the vault copy linked on completion (executedDocumentId); for a
+  // partially-signed contract the final copy does not exist yet.
+  reg("get", "/api/sign/signers/:token/pdf"); app.get("/api/sign/signers/:token/pdf", async (req, res) => {
+    try {
+      const token = String(req.params.token || "").trim();
+      const signer = await storage.getContractSignerByTokenHash(hashSignerToken(token));
+      if (!signer) return res.status(404).json({ message: "Not found" });
+      if (signer.status !== "signed") return res.status(404).json({ message: "Not found" });
+      const contract = await storage.getContractById(signer.contractId);
+      if (!contract) return res.status(404).json({ message: "Not found" });
+      const documentId = Number((contract as any).executedDocumentId) || null;
+      if (!documentId) return res.status(404).json({ message: "Signed copy is not available yet" });
+      const vaultDoc = await storage.getDocumentById(documentId);
+      if (!vaultDoc) return res.status(404).json({ message: "Not found" });
+      const content = await getDocumentContent({ storageKey: (vaultDoc as any).storageKey });
+      if (!content) return res.status(404).json({ message: "Not found" });
+      res.setHeader("Content-Type", "application/pdf");
+      res.setHeader("Content-Disposition", `inline; filename="signed-contract-${contract.id}.pdf"`);
+      res.send(content.body);
+    } catch (error: any) {
+      res.status(500).json({ message: error.message });
     }
   });
   reg("post", "/api/contract-templates/:id/preview"); app.post("/api/contract-templates/:id/preview", async (req, res) => {

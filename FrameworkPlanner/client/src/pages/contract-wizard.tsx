@@ -202,7 +202,9 @@ export default function ContractWizard() {
       });
       if (!res.ok) {
         const text = await res.text().catch(() => "");
-        throw new Error(text || `Failed to send (${res.status})`);
+        let msg = text;
+        try { msg = JSON.parse(text)?.message || text; } catch {}
+        throw new Error(msg || `Failed to send (${res.status})`);
       }
       return res.json();
     },
@@ -353,12 +355,32 @@ export default function ContractWizard() {
 
   const handleSend = async () => {
     if (!contractId) return;
-    await handleValidate();
-    if (validationErrors.length === 0) {
+    try {
+      // Use the mutation result directly — validationErrors state is stale
+      // in this closure and previously let invalid contracts send anyway.
+      const validation = await validateMutation.mutateAsync(contractId);
+      setValidationErrors(validation.errors || []);
+      if (!validation.valid) {
+        toast({ title: "Validation issues found", description: (validation.errors || []).join("; "), variant: "destructive" });
+        return;
+      }
+      // A generated document is required before signers can sign anything.
+      await generateDocumentMutation.mutateAsync(contractId);
       const result = await sendMutation.mutateAsync(contractId);
-      toast({ title: "Contract sent for signature" });
+      const failed = (result?.signerResults || []).filter((r: any) => !r.emailSent);
+      if (failed.length > 0) {
+        toast({
+          title: "Contract sent, but some emails failed",
+          description: failed.map((r: any) => `${r.email || `signer ${r.signerId}`}: ${r.emailError || "delivery failed"}`).join("; "),
+          variant: "destructive",
+        });
+      } else {
+        toast({ title: "Contract sent for signature" });
+      }
       setContractId(result.id);
       setStep("Template");
+    } catch (e: any) {
+      toast({ title: e?.message || "Failed to send", variant: "destructive" });
     }
   };
 
