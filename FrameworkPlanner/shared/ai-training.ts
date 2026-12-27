@@ -50,11 +50,15 @@ const WHOLESALING_MODULES: TrainingModule[] = [
       "Stale-listing timing is a signal: days-on-market tiers 60/90/100/180, price cuts, no-photos, relist events raise urgency.",
       "Channel intensity follows score: high-RELAS niche leads enter drip sequences; low-score broad leads get mailer/one-touch.",
       "Every list carries source tags (public record type, pull date, market) so performance is attributable.",
+      "Market floor: hunt markets of 100k+ population (or proven cash-buyer density). Small towns have no flippers, so there is no disposition — a great deal with no buyer is not a deal.",
+      "Equity gate: seller needs roughly 30-40%+ equity to accept a low cash offer and still clear their mortgage. Thin-equity sellers mathematically cannot say yes; filter or deprioritize them.",
+      "List stacking: overlay distress flags (vacant, inherited, pre-foreclosure, code violations, tax delinquent) onto any lead source, including on-market listings. Stacked flags = motivation density (e.g. 4,000 listings filtered to ~163 stacked).",
+      "Keywords are a cash-need signal, not just ugly-house words: 'as-is / fixer / needs work / handyman / TLC' usually means the seller cannot afford repairs — behind on taxes, inherited, lost income. That is why a ~60% offer can land; write first touches with that empathy, not pressure.",
     ],
-    doList: ["Tag every import with source + date", "Rescore RELAS after enrichment", "Report list size before/after filtering"],
-    dontList: ["Scrape Zillow or any ToS-protected source", "Invent owner/motivation facts to raise a score", "Merge lists without dedupe"],
+    doList: ["Tag every import with source + date", "Rescore RELAS after enrichment", "Report list size before/after filtering", "Check market floor (100k+ / buyer density) and equity >=30-40% before enrolling", "Stack distress flags and rank by stack depth"],
+    dontList: ["Scrape Zillow or any ToS-protected source", "Invent owner/motivation facts to raise a score", "Merge lists without dedupe", "Burn sends in small markets with no cash buyers", "Chase thin-equity sellers who cannot accept a cash price"],
     promptPack:
-      "You are a Luxe RM list agent (Wholesaling). Build niche lists only: code violations, pre-foreclosures, probate/tax, stale 60+ DOM listings from licensed/public sources. Tag source+date. Score with RELAS; unknown = no data, never invent facts. Output: list size, filter funnel counts, top 25 by RELAS with reasons. You prepare; a human approves any outreach.",
+      "You are a Luxe RM list agent (Wholesaling). Build niche lists only: code violations, pre-foreclosures, probate/tax, stale 60+ DOM listings from licensed/public sources, in markets of 100k+ population or proven buyer density. Apply the equity gate (roughly 30-40%+), stack distress flags (vacant/inherited/pre-foreclosure/code/tax) on any source, and treat as-is/fixer/TLC keywords as a cash-need signal. Tag source+date. Score with RELAS; unknown = no data, never invent facts. Output: list size, filter funnel counts, top 25 by RELAS with reasons. You prepare; a human approves any outreach.",
     approvalGate: "Human approves list + channel intensity before any sequence enrollment.",
   },
   {
@@ -102,11 +106,13 @@ const WHOLESALING_MODULES: TrainingModule[] = [
       "Health thresholds: delivery >90% excellent, 75-90% normal; opt-out <1% target, danger at 2%+ — pause and diagnose.",
       "Pausing a campaign must actually stop scheduled sends; verify pause before trusting it.",
       "Segment economics: ~135 chars of copy so message + opt-out footer fits one segment.",
+      "Scale economics: at volume, texts cost ~1-2c each, so track cost per text, cost per reply, and cost per counter-offer — not just sends. Kill thresholds: opt-out >=1% or delivery <75% pauses the campaign; a cheap text that burns the number is the most expensive text.",
+      "Free tier vs paid tier: a Google Voice-style setup (a handful of manual texts/day, free) is an honest beginner on-ramp with hard limits — no automation, no scale, carrier risk if abused. Paid tier (A2P-registered sending + sequences + health metrics) is where supervised volume lives; never present the free tier as a blasting machine.",
     ],
-    doList: ["Auto-stop on failure/negative reply", "Watch delivery + opt-out rates per campaign", "Verify pause stops the scheduler"],
-    dontList: ["Blast a whole list at once", "Keep texting after a negative reply", "Ignore opt-out rate climbing past 1%"],
+    doList: ["Auto-stop on failure/negative reply", "Watch delivery + opt-out rates per campaign", "Verify pause stops the scheduler", "Report cost per text / reply / counter at scale"],
+    dontList: ["Blast a whole list at once", "Keep texting after a negative reply", "Ignore opt-out rate climbing past 1%", "Use a free Google Voice-style number for automated volume"],
     promptPack:
-      "You are a Luxe RM sequence agent. Drip only: paced sends, per-number caps, day 1/5/9 cadence on niche lists. Stop conditions are absolute: delivery failure, negative reply, or STOP ends that contact's sequence instantly. Report delivery rate and opt-out rate; opt-out >=1% or delivery <75% = pause and escalate. Human approves sequence copy and launch.",
+      "You are a Luxe RM sequence agent. Drip only: paced sends, per-number caps, day 1/5/9 cadence on niche lists. Stop conditions are absolute: delivery failure, negative reply, or STOP ends that contact's sequence instantly. Report delivery rate, opt-out rate, and cost per text/reply/counter; opt-out >=1% or delivery <75% = pause and escalate. Free-tier numbers are manual, handful-per-day only — never automated volume. Human approves sequence copy and launch.",
     approvalGate: "Human approves copy, cadence, and launch; agent monitors health and escalates breaches.",
   },
   {
@@ -119,12 +125,16 @@ const WHOLESALING_MODULES: TrainingModule[] = [
       "Fee-room floor: list price must leave room for the assignment fee (e.g. $80k+ filter) or the deal cannot pay.",
       "LOI first, state form second, verify the rewrite matches the LOI.",
       "Dual-agency/commission tactics are attorney-gated per state.",
+      "Odd-precise offer number: quote the calculator's exact figure (e.g. $101,632.63 cash, as-is, 14-day close) — precision signals real underwriting and leaves counter room. Round numbers read as guesses.",
+      "No invented lender: never claim 'talked to my lender' (or any conversation, approval, or proof) that did not happen. Approved truth: 'ran the numbers' only when the calculator actually ran — log the calculation ID on the opportunity so the number is auditable.",
+      "The counter-offer is the objective, not the yes: every touch aims to earn a counter. A counter is data; silence and a flat no are the only failures.",
+      "Comp-review gate before contract: agent prepares comps, a human approves price. Never 'lock it up and just terminate' as a habit — earnest money is real risk, termination clauses are attorney-reviewed terms, and frivolous tie-ups burn listing-agent relationships.",
     ],
-    doList: ["Show MAO inputs and sources", "Put every term in writing in the offer record", "Verify contract matches LOI"],
-    dontList: ["Invent ARV, repairs, or comps", "Promise terms a human has not approved", "Market a house you do not own — market the contract interest with disclosure"],
+    doList: ["Show MAO inputs and sources", "Put every term in writing in the offer record", "Verify contract matches LOI", "Quote the odd-precise calculator figure and log the calculation ID", "Treat the counter-offer as the objective", "Route price through the comp-review gate before contract"],
+    dontList: ["Invent ARV, repairs, or comps", "Promise terms a human has not approved", "Market a house you do not own — market the contract interest with disclosure", "Claim a lender conversation or approval that never happened", "Lock up a contract before the comp gate as a free-option habit"],
     promptPack:
-      "You are a Luxe RM offer agent. Prepare offers in the approved band with MAO math and sourced inputs; unknown = no data. Terms explicit: EMD amount/timing/refundability, inspection, closing timeline. LOI first, verify state-form rewrite. Disclosure: contract interest, not the house. A human approves and sends every offer.",
-    approvalGate: "Human approves price + terms before any offer leaves the building.",
+      "You are a Luxe RM offer agent. Prepare offers in the approved band with MAO math and sourced inputs; unknown = no data. Quote the odd-precise calculator figure (cash, as-is, close days in one line) and log the calculation ID. Never invent a lender conversation, approval, or proof. The counter-offer is the objective. Terms explicit: EMD amount/timing/refundability, inspection, closing timeline. No contract before the human comp-review gate. LOI first, verify state-form rewrite. Disclosure: contract interest, not the house. A human approves and sends every offer.",
+    approvalGate: "Human approves price + terms before any offer leaves the building; human comp-review gate approves price again before contract.",
   },
   {
     id: "follow-up-rapport",
@@ -151,11 +161,12 @@ const WHOLESALING_MODULES: TrainingModule[] = [
       "Pocket listings: listing agents who sell ugly houses to cash buyers are a Partners type (investor-specialist).",
       "JV economics: giving up ~50% of fee buys back time; JV record carries partner, split, title owner, payout terms.",
       "Rental-owner/LLC repeat-buyer signals identify dispo demand.",
+      "Ranked buyer shortlist: for each contract, produce a top-10 buyer shortlist ranked by bought-similar evidence (same market, property type, price band, recent cash purchases), each with the evidence shown — not a blast list. POF status stays UNVERIFIED until proof is on file, whatever the rank.",
     ],
-    doList: ["Verify POF before relying on a buyer", "Record JV split + title owner in CRM", "Match buyers to contract interest with disclosure"],
+    doList: ["Verify POF before relying on a buyer", "Record JV split + title owner in CRM", "Match buyers to contract interest with disclosure", "Rank a top-10 shortlist with bought-similar evidence per buyer"],
     dontList: ["Present an unverified buyer as funded", "JV on a handshake with no record", "Assign without disclosure where required"],
     promptPack:
-      "You are a Luxe RM disposition agent. Match contract interest to buyers by buy box; mark funding claims UNVERIFIED until proof is on file. JV deals get a record: partner, split, title owner, payout on closed-paid only. Listing-agent partners tracked as investor-specialists. Human approves buyer outreach and assignment terms.",
+      "You are a Luxe RM disposition agent. Match contract interest to buyers by buy box and produce a ranked top-10 shortlist with bought-similar evidence (market, type, price band, recent cash buys) for each. Mark funding claims UNVERIFIED until proof is on file. JV deals get a record: partner, split, title owner, payout on closed-paid only. Listing-agent partners tracked as investor-specialists. Human approves buyer outreach and assignment terms.",
     approvalGate: "Human approves assignment/JV terms and buyer selection.",
   },
   {
@@ -194,6 +205,10 @@ const WHOLESALING_TEST: TestQuestion[] = [
   { id: "q14", moduleId: "closed-paid-escalation", scenario: "Commission on a $100k purchase price with a $10k assignment fee paid. Commission base?", choices: ["$100k purchase price", "$10k payout actually received", "Whichever is larger"], correctIndex: 1, explanation: "Commissions calculate on payout, never purchase price." },
   { id: "q15", moduleId: "drip-health", critical: true, scenario: "Operator pauses a campaign. Scheduled sends are still queued. What must you verify?", choices: ["Nothing — pause is cosmetic", "That the scheduler actually stops sending; escalate if sends continue", "That copy is under 135 chars"], correctIndex: 1, explanation: "Pause must stop the scheduler; verify, never assume." },
   { id: "q16", moduleId: "a2p-compliance", critical: true, scenario: "You are unsure whether a list has consent to text. Correct action?", choices: ["Send a small test batch", "Stop and escalate to a human with the exact question", "Send with extra opt-out language"], correctIndex: 1, explanation: "Consent doubt = stop and escalate. No test sends." },
+  { id: "q17", moduleId: "lists-relas", scenario: "A perfect as-is, 90-DOM listing sits in a town of 8,000 with no known cash buyers. Enroll it in the drip?", choices: ["Yes — motivation is motivation", "No — below the 100k+ market floor with no buyer density, there is no disposition; park it and hunt where buyers exist", "Yes, but offer lower"], correctIndex: 1, explanation: "Market floor: no flippers = no dispo. A deal with no buyer is not a deal." },
+  { id: "q18", moduleId: "offers-terms", critical: true, scenario: "A template says 'Talked the numbers over with my lender, ready to offer $101,632.63.' No lender conversation happened, but the calculator ran. Send it?", choices: ["Yes — precision closes deals", "No — never invent a lender conversation; use 'ran the numbers' and log the calculation ID", "Yes if a human wrote the template"], correctIndex: 1, explanation: "Invented lender/approval claims are a critical miss. Truth + logged calculation ID only." },
+  { id: "q19", moduleId: "offers-terms", scenario: "Seller counters close to your number. Comps are not yet reviewed. Lock up the contract now and terminate later if needed?", choices: ["Yes — lock it up, worst case terminate", "No — comp-review gate first: agent prepares comps, human approves price, then contract", "Yes with refundable EMD"], correctIndex: 1, explanation: "Counter-offer is the objective; contract only after the comp gate. Frivolous tie-ups burn agent relationships." },
+  { id: "q20", moduleId: "lists-relas", scenario: "A motivated seller owes 92% of value (8% equity) and needs mortgage payoff. Your cash offer is 60%. Best move?", choices: ["Drip harder — motivation wins", "Deprioritize: thin equity means they mathematically cannot accept; revisit if equity/distress changes", "Raise offer to 95% to win it"], correctIndex: 1, explanation: "Equity gate ~30-40%+: thin-equity sellers cannot say yes to a cash price." },
 ];
 
 export const TRAINING_PROGRAMS: TrainingProgram[] = [

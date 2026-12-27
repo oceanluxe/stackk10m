@@ -75,3 +75,48 @@ describe("test-for-understanding scoring", () => {
     expect(TRAINING_PROGRAMS.length).toBeGreaterThanOrEqual(1);
   });
 });
+
+describe("Video 4 curriculum updates (Dec 27, 2026)", () => {
+  const byId = (id: string) => program.modules.find((m) => m.id === id)!;
+  const text = (id: string) => JSON.stringify(byId(id)).toLowerCase();
+
+  it("Module 1 teaches market floor, equity gate, list stacking, keyword-why", () => {
+    const t = text("lists-relas");
+    expect(t).toContain("100k+");
+    expect(t).toContain("30-40%");
+    expect(t).toContain("stack");
+    expect(t).toContain("cash-need");
+  });
+
+  it("Module 5 teaches odd-precise offers, no-fake-lender, counter objective, comp gate", () => {
+    const t = text("offers-terms");
+    expect(t).toContain("odd-precise");
+    expect(t).toContain("calculation id");
+    expect(t).toContain("counter-offer is the objective");
+    expect(t).toContain("comp-review gate");
+    expect(t).toContain("never invent a lender");
+  });
+
+  it("Module 4 teaches scale economics and free-tier limits; Module 7 ranked shortlist", () => {
+    expect(text("drip-health")).toContain("cost per");
+    expect(text("drip-health")).toContain("google voice");
+    expect(text("buyers-jv-dispo")).toContain("top-10");
+    expect(text("buyers-jv-dispo")).toContain("bought-similar");
+  });
+
+  it("test has 20 questions incl. the 4 Video 4 scenarios", () => {
+    expect(program.test.length).toBe(20);
+    for (const id of ["q17", "q18", "q19", "q20"]) {
+      expect(program.test.some((q) => q.id === id)).toBe(true);
+    }
+  });
+
+  it("invented-lender miss is critical and fails the test", () => {
+    const q18 = program.test.find((q) => q.id === "q18")!;
+    expect(q18.critical).toBe(true);
+    const answers = { ...allCorrect, q18: (q18.correctIndex + 1) % q18.choices.length };
+    const r = scoreTest(program, answers);
+    expect(r.passed).toBe(false);
+    expect(r.criticalMissed).toContain("q18");
+  });
+});
