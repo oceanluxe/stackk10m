@@ -1721,6 +1721,7 @@ export const dealAssignments = pgTable("deal_assignments", {
   documentsComplete: boolean("documents_complete").default(false),
   payoutReceived: boolean("payout_received").default(false),
   payoutAmount: decimal("payout_amount", { precision: 12, scale: 2 }),
+  programSlug: varchar("program_slug", { length: 60 }).notNull().default("wholesaling"),
   notes: text("notes"),
   createdAt: timestamp("created_at").defaultNow(),
   updatedAt: timestamp("updated_at").defaultNow(),
@@ -1729,6 +1730,32 @@ export const dealAssignments = pgTable("deal_assignments", {
 export const insertDealAssignmentSchema = createInsertSchema(dealAssignments).omit({ id: true, createdAt: true, updatedAt: true } as any);
 export type DealAssignment = typeof dealAssignments.$inferSelect;
 export type InsertDealAssignment = z.infer<typeof insertDealAssignmentSchema>;
+
+// PAYMENTS TABLE (P0 slice 3, migration 0082): internal record of money
+// actually received. Closed = paid is enforced against a linked row here
+// (amount > 0). Internal recording only — no external billing/checkout.
+// Rows are immutable through the API (no PATCH/DELETE route).
+export const payments = pgTable("payments", {
+  id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
+  programSlug: varchar("program_slug", { length: 60 }).notNull().default("wholesaling"),
+  opportunityId: integer("opportunity_id"),
+  universalOpportunityId: integer("universal_opportunity_id"),
+  leadId: integer("lead_id"),
+  contractId: integer("contract_id"),
+  contractDocumentId: integer("contract_document_id"),
+  dealAssignmentId: integer("deal_assignment_id"),
+  amount: decimal("amount", { precision: 12, scale: 2 }).notNull(),
+  paidAt: timestamp("paid_at", { withTimezone: true }).notNull().defaultNow(),
+  recordedBy: integer("recorded_by"),
+  method: varchar("method", { length: 50 }),
+  reference: varchar("reference", { length: 255 }),
+  notes: text("notes"),
+  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow(),
+});
+
+export const insertPaymentSchema = createInsertSchema(payments).omit({ id: true, createdAt: true } as any);
+export type Payment = typeof payments.$inferSelect;
+export type InsertPayment = z.infer<typeof insertPaymentSchema>;
 
 // CALL LOGS TABLE (Dialer)
 export const callLogs = pgTable("call_logs", {

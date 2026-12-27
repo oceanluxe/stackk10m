@@ -17,7 +17,7 @@ export function generateXpBookingReference(): string {
 import { 
   leads, leadNotes, savedViews, leadBulkActionJobs, aiActionLogs, aiActionUndo, appAuditRuns, appAuditFindings, properties, contacts, contracts, contractTemplates, contractDocuments, contractEnvelopes, contractSigners, contractEvents, contractFields, documentVersions, lois,
   users, twoFactorAuth, backupCodes, teams, teamMembers, teamActivityLogs, notificationPreferences, userGoals, userNotifications, tasks, offers, workCategories, timesheetEntries, timeClockSessions, workerProfiles, categoryRateOverrides, payPeriods, approvalEvents, commissionEvents, dealParticipants, commissionLedgerEntries, globalActivityLogs,
-  buyers, buyerCommunications, dealAssignments, callLogs, callMedia, numberReputation, pipelineConfigs, underwritingTemplates, playgroundPropertySessions, userFeatureFlags, skipTraceResults, skipTraceJobs, skipTraceJobEvents, skipTraceEvidence, leadScoreSnapshots, leadSourceOptions, campaigns, campaignSteps, campaignEnrollments, campaignDeliveries, rvmAudioAssets, rvmCampaigns, rvmDrops, syncIdempotency, fieldMediaAssets, compSnapshots, compSnapshotRows, dealBuyerMatches, xpExperiences, xpTimeSlots, xpBlackouts, xpBookings, xpStripeEvents,
+  buyers, buyerCommunications, dealAssignments, payments, callLogs, callMedia, numberReputation, pipelineConfigs, underwritingTemplates, playgroundPropertySessions, userFeatureFlags, skipTraceResults, skipTraceJobs, skipTraceJobEvents, skipTraceEvidence, leadScoreSnapshots, leadSourceOptions, campaigns, campaignSteps, campaignEnrollments, campaignDeliveries, rvmAudioAssets, rvmCampaigns, rvmDrops, syncIdempotency, fieldMediaAssets, compSnapshots, compSnapshotRows, dealBuyerMatches, xpExperiences, xpTimeSlots, xpBlackouts, xpBookings, xpStripeEvents,
   companies, companyPeople, companyLinks, documents, documentLinks, vaultDocumentVersions, automations, automationTriggers, automationConditions, automationActions, automationRuns, auditEvents,
   opportunityParties, publicListings, buyerInquiries, opportunityEvents, buyerOffers, propertyUnits, commissionSnapshots,
   internalMessages, calendarEvents, appSettings, smsMessages, callSessions, callSessionEvents, agentPhoneSettings, callDispositions, aiCallQualifications,
@@ -80,6 +80,7 @@ import {
   type Buyer, type InsertBuyer,
   type BuyerCommunication, type InsertBuyerCommunication,
   type DealAssignment, type InsertDealAssignment,
+  type Payment, type InsertPayment,
   type CallLog, type InsertCallLog,
   type CallMedia, type InsertCallMedia,
   type NumberReputation, type InsertNumberReputation,
@@ -597,8 +598,16 @@ export interface IStorage {
   upsertDealParticipant(input: InsertDealParticipant): Promise<DealParticipant>;
   deleteDealParticipant(id: number): Promise<void>;
   listCommissionLedgerEntries(input: { userId?: number; status?: string; eventId?: number; limit?: number; offset?: number }): Promise<CommissionLedgerEntry[]>;
+  getCommissionLedgerEntryById(id: number): Promise<CommissionLedgerEntry | undefined>;
   upsertCommissionLedgerEntry(input: InsertCommissionLedgerEntry): Promise<CommissionLedgerEntry>;
   updateCommissionLedgerEntry(id: number, patch: Partial<InsertCommissionLedgerEntry>): Promise<CommissionLedgerEntry>;
+
+  // Payments (P0 slice 3): internal received-money records, create/list only.
+  createPayment(input: InsertPayment): Promise<Payment>;
+  listPayments(input: { opportunityId?: number; universalOpportunityId?: number; leadId?: number; contractId?: number; contractDocumentId?: number; dealAssignmentId?: number; programSlug?: string; limit?: number; offset?: number }): Promise<Payment[]>;
+  // Program memberships (P0 slice 4): behind storage so scope decisions are testable.
+  listUserProgramMemberships(userId: number): Promise<string[]>;
+  programHasMembers(slug: string): Promise<boolean>;
 
   // Payroll
   getPayrollSummary(input: { from: string; to: string; userId?: number }): Promise<any>;
@@ -3238,6 +3247,46 @@ export class DatabaseStorage implements IStorage {
       .where(eq(commissionLedgerEntries.id, id))
       .returning();
     return result[0];
+  }
+
+  async getCommissionLedgerEntryById(id: number): Promise<CommissionLedgerEntry | undefined> {
+    const result = await db.select().from(commissionLedgerEntries).where(eq(commissionLedgerEntries.id, id)).limit(1);
+    return result[0];
+  }
+
+  async createPayment(input: InsertPayment): Promise<Payment> {
+    const result = await db.insert(payments).values(input as any).returning();
+    return result[0];
+  }
+
+  async listPayments(input: { opportunityId?: number; universalOpportunityId?: number; leadId?: number; contractId?: number; contractDocumentId?: number; dealAssignmentId?: number; programSlug?: string; limit?: number; offset?: number }): Promise<Payment[]> {
+    const whereParts: any[] = [];
+    if (typeof input.opportunityId === "number") whereParts.push(eq(payments.opportunityId, input.opportunityId));
+    if (typeof input.universalOpportunityId === "number") whereParts.push(eq(payments.universalOpportunityId, input.universalOpportunityId));
+    if (typeof input.leadId === "number") whereParts.push(eq(payments.leadId, input.leadId));
+    if (typeof input.contractId === "number") whereParts.push(eq(payments.contractId, input.contractId));
+    if (typeof input.contractDocumentId === "number") whereParts.push(eq(payments.contractDocumentId, input.contractDocumentId));
+    if (typeof input.dealAssignmentId === "number") whereParts.push(eq(payments.dealAssignmentId, input.dealAssignmentId));
+    if (input.programSlug) whereParts.push(eq(payments.programSlug, input.programSlug));
+    let q: any = db.select().from(payments);
+    if (whereParts.length) q = q.where(and(...whereParts));
+    q = q.orderBy(desc(payments.paidAt), desc(payments.id));
+    if (typeof input.limit === "number") q = q.limit(input.limit).offset(input.offset || 0);
+    return q as unknown as Promise<Payment[]>;
+  }
+
+  async listUserProgramMemberships(userId: number): Promise<string[]> {
+    try {
+      const res: any = await db.execute(sql`SELECT program_slug FROM program_members WHERE user_id = ${userId}`);
+      return (res?.rows || []).map((r: any) => String(r.program_slug)).filter(Boolean);
+    } catch { return []; }
+  }
+
+  async programHasMembers(slug: string): Promise<boolean> {
+    try {
+      const res: any = await db.execute(sql`SELECT 1 FROM program_members WHERE program_slug = ${slug} LIMIT 1`);
+      return (res?.rows || []).length > 0;
+    } catch { return false; }
   }
 
   async getPayrollSummary(input: { from: string; to: string; userId?: number }): Promise<any> {

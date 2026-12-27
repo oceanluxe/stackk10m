@@ -4,7 +4,7 @@ import { BarChart, Bar, LineChart, Line, PieChart, Pie, Cell, XAxis, YAxis, Cart
 import { useQuery } from "@tanstack/react-query";
 import { useMemo } from "react";
 import { QueryError } from "@/components/ui/query-state";
-import { computeDealMetrics } from "@/lib/deal-metrics";
+import { computeDealMetrics, paidRevenueByMonth } from "@/lib/deal-metrics";
 
 const COLORS = ["#0a0a0a", "#D4AF37", "#C9A227", "#E7D39C", "#F6EED1"];
 
@@ -16,37 +16,29 @@ export default function Analytics() {
   const leads = Array.isArray(leadsResp?.items) ? leadsResp.items : [];
 
   const { data: contracts = [], isLoading: contractsLoading, isError: contractsError, refetch: refetchContracts } = useQuery<any[]>({
-    queryKey: ['/api/contracts'],
+    queryKey: ['/api/contracts?limit=500'],
   });
 
   // M47: the canonical deal pipeline lives on /api/contract-documents (the
   // wizard/generator store); legacy Store A contracts only carry the raw
   // purchase price, not the assignment fee, so revenue read $0 forever.
   const { data: contractDocuments = [] } = useQuery<any[]>({
-    queryKey: ['/api/contract-documents'],
+    queryKey: ['/api/contract-documents?limit=500'],
   });
   // DEV-002: the per-deal ledger is a first-class revenue source — pipeline
   // closes (no contract document) record here.
   const { data: dealLedger = [] } = useQuery<any[]>({
-    queryKey: ['/api/deal-assignments?status=closed'],
+    queryKey: ['/api/deal-assignments?status=closed&limit=500'],
   });
   const docRevenue = useMemo(() => {
     // N1: kept as a queryable shape but computed by the shared helper so the
     // dashboard and this page always agree on revenue.
-    const metrics = computeDealMetrics(contracts, contractDocuments as any[], { ledger: dealLedger });
+    // YTD means this calendar year, paid only (P0 slice 3).
+    const metrics = computeDealMetrics(contracts, contractDocuments as any[], { ledger: dealLedger, year: new Date().getFullYear() });
     return { total: metrics.revenue, closed: metrics.dealsClosed };
   }, [contracts, contractDocuments, dealLedger]);
 
-  // F1 (2026-09-16 audit): closed-deal COUNT is canonical from opportunities
-  // (stage === 'closed') — the same rows the pipeline board and the dashboard
-  // KPI count. Revenue stays ledger/helper-derived above.
-  const { data: opportunities = [] } = useQuery<any[]>({
-    queryKey: ["/api/opportunities"],
-  });
-  const closedDealsCount = useMemo(
-    () => (opportunities as any[]).filter((o) => String(o.stage || "") === "closed").length,
-    [opportunities],
-  );
+  const closedDealsCount = docRevenue.closed;
 
   const { data: sourceReport } = useQuery<any>({
     queryKey: ["/api/reports/source"],
@@ -82,42 +74,10 @@ export default function Analytics() {
   }, [leads.length, docRevenue, closedDealsCount]);
 
   // Monthly performance data
-  const monthlyData = useMemo(() => {
-    if (contracts.length === 0) return [];
-
-    const monthNames = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-    const dealsByMonth: { [key: string]: { deals: number, revenue: number } } = {};
-
-    contracts.forEach(contract => {
-      if (contract.createdAt) {
-        const date = new Date(contract.createdAt);
-        const monthName = monthNames[date.getMonth()];
-        
-        if (!dealsByMonth[monthName]) {
-          dealsByMonth[monthName] = { deals: 0, revenue: 0 };
-        }
-        dealsByMonth[monthName].deals += 1;
-        if (contract.status === 'signed' || contract.status === 'closed') {
-          dealsByMonth[monthName].revenue += parseFloat(contract.amount) || 0;
-        }
-      }
-    });
-
-    // Get last 6 months
-    const result = [];
-    const now = new Date();
-    for (let i = 5; i >= 0; i--) {
-      const monthDate = new Date(now.getFullYear(), now.getMonth() - i, 1);
-      const monthName = monthNames[monthDate.getMonth()];
-      result.push({
-        month: monthName,
-        deals: dealsByMonth[monthName]?.deals || 0,
-        revenue: dealsByMonth[monthName]?.revenue || 0
-      });
-    }
-
-    return result;
-  }, [contracts]);
+  const monthlyData = useMemo(
+    () => paidRevenueByMonth(dealLedger).map((d) => ({ month: d.name, deals: d.deals, revenue: d.value })),
+    [dealLedger],
+  );
 
   // Lead source distribution
   const leadSourceData = useMemo(() => {

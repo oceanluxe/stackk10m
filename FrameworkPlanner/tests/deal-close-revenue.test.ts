@@ -28,6 +28,14 @@ describe("Deal close & revenue recording (DEV-002)", () => {
     "createGlobalActivity",
     "getDealAssignmentsByStatus",
     "getDealAssignments",
+    "createPayment",
+    "listPayments",
+    "listCommissionEvents",
+    "listDealParticipants",
+    "getDealAssignmentById",
+    "upsertCommissionEvent",
+    "listCommissionLedgerEntries",
+    "upsertCommissionLedgerEntry",
   ];
 
   beforeAll(async () => {
@@ -47,6 +55,14 @@ describe("Deal close & revenue recording (DEV-002)", () => {
       id === 7 ? ({ id: 7, stage: "under_contract", address: "1 Test Revenue St" } as any) : undefined;
     (storage as any).getDealAssignmentsByPropertyId = async () => [];
     (storage as any).createOpportunityEvent = async () => ({ id: 1 } as any);
+    (storage as any).createPayment = async (payload: any) => ({ id: 55, ...payload });
+    (storage as any).listPayments = async () => [];
+    (storage as any).listCommissionEvents = async () => [];
+    (storage as any).listDealParticipants = async () => [];
+    (storage as any).getDealAssignmentById = async () => undefined;
+    (storage as any).upsertCommissionEvent = async (payload: any) => ({ id: 77, ...payload });
+    (storage as any).listCommissionLedgerEntries = async () => [];
+    (storage as any).upsertCommissionLedgerEntry = async (payload: any) => ({ id: 88, ...payload });
     (storage as any).createGlobalActivity = async () => ({ id: 1 } as any);
   });
 
@@ -125,11 +141,11 @@ describe("Deal close & revenue recording (DEV-002)", () => {
     expect(stageTouched).toBe(false);
   });
 
-  it("rejects a negative or missing assignment fee with 400", async () => {
+  it("rejects a negative or missing assignment fee (closed = paid, 422)", async () => {
     const neg = await request(app).post("/api/opportunities/7/close").send({ assignmentFee: -5 });
-    expect(neg.status).toBe(400);
+    expect(neg.status).toBe(422);
     const missing = await request(app).post("/api/opportunities/7/close").send({});
-    expect(missing.status).toBe(400);
+    expect(missing.status).toBe(422);
   });
 
   it("GET /api/deal-assignments?status=closed reads the ledger", async () => {
@@ -142,9 +158,9 @@ describe("Deal close & revenue recording (DEV-002)", () => {
     expect(res.body).toEqual(rows);
   });
 
-  it("shared helper: a $1 closed ledger row is $1 of revenue and one closed deal", () => {
+  it("shared helper: a $1 PAID closed ledger row is $1 of revenue and one closed deal", () => {
     const m = computeDealMetrics([], [], {
-      ledger: [{ id: 1, propertyId: 9, status: "closed", assignmentFee: 1 }],
+      ledger: [{ id: 1, propertyId: 9, status: "closed", assignmentFee: 1, payoutReceived: true, payoutAmount: 1 }],
     });
     expect(m.revenue).toBe(1);
     expect(m.dealsClosed).toBe(1);
@@ -155,10 +171,10 @@ describe("Deal close & revenue recording (DEV-002)", () => {
       id: 3,
       propertyId: 9,
       status: "closed",
-      mergeData: JSON.stringify({ closingData: { assignmentFee: 5000 } }),
+      mergeData: JSON.stringify({ closingData: { assignmentFee: 5000, buyerPaid: true, fundsWired: true, docsRecorded: true } }),
     };
     const m = computeDealMetrics([], [doc], {
-      ledger: [{ id: 1, propertyId: 9, status: "closed", assignmentFee: 5000 }],
+      ledger: [{ id: 1, propertyId: 9, status: "closed", assignmentFee: 5000, payoutReceived: true, payoutAmount: 5000 }],
     });
     expect(m.dealsClosed).toBe(1);
     expect(m.revenue).toBe(5000);
@@ -166,7 +182,7 @@ describe("Deal close & revenue recording (DEV-002)", () => {
 
   it("shared helper: payoutAmount wins over assignmentFee on the ledger", () => {
     const m = computeDealMetrics([], [], {
-      ledger: [{ id: 1, propertyId: 9, status: "closed", payoutAmount: 900, assignmentFee: 1000 }],
+      ledger: [{ id: 1, propertyId: 9, status: "closed", payoutReceived: true, payoutAmount: 900, assignmentFee: 1000 }],
     });
     expect(m.revenue).toBe(900);
   });

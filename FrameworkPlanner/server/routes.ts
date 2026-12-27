@@ -129,9 +129,9 @@ import { queueMailer, mailerSteps } from "./services/mailer/mailer.js";
 import { generateOfferLetterPdf } from "./services/mailer/offer-letter.js";
 import { createMailerEnrollment, getMailerEnrollment, getMailerPdfBase64, listMailerEnrollments, markMailerEnrollment } from "./services/mailer/mailer-store.js";
 import { resolveTenant, saveTenantConfig } from "./services/tenant/tenant-store.js";
-import { listPrograms, getProgram, saveProgram, cloneProgram, wizardImport, listUserProgramMemberships, programHasMembers } from "./services/programs/programs.js";
+import { listPrograms, getProgram, saveProgram, cloneProgram, wizardImport } from "./services/programs/programs.js";
 import { opportunityAssetToLegacyShape, universalOpportunitiesEnabled, validateAssetInput, validateOpportunityInput } from "../shared/opportunity-asset.js";
-import { applyBackfillPlan, createAsset, createUniversalOpportunity, getUniversalOpportunity, listAssets, listUniversalOpportunities, planBackfillFromDb, updateAsset, updateUniversalOpportunity } from "./services/opportunities/universal-store.js";
+import { applyBackfillPlan, createAsset, createUniversalOpportunity, getAsset, getUniversalOpportunity, listAssets, listUniversalOpportunities, planBackfillFromDb, updateAsset, updateUniversalOpportunity } from "./services/opportunities/universal-store.js";
 import { partnerToLegacyBuyerShape, scoreWholesalePartnerMatches, universalPartnersEnabled, validatePartnerInput } from "../shared/partner.js";
 import { applyPartnerBackfillPlan, createPartner, getPartner, listPartners, listWholesaleCashBuyerPartners, planPartnerBackfillFromDb, updatePartner } from "./services/partners/partner-store.js";
 import { SEED_PROGRAMS, WIZARD_STEPS, PROGRAM_BUILD_FORBIDDEN, ALL_PROGRAMS, canBuildPrograms, canUseGardenView, isGardenScope, moduleEnabledForProgram, programFeaturesForTier, scopeByProgram, seedProgram, validateCustomFieldValues, validateProgramConfig } from "../shared/programs.js";
@@ -142,6 +142,7 @@ import { getPropertyPhotoSignedUrl, getPropertyPhotoContent, uploadPropertyPhoto
 import Stripe from "stripe";
 import { getDocumentContent, getDocumentSignedUrl, isDocumentVaultConfigured, makeDocumentStorageKey, sha256Hex, uploadDocumentObject } from "./media/documentVault.js";
 import { registerMediaRoutes } from "./media/media-routes.js";
+import { CLOSED_REQUIRES_PAYMENT_CODE, CLOSED_REQUIRES_PAYMENT_MESSAGE, commissionEntryIsResyncable, commissionGrossForPayout, decideCommissionTransition, hasPositivePayment, isClosedStage, isClosedStatus, isPaidLedgerRow, isPositiveMoney, parseMoneyAmount, splitsWithinGross, validateSplitPct } from "./money.js";
 import { canAccessCoreRecord, canChangeTenantTier, canCreateUser, decideProgramScope, exportAssignedToPin, isManagerOrAdminUser, isSessionTokenPayload, isStrictAdminUser, isTwoFactorTokenPayload, sanitizeUserPatch, AUTH_TOKEN_SCOPE, TWO_FACTOR_TOKEN_SCOPE } from "./authz.js";
 import { detectMimeFromMagic, maxMediaUploadBytes, maxImageUploadBytes, maxVideoUploadBytes, probeImageDimensions, validateMediaFile, validatePropertyPhotoFile, PROPERTY_PHOTO_MIME_TYPES } from "./media/mime-guard.js";
 import { getMediaAssetById, assertMediaTeam, attachMedia, setMediaDeliveryMode, listMediaByAttachments } from "./media/mediaVault.js";
@@ -190,9 +191,12 @@ const BOOT_TIME = new Date();
 // warn with "470/450".
 const EXPECTED_ROUTE_COUNT = 465;
 
-function parseLimitOffset(query: any): { limit: number; offset: number } {
+function parseLimitOffset(query: any, maxLimitOverride?: number): { limit: number; offset: number } {
   const DEFAULT_LIMIT = 50;
-  const MAX_LIMIT = process.env.NODE_ENV === "production" ? 100 : 500;
+  // Revenue aggregation lists (deal-assignments/contract-documents/contracts)
+  // pass a 500 override so dashboard math does not silently slice to 50/100;
+  // every other list keeps the production cap.
+  const MAX_LIMIT = maxLimitOverride ?? (process.env.NODE_ENV === "production" ? 100 : 500);
   let limit: number = DEFAULT_LIMIT;
   const limitRaw = query?.limit;
   if (typeof limitRaw === "string" && limitRaw.trim() !== "") {
@@ -339,23 +343,19 @@ async function ensureCommissionLedgerForEvent(event: any) {
   const sourceType = String(event?.sourceType || "");
   const sourceId = Number(event?.sourceId);
   if (!sourceType || !Number.isFinite(sourceId)) return;
+  // P0 slice 3: commissions mint ONCE, on payout actually received. Contract
+  // signing/closing milestones never mint (they split the purchase price).
+  if (String(event?.milestone || "") !== "assignment_payout_received") return;
+  const gross = parseMoney(event?.grossAmount);
+  if (gross === null || gross <= 0) return;
   let participants = await storage.listDealParticipants({ sourceType, sourceId });
   if (!participants.length) {
     let derivedUserId: number | null = null;
-    if (sourceType === "contract") {
-      const contract = await storage.getContractById(sourceId);
-      const propertyId = contract?.propertyId ? Number(contract.propertyId) : null;
-      if (propertyId) {
-        const property = await storage.getPropertyById(propertyId);
-        if (property?.assignedTo) derivedUserId = Number(property.assignedTo);
-      }
-    } else if (sourceType === "deal_assignment") {
-      const assignment = await storage.getDealAssignmentById(sourceId);
-      const propertyId = assignment?.propertyId ? Number(assignment.propertyId) : null;
-      if (propertyId) {
-        const property = await storage.getPropertyById(propertyId);
-        if (property?.assignedTo) derivedUserId = Number(property.assignedTo);
-      }
+    const assignment = await storage.getDealAssignmentById(sourceId);
+    const propertyId = assignment?.propertyId ? Number(assignment.propertyId) : null;
+    if (propertyId) {
+      const property = await storage.getPropertyById(propertyId);
+      if (property?.assignedTo) derivedUserId = Number(property.assignedTo);
     }
     if (derivedUserId) {
       await storage.upsertDealParticipant({ sourceType, sourceId, userId: derivedUserId, role: "primary" } as any);
@@ -363,65 +363,109 @@ async function ensureCommissionLedgerForEvent(event: any) {
     }
   }
   if (!participants.length) return;
-  const gross = parseMoney(event?.grossAmount);
-  for (const p of participants) {
-    const pct = parseMoney((p as any).splitPct);
-    const amount = gross !== null && pct !== null ? gross * (pct / 100) : 0;
+  // Paid/approved/disputed history is immutable: a re-sync only ever
+  // refreshes draft entries, never resets approved/paid back to draft.
+  const existingEntries = await storage.listCommissionLedgerEntries({ eventId: event.id, limit: 500 });
+  const lockedUserIds = new Set((existingEntries || [])
+    .filter((e: any) => !commissionEntryIsResyncable(e)).map((e: any) => Number(e.userId)));
+  for (const participant of participants) {
+    if (lockedUserIds.has(Number(participant.userId))) continue;
+    const pct = parseMoney((participant as any).splitPct);
+    const amount = pct !== null ? gross * (pct / 100) : 0;
     await storage.upsertCommissionLedgerEntry({
       eventId: event.id,
-      userId: p.userId,
+      userId: participant.userId,
       amount: amount.toFixed(2) as any,
       status: "draft" as any,
-      ruleSnapshot: { grossAmount: gross, splitPct: pct, method: pct !== null ? "pct_of_gross" : "manual" } as any,
+      ruleSnapshot: { grossAmount: gross, splitPct: pct, method: pct !== null ? "pct_of_payout" : "manual", basis: "payout_received" } as any,
     } as any);
   }
 }
-async function syncCommissionEventsForContract(contract: any) {
-  const contractId = Number(contract?.id);
-  if (!Number.isFinite(contractId)) return;
-  const signDate = isoDateOnly(contract?.signDate);
-  const closeDate = isoDateOnly(contract?.closeDate);
-  const grossAmount = parseMoney(contract?.amount);
-  if (signDate) {
-    const ev = await storage.upsertCommissionEvent({
-      sourceType: "contract",
-      sourceId: contractId,
-      milestone: "contract_signed",
-      eventDate: signDate as any,
-      grossAmount: grossAmount === null ? null : (grossAmount.toFixed(2) as any),
-      metadata: { contractId } as any,
-    } as any);
-    await ensureCommissionLedgerForEvent(ev);
-  }
-  if (closeDate) {
-    const ev = await storage.upsertCommissionEvent({
-      sourceType: "contract",
-      sourceId: contractId,
-      milestone: "contract_closed",
-      eventDate: closeDate as any,
-      grossAmount: grossAmount === null ? null : (grossAmount.toFixed(2) as any),
-      metadata: { contractId } as any,
-    } as any);
-    await ensureCommissionLedgerForEvent(ev);
-  }
-}
+// P0 slice 3: the ONLY commission-minting path. Gross is the payout/assignment
+// fee actually received (payoutReceived + payoutAmount > 0), never the
+// purchase price, and it fires once per deal assignment (unique milestone).
 async function syncCommissionEventsForDealAssignment(assignment: any) {
   const id = Number(assignment?.id);
   if (!Number.isFinite(id)) return;
-  const payoutReceived = Boolean((assignment as any).payoutReceived);
-  const payoutAmount = parseMoney((assignment as any).payoutAmount);
-  const closingDate = isoDateOnly((assignment as any).closingDate) || isoDateOnly(new Date());
-  if (payoutReceived) {
-    const ev = await storage.upsertCommissionEvent({
-      sourceType: "deal_assignment",
-      sourceId: id,
-      milestone: "assignment_payout_received",
-      eventDate: closingDate as any,
-      grossAmount: payoutAmount === null ? null : (payoutAmount.toFixed(2) as any),
-      metadata: { dealAssignmentId: id } as any,
-    } as any);
-    await ensureCommissionLedgerForEvent(ev);
+  const gross = commissionGrossForPayout(assignment);
+  if (gross === null) return;
+  // If any entry for this payout is already approved/paid/disputed, the
+  // event gross is frozen too — later edits must not rewrite paid history.
+  const existingEvents = await storage.listCommissionEvents({ sourceType: "deal_assignment", sourceId: id, limit: 50 });
+  for (const ev of existingEvents || []) {
+    if (String((ev as any).milestone) !== "assignment_payout_received") continue;
+    const entries = await storage.listCommissionLedgerEntries({ eventId: (ev as any).id, limit: 500 });
+    if ((entries || []).some((e: any) => !commissionEntryIsResyncable(e))) return;
   }
+  const closingDate = isoDateOnly((assignment as any).closingDate) || isoDateOnly(new Date());
+  const ev = await storage.upsertCommissionEvent({
+    sourceType: "deal_assignment",
+    sourceId: id,
+    milestone: "assignment_payout_received",
+    eventDate: closingDate as any,
+    grossAmount: gross.toFixed(2) as any,
+    metadata: { dealAssignmentId: id, basis: "payout_received" } as any,
+  } as any);
+  await ensureCommissionLedgerForEvent(ev);
+}
+// --- Closed = paid evidence + payment recording (P0 slice 3) ---
+type PaymentLinks = { opportunityId?: number | null; universalOpportunityId?: number | null;
+  leadId?: number | null; contractId?: number | null; contractDocumentId?: number | null;
+  dealAssignmentId?: number | null };
+/** Paid evidence for a close: a linked payment row (amount > 0), or a legacy
+ *  payout ledger row (payoutReceived + payoutAmount > 0) for the property. */
+async function hasPaidEvidence(links: PaymentLinks): Promise<boolean> {
+  const filters: any[] = [];
+  if (links.opportunityId) filters.push({ opportunityId: links.opportunityId });
+  if (links.universalOpportunityId) filters.push({ universalOpportunityId: links.universalOpportunityId });
+  if (links.leadId) filters.push({ leadId: links.leadId });
+  if (links.contractId) filters.push({ contractId: links.contractId });
+  if (links.contractDocumentId) filters.push({ contractDocumentId: links.contractDocumentId });
+  if (links.dealAssignmentId) filters.push({ dealAssignmentId: links.dealAssignmentId });
+  for (const filter of filters) {
+    try {
+      if (hasPositivePayment(await storage.listPayments({ ...filter, limit: 50 }))) return true;
+    } catch { /* payments table pre-migration: fall through to ledger evidence */ }
+  }
+  if (links.opportunityId) {
+    const rows = await storage.getDealAssignmentsByPropertyId(links.opportunityId);
+    if ((rows || []).some((r: any) => isPaidLedgerRow(r))) return true;
+  }
+  if (links.dealAssignmentId) {
+    const row = await storage.getDealAssignmentById(links.dealAssignmentId);
+    if (row && isPaidLedgerRow(row)) return true;
+  }
+  return false;
+}
+function closedRequiresPayment(res: any) {
+  return res.status(422).json({ code: CLOSED_REQUIRES_PAYMENT_CODE, message: CLOSED_REQUIRES_PAYMENT_MESSAGE });
+}
+/** Record received money (internal only). Idempotent per deal assignment +
+ *  amount so a repeated close never double-records the same payout. */
+async function recordPayment(input: PaymentLinks & {
+  programSlug?: string | null; amount: number; recordedBy: number;
+  method?: string | null; reference?: string | null; notes?: string | null; paidAt?: Date;
+}) {
+  if (input.dealAssignmentId) {
+    const existing = await storage.listPayments({ dealAssignmentId: input.dealAssignmentId, limit: 50 });
+    const dupe = (existing || []).find((row: any) => parseMoneyAmount(row.amount) === input.amount);
+    if (dupe) return dupe;
+  }
+  return storage.createPayment({
+    programSlug: input.programSlug || "wholesaling",
+    opportunityId: input.opportunityId ?? null,
+    universalOpportunityId: input.universalOpportunityId ?? null,
+    leadId: input.leadId ?? null,
+    contractId: input.contractId ?? null,
+    contractDocumentId: input.contractDocumentId ?? null,
+    dealAssignmentId: input.dealAssignmentId ?? null,
+    amount: input.amount.toFixed(2) as any,
+    paidAt: input.paidAt || new Date(),
+    recordedBy: input.recordedBy,
+    method: input.method ?? null,
+    reference: input.reference ?? null,
+    notes: input.notes ?? null,
+  } as any);
 }
 function isConciergeUser(user: any) {
   const role = String(user?.role || "").trim().toLowerCase();
@@ -532,10 +576,10 @@ async function resolveProgramScope(req:any, res:any, user:any): Promise<{program
   const raw = typeof req.query?.program === "string" ? req.query.program.trim() : "";
   const teamId = await getOrInitActiveTeamId(req, user.id);
   const { config } = await resolveTenant(teamId);
-  const memberships = await listUserProgramMemberships(user.id);
+  const memberships = await storage.listUserProgramMemberships(user.id);
   const decision = decideProgramScope({
     requested: raw, tier: config.tier, userMemberships: memberships,
-    programHasMembers: raw && raw !== "all" ? await programHasMembers(raw) : false,
+    programHasMembers: raw && raw !== "all" ? await storage.programHasMembers(raw) : false,
     isAdmin: isStrictAdminUser(user),
   });
   if (!decision.ok) {
@@ -543,6 +587,39 @@ async function resolveProgramScope(req:any, res:any, user:any): Promise<{program
     return null;
   }
   return { program: decision.program, garden: decision.garden, tier: config.tier };
+}
+// P0 slice 4 create-tagging: every create is tagged with a program. An
+// explicit programSlug is authorization-checked like a scoped read; an
+// omitted slug defaults from the caller's program scope (first membership,
+// else default) — never silently wholesaling when the caller belongs to
+// another program, and never the garden slug "all".
+async function resolveCreateProgram(req: any, res: any, user: any, requested: unknown): Promise<string | null> {
+  const raw = typeof requested === "string" ? requested.trim() : "";
+  const memberships = await storage.listUserProgramMemberships(user.id);
+  if (!raw || raw === "all" || raw === "garden") {
+    return memberships[0] || "wholesaling";
+  }
+  const decision = decideProgramScope({
+    requested: raw, tier: "internal", userMemberships: memberships,
+    programHasMembers: await storage.programHasMembers(raw),
+    isAdmin: isStrictAdminUser(user),
+  });
+  if (!decision.ok) {
+    res.status(decision.status).json({ code: decision.code, message: decision.message });
+    return null;
+  }
+  return decision.program;
+}
+// P0 slice 4: editing a record must not move it to another program. Only a
+// strict admin may re-tag; everyone else gets a clear 403.
+function guardProgramChange(res: any, user: any, before: any, patch: any): boolean {
+  const next = typeof patch?.programSlug === "string" ? patch.programSlug.trim() : "";
+  const current = String(before?.programSlug || "wholesaling");
+  if (next && next !== current && !isStrictAdminUser(user)) {
+    res.status(403).json({ code: "PROGRAM_CHANGE_FORBIDDEN", message: "Only an admin can move a record to another program" });
+    return false;
+  }
+  return true;
 }
 async function requireProgramModule(req:any, res:any, user:any, module:any): Promise<boolean> {
   const raw = typeof req.query?.program === "string" ? req.query.program.trim()
@@ -810,6 +887,9 @@ export async function transitionOpportunityStage(
   }
   const valid = canTransitionStage(oldStage as OpportunityStage, newStage as OpportunityStage);
   if (!valid && oldStage !== newStage) return;
+  // Closed = paid also binds internal callers (P0 slice 3).
+  if (isClosedStage(newStage) && !isClosedStage(oldStage)
+    && !(await hasPaidEvidence({ opportunityId: propertyId }))) return;
   const now = new Date();
   await storage.updateProperty(propertyId, {
     stage: newStage,
@@ -5501,7 +5581,11 @@ export async function registerRoutes(
       const user = await requireAuth(req, res);
       if (!user) return;
       const validated = insertLeadSchema.parse(req.body) as InsertLead;
-      const cfValues = await validateRecordCustomFields(req, user, "lead", (validated as any).programSlug, (validated as any).customFields, res);
+      const leadProgram = await resolveCreateProgram(req, res, user, (validated as any).programSlug);
+      if (!leadProgram) return;
+      (validated as any).programSlug = leadProgram;
+      if (isClosedStatus((validated as any).status)) return closedRequiresPayment(res);
+      const cfValues = await validateRecordCustomFields(req, user, "lead", leadProgram, (validated as any).customFields, res);
       if (cfValues === null) return; if (cfValues !== undefined) (validated as any).customFields = cfValues;
       const source = String((validated as any).source || "").trim();
       if (!source || source === "__custom__") {
@@ -5565,15 +5649,20 @@ export async function registerRoutes(
       const user = await requireAuth(req, res);
       if (!user) return;
       const partial = insertLeadSchema.partial().parse(req.body) as Partial<InsertLead>;
-      const cfValues = await validateRecordCustomFields(req, user, "lead", (partial as any).programSlug, (partial as any).customFields, res);
-      if (cfValues === null) return; if (cfValues !== undefined) (partial as any).customFields = cfValues;
       const id = parseInt(req.params.id);
+      const beforeLead = await storage.getLeadById(id);
+      if (beforeLead && !guardProgramChange(res, user, beforeLead, partial)) return;
+      if (isClosedStatus((partial as any).status) && !isClosedStatus((beforeLead as any)?.status)
+        && !(await hasPaidEvidence({ leadId: id }))) return closedRequiresPayment(res);
+      const cfValues = await validateRecordCustomFields(req, user, "lead",
+        (partial as any).programSlug || (beforeLead as any)?.programSlug, (partial as any).customFields, res);
+      if (cfValues === null) return; if (cfValues !== undefined) (partial as any).customFields = cfValues;
       const assignedTo = (partial as any).assignedTo;
       if (typeof assignedTo === "number") {
         const ok = await requireAssigneeInActiveTeam(req, res, user, assignedTo);
         if (!ok) return;
       }
-      const before = await storage.getLeadById(id);
+      const before = beforeLead;
       if (before) {
         const merged: any = { ...before, ...(partial as any) };
         if (merged.address && merged.city && merged.state && merged.zipCode && merged.ownerName) {
@@ -6014,28 +6103,45 @@ export async function registerRoutes(
   });
   reg("post", "/api/universal/opportunities"); app.post("/api/universal/opportunities", async (req, res) => {
     try { const user = await requireAuth(req, res); if (!user) return;
+      const programSlug = await resolveCreateProgram(req, res, user, req.body?.programSlug);
+      if (!programSlug) return;
       const teamId = await getOrInitActiveTeamId(req, user.id);
-      const program = await getProgram(String(req.body?.programSlug || "wholesaling"), teamId);
+      const program = await getProgram(programSlug, teamId);
       const v = validateOpportunityInput(req.body || {}, program?.pipelineStages);
       if (!v.ok) return res.status(422).json({ message:(v as any).error });
       if (!v.value.title) return res.status(422).json({ message:"Opportunity title required" });
-      const cf = await validateRecordCustomFields(req, user, "opportunity", v.value.programSlug || "wholesaling", req.body?.customFields, res);
+      // Closed = paid: a brand-new opportunity has no linked payment yet.
+      if (isClosedStage(v.value.stage) || isClosedStatus(v.value.status)) return closedRequiresPayment(res);
+      v.value.programSlug = programSlug;
+      const cf = await validateRecordCustomFields(req, user, "opportunity", programSlug, req.body?.customFields, res);
       if (cf === null) return; if (cf !== undefined) v.value.customFields = cf;
-      if (!(await validateOpportunityPartnerLink(req, res, v.value.programSlug || "wholesaling"))) return;
+      if (!(await validateOpportunityPartnerLink(req, res, programSlug))) return;
       const opportunity = await createUniversalOpportunity(v.value, Number(req.body?.assetId) || null);
       res.status(201).json({ opportunity });
     } catch (e:any) { res.status(500).json({ message:e.message }); }
   });
   reg("patch", "/api/universal/opportunities/:id"); app.patch("/api/universal/opportunities/:id", async (req, res) => {
     try { const user = await requireAuth(req, res); if (!user) return;
+      const id = parseInt(req.params.id, 10);
+      const current = await getUniversalOpportunity(id);
+      if (!current) return res.status(404).json({ message:"Opportunity not found" });
+      const before = current.opportunity;
+      if (!guardProgramChange(res, user, before, req.body)) return;
+      const programSlug = String(req.body?.programSlug || before.programSlug || "wholesaling");
       const teamId = await getOrInitActiveTeamId(req, user.id);
-      const program = await getProgram(String(req.body?.programSlug || "wholesaling"), teamId);
+      const program = await getProgram(programSlug, teamId);
       const v = validateOpportunityInput(req.body || {}, program?.pipelineStages);
       if (!v.ok) return res.status(422).json({ message:(v as any).error });
-      const cf = await validateRecordCustomFields(req, user, "opportunity", v.value.programSlug || "wholesaling", req.body?.customFields, res);
+      const enteringClosed = (isClosedStage(v.value.stage) || isClosedStatus(v.value.status))
+        && !isClosedStage(before.stage) && !isClosedStatus(before.status);
+      if (enteringClosed && !(await hasPaidEvidence({
+        universalOpportunityId: before.id,
+        opportunityId: before.legacyPropertyId ? Number(before.legacyPropertyId) : null,
+      }))) return closedRequiresPayment(res);
+      const cf = await validateRecordCustomFields(req, user, "opportunity", programSlug, req.body?.customFields, res);
       if (cf === null) return; if (cf !== undefined) v.value.customFields = cf;
-      if (!(await validateOpportunityPartnerLink(req, res, v.value.programSlug || "wholesaling"))) return;
-      const opportunity = await updateUniversalOpportunity(parseInt(req.params.id, 10), v.value);
+      if (req.body?.partnerId !== undefined && !(await validateOpportunityPartnerLink(req, res, programSlug))) return;
+      const opportunity = await updateUniversalOpportunity(id, v.value);
       if (!opportunity) return res.status(404).json({ message:"Opportunity not found" });
       res.json({ opportunity });
     } catch (e:any) { res.status(500).json({ message:e.message }); }
@@ -6052,9 +6158,12 @@ export async function registerRoutes(
   reg("post", "/api/universal/assets"); app.post("/api/universal/assets", async (req, res) => {
     try { const user = await requireAuth(req, res); if (!user) return;
       if (!(await requireProgramModule(req, res, user, "assets"))) return;
+      const programSlug = await resolveCreateProgram(req, res, user, req.body?.programSlug);
+      if (!programSlug) return;
       const v = validateAssetInput(req.body || {});
       if (!v.ok) return res.status(422).json({ message:(v as any).error });
       if (!v.value.label) return res.status(422).json({ message:"Asset label required" });
+      v.value.programSlug = programSlug;
       res.status(201).json({ asset: await createAsset(v.value) });
     } catch (e:any) { res.status(500).json({ message:e.message }); }
   });
@@ -6063,6 +6172,11 @@ export async function registerRoutes(
       if (!(await requireProgramModule(req, res, user, "assets"))) return;
       const v = validateAssetInput(req.body || {});
       if (!v.ok) return res.status(422).json({ message:(v as any).error });
+      // Program re-tag is admin-only; updateAsset merges partial fields.
+      if (v.value.programSlug && !isStrictAdminUser(user)) {
+        const existing = await getAsset(parseInt(req.params.id, 10));
+        if (existing && !guardProgramChange(res, user, existing, v.value)) return;
+      }
       const asset = await updateAsset(parseInt(req.params.id, 10), v.value);
       if (!asset) return res.status(404).json({ message:"Asset not found" });
       res.json({ asset });
@@ -6097,25 +6211,35 @@ export async function registerRoutes(
   });
   reg("post", "/api/universal/partners"); app.post("/api/universal/partners", async (req, res) => {
     try { const user = await requireAuth(req, res); if (!user) return;
+      const programSlug = await resolveCreateProgram(req, res, user, req.body?.programSlug);
+      if (!programSlug) return;
       const teamId = await getOrInitActiveTeamId(req, user.id);
-      const program = await getProgram(String(req.body?.programSlug || "wholesaling"), teamId);
+      const program = await getProgram(programSlug, teamId);
       const v = validatePartnerInput(req.body || {}, program?.partnerTypes);
       if (!v.ok) return res.status(422).json({ message:(v as any).error });
       if (!v.value.name) return res.status(422).json({ message:"Partner name required" });
-      const cf = await validateRecordCustomFields(req, user, "partner", v.value.programSlug || "wholesaling", req.body?.customFields, res);
+      v.value.programSlug = programSlug;
+      const cf = await validateRecordCustomFields(req, user, "partner", programSlug, req.body?.customFields, res);
       if (cf === null) return; if (cf !== undefined) v.value.customFields = cf;
       res.status(201).json({ partner: await createPartner(v.value) });
     } catch (e:any) { res.status(500).json({ message:e.message }); }
   });
   reg("patch", "/api/universal/partners/:id"); app.patch("/api/universal/partners/:id", async (req, res) => {
     try { const user = await requireAuth(req, res); if (!user) return;
+      const id = parseInt(req.params.id, 10);
+      const before = await getPartner(id);
+      if (!before) return res.status(404).json({ message:"Partner not found" });
+      if (!guardProgramChange(res, user, before, req.body)) return;
+      const programSlug = String(req.body?.programSlug || before.programSlug || "wholesaling");
       const teamId = await getOrInitActiveTeamId(req, user.id);
-      const program = await getProgram(String(req.body?.programSlug || "wholesaling"), teamId);
-      const v = validatePartnerInput(req.body || {}, program?.partnerTypes);
+      const program = await getProgram(programSlug, teamId);
+      // Type is validated against the record's program only when the patch
+      // actually sets it — a name-only edit must not fail on the stored type.
+      const v = validatePartnerInput(req.body || {}, req.body?.type !== undefined ? program?.partnerTypes : undefined);
       if (!v.ok) return res.status(422).json({ message:(v as any).error });
-      const cf = await validateRecordCustomFields(req, user, "partner", v.value.programSlug || "wholesaling", req.body?.customFields, res);
+      const cf = await validateRecordCustomFields(req, user, "partner", programSlug, req.body?.customFields, res);
       if (cf === null) return; if (cf !== undefined) v.value.customFields = cf;
-      const partner = await updatePartner(parseInt(req.params.id, 10), v.value);
+      const partner = await updatePartner(id, v.value);
       if (!partner) return res.status(404).json({ message:"Partner not found" });
       res.json({ partner });
     } catch (e:any) { res.status(500).json({ message:e.message }); }
@@ -6782,7 +6906,12 @@ export async function registerRoutes(
       const user = await requireAuth(req, res);
       if (!user) return;
       const validated = insertPropertySchema.parse(req.body);
-      const cfValues = await validateRecordCustomFields(req, user, "opportunity", (validated as any).programSlug, (validated as any).customFields, res);
+      const oppProgram = await resolveCreateProgram(req, res, user, (validated as any).programSlug);
+      if (!oppProgram) return;
+      (validated as any).programSlug = oppProgram;
+      if (isClosedStage((validated as any).stage) || isClosedStatus((validated as any).opportunityStatus) || isClosedStatus((validated as any).status))
+        return closedRequiresPayment(res);
+      const cfValues = await validateRecordCustomFields(req, user, "opportunity", oppProgram, (validated as any).customFields, res);
       if (cfValues === null) return; if (cfValues !== undefined) (validated as any).customFields = cfValues;
       const dedupeKey = computeOpportunityDedupeKey(validated as any);
       const assignedTo = (validated as any).assignedTo;
@@ -6849,15 +6978,24 @@ export async function registerRoutes(
       const user = await requireAuth(req, res);
       if (!user) return;
       const partial = insertPropertySchema.partial().parse(req.body);
-      const cfValues = await validateRecordCustomFields(req, user, "opportunity", (partial as any).programSlug, (partial as any).customFields, res);
-      if (cfValues === null) return; if (cfValues !== undefined) (partial as any).customFields = cfValues;
       const id = parseInt(req.params.id);
+      const beforeOpp = await storage.getPropertyById(id);
+      if (beforeOpp && !guardProgramChange(res, user, beforeOpp, partial)) return;
+      // Closed = paid: direct stage/status PATCH cannot bypass the close flow.
+      const enteringClosed = (isClosedStage((partial as any).stage)
+          || isClosedStatus((partial as any).opportunityStatus) || isClosedStatus((partial as any).status))
+        && !isClosedStage((beforeOpp as any)?.stage)
+        && !isClosedStatus((beforeOpp as any)?.opportunityStatus);
+      if (enteringClosed && !(await hasPaidEvidence({ opportunityId: id }))) return closedRequiresPayment(res);
+      const cfValues = await validateRecordCustomFields(req, user, "opportunity",
+        (partial as any).programSlug || (beforeOpp as any)?.programSlug, (partial as any).customFields, res);
+      if (cfValues === null) return; if (cfValues !== undefined) (partial as any).customFields = cfValues;
       const assignedTo = (partial as any).assignedTo;
       if (typeof assignedTo === "number") {
         const ok = await requireAssigneeInActiveTeam(req, res, user, assignedTo);
         if (!ok) return;
       }
-      const before = await storage.getPropertyById(id);
+      const before = beforeOpp;
       if (before) {
         const merged: any = { ...(before as any), ...(partial as any) };
         if (merged.address && merged.city && merged.state && merged.zipCode) {
@@ -6952,14 +7090,31 @@ export async function registerRoutes(
       const propertyId = parseInt(req.params.id, 10);
       const { stage, notes } = req.body || {};
       const newStage = String(stage || "").trim();
-      if (!isValidStage(newStage)) {
-        return res.status(400).json({ message: "Invalid stage" });
-      }
       const property = await storage.getPropertyById(propertyId);
       if (!property) return res.status(404).json({ message: "Opportunity not found" });
+      // Board columns use the active program's stages (P0 slice 4), so a
+      // stage is valid when it is canonical OR in this record's program.
+      let programStages: string[] = [];
+      if (!isValidStage(newStage)) {
+        const teamIdForStage = await getOrInitActiveTeamId(req, user.id);
+        const stageProgram = await getProgram(String((property as any).programSlug || "wholesaling"), teamIdForStage);
+        programStages = stageProgram?.pipelineStages || [];
+      }
+      if (!isValidStage(newStage) && !programStages.includes(newStage)) {
+        return res.status(400).json({ message: "Invalid stage" });
+      }
       const oldStage = (property as any).stage || "lead";
-      if (!canTransitionStage(oldStage, newStage)) {
+      if (isValidStage(oldStage) && isValidStage(newStage) && !canTransitionStage(oldStage, newStage)) {
         return res.status(400).json({ message: `Cannot transition from '${oldStage}' to '${newStage}'` });
+      }
+      if ((oldStage === "dead" || oldStage === "voided") && newStage !== oldStage && newStage !== "dead" && newStage !== "voided") {
+        return res.status(400).json({ message: `Cannot transition from '${oldStage}' to '${newStage}'` });
+      }
+      // Closed = paid (P0 slice 3): dragging to sold/closed/closed_paid
+      // requires a linked payment/payout record greater than $0.
+      if (isClosedStage(newStage) && !isClosedStage(oldStage)
+        && !(await hasPaidEvidence({ opportunityId: propertyId }))) {
+        return closedRequiresPayment(res);
       }
       if ((newStage === "dead" || newStage === "voided") && !String(notes || "").trim()) {
         return res.status(400).json({ message: `A reason is required to move to '${newStage}'. Add notes describing why the deal is ${newStage}.` });
@@ -6973,7 +7128,7 @@ export async function registerRoutes(
       await logOpportunityEvent(
         propertyId,
         "stage_changed",
-        `Stage changed to ${OPPORTUNITY_STAGE_CONFIG[newStage]?.label || newStage}`,
+        `Stage changed to ${OPPORTUNITY_STAGE_CONFIG[newStage as OpportunityStage]?.label || newStage}`,
         notes || `Moved from '${oldStage}' to '${newStage}'`,
         user.id,
         "user",
@@ -7009,7 +7164,7 @@ export async function registerRoutes(
         await notifyOpportunityOwner({
           propertyId,
           category: "stage_changed",
-          title: `Opportunity moved to ${OPPORTUNITY_STAGE_CONFIG[newStage]?.label || newStage}`,
+          title: `Opportunity moved to ${OPPORTUNITY_STAGE_CONFIG[newStage as OpportunityStage]?.label || newStage}`,
           description: `${(property as any)?.address || `Opportunity #${propertyId}`} moved from '${oldStage}' to '${newStage}'.${notes ? ` Reason: ${notes}` : ""}`,
           eventKey: `stage:${propertyId}:${newStage}`,
           actorUserId: user.id,
@@ -7071,12 +7226,12 @@ export async function registerRoutes(
           await logOpportunityEvent(propertyId, "closing_checklist_created", "Closing Coordination Checklist Created", `Auto-created ${closingCreated} closing coordination tasks.`, user.id, "system", { count: closingCreated });
         }
       }
-      if (newStage === "sold" || newStage === "closed") {
+      if (newStage === "sold" || newStage === "closed" || newStage === "closed_paid") {
         await logOpportunityEvent(
           propertyId,
           newStage === "sold" ? "sold_entered" : "closed_entered",
-          newStage === "sold" ? "Opportunity Sold" : "Deal Closed",
-          newStage === "sold" ? "Opportunity moved to sold. Record proceeds and archive listing." : "Deal closed. Wrap up documents and disburse funds.",
+          newStage === "sold" ? "Opportunity Sold" : "Deal Closed — Paid",
+          newStage === "sold" ? "Opportunity moved to sold. Record proceeds and archive listing." : "Deal closed and paid. Wrap up documents and disburse funds.",
           user.id,
           "user",
           { oldStage },
@@ -7087,24 +7242,40 @@ export async function registerRoutes(
             await storage.updateProperty(propertyId, { closingDate: stageNow });
           }
         } catch {}
-        // DEV-002: a pipeline close (stage -> sold/closed without the Close
-        // Deal flow) must still leave a per-deal ledger row, otherwise closed
-        // deals vanish from revenue entirely. Never overwrite an existing
-        // closed row's fee — the Close Deal flow owns the actuals.
+        // P0 slice 3: no unpaid ledger fiction. The gate above proved a
+        // payment/payout exists; reflect that paid amount on the ledger
+        // (once) and wire commission-on-payout. Never invent a fee.
         try {
           const existing = await storage.getDealAssignmentsByPropertyId(propertyId);
-          const hasClosed = (existing || []).some((r: any) => String((r as any).status) === "closed");
-          if (!hasClosed) {
-            const prior = (existing || [])[0] || null;
-            const payload = {
-              propertyId,
-              status: "closed",
-              closingDate: stageNow,
-              notes: `Recorded automatically on stage change to '${newStage}'. Update with the actual fee via Close Deal & Record Revenue.`,
-              updatedAt: stageNow,
-            };
-            if (prior) await storage.updateDealAssignment(prior.id, payload as any);
-            else await storage.createDealAssignment(payload as any);
+          const paidRow = (existing || []).find((r: any) => isPaidLedgerRow(r));
+          if (paidRow) {
+            if (String((paidRow as any).status) !== "closed") {
+              const updatedRow = await storage.updateDealAssignment(paidRow.id, { status: "closed", closingDate: (paidRow as any).closingDate || stageNow, updatedAt: stageNow } as any);
+              await syncCommissionEventsForDealAssignment(updatedRow || paidRow);
+            } else {
+              await syncCommissionEventsForDealAssignment(paidRow);
+            }
+          } else {
+            const payments = await storage.listPayments({ opportunityId: propertyId, limit: 50 });
+            const payment = (payments || []).find((row: any) => isPositiveMoney(row.amount));
+            if (payment) {
+              const prior = (existing || [])[0] || null;
+              const payload = {
+                propertyId,
+                programSlug: String((property as any).programSlug || "wholesaling"),
+                assignmentFee: String(payment.amount),
+                status: "closed",
+                closingDate: stageNow,
+                payoutReceived: true,
+                payoutAmount: String(payment.amount),
+                notes: `Recorded from linked payment #${payment.id} on stage change to '${newStage}'.`,
+                updatedAt: stageNow,
+              };
+              const ledgerRow = prior
+                ? await storage.updateDealAssignment(prior.id, payload as any)
+                : await storage.createDealAssignment(payload as any);
+              await syncCommissionEventsForDealAssignment(ledgerRow);
+            }
           }
         } catch (e: any) {
           console.error("stage-change: deal_assignments ledger write failed:", e?.message);
@@ -7167,15 +7338,20 @@ export async function registerRoutes(
         return Number.isFinite(n) && n >= 0 ? n.toFixed(2) : null;
       };
       const assignmentFee = num(body.assignmentFee);
-      if (assignmentFee === null) {
-        return res.status(400).json({ message: "Enter the assignment fee collected (0 or more)." });
+      // Closed = paid (P0 slice 3): fee must be > $0 and the paid checklist
+      // complete. A $0 or unpaid "close" is rejected, never booked.
+      if (assignmentFee === null || Number(assignmentFee) <= 0) {
+        return res.status(422).json({ code: CLOSED_REQUIRES_PAYMENT_CODE, message: "Closed = paid: enter the assignment fee actually collected (greater than $0)." });
       }
       const closingCosts = num(body.closingCosts);
       const buyerPaid = !!body.buyerPaid;
       const titleReceived = !!body.titleReceived;
       const fundsWired = !!body.fundsWired;
       const docsRecorded = !!body.docsRecorded;
-      const payoutReceived = buyerPaid && fundsWired && docsRecorded;
+      if (!buyerPaid || !titleReceived || !fundsWired || !docsRecorded) {
+        return res.status(422).json({ code: CLOSED_REQUIRES_PAYMENT_CODE, message: "Closed = paid: complete the closing checklist (buyer paid, title received, funds wired, docs recorded) before closing." });
+      }
+      const payoutReceived = true;
 
       const now = new Date();
       let ledger: any = null;
@@ -7184,6 +7360,7 @@ export async function registerRoutes(
         const prior = (existing || []).find((r: any) => String((r as any).status) === "closed") || (existing || [])[0] || null;
         const payload = {
           propertyId,
+          programSlug: String((property as any).programSlug || "wholesaling"),
           assignmentFee,
           status: "closed",
           closingDate: now,
@@ -7192,7 +7369,7 @@ export async function registerRoutes(
           closingScheduled: fundsWired,
           documentsComplete: docsRecorded,
           payoutReceived,
-          payoutAmount: payoutReceived ? assignmentFee : null,
+          payoutAmount: assignmentFee,
           notes: [closingCosts !== null ? `Closing costs: $${Number(closingCosts).toLocaleString()}` : "", body.notes || ""].filter(Boolean).join(" \u2014 ") || null,
           updatedAt: now,
         };
@@ -7202,6 +7379,28 @@ export async function registerRoutes(
       } catch (e: any) {
         console.error("opportunity close: deal_assignments ledger write failed:", e?.message);
         return res.status(500).json({ message: "Could not record revenue on the deal ledger." });
+      }
+
+      // Linked payment record (closed = paid evidence) + commission on the
+      // payout actually received. Payment failure fails the close loudly
+      // before the stage advances.
+      let payment: any = null;
+      try {
+        payment = await recordPayment({
+          opportunityId: propertyId,
+          dealAssignmentId: ledger?.id ?? null,
+          programSlug: String((property as any).programSlug || "wholesaling"),
+          amount: Number(assignmentFee),
+          recordedBy: user.id,
+          method: typeof body.paymentMethod === "string" ? body.paymentMethod : null,
+          reference: typeof body.paymentReference === "string" ? body.paymentReference : null,
+          notes: "Recorded by Close Deal & Record Revenue",
+          paidAt: now,
+        });
+        await syncCommissionEventsForDealAssignment(ledger);
+      } catch (e: any) {
+        console.error("opportunity close: payment record failed:", e?.message);
+        return res.status(500).json({ message: "Could not record the payment for this close." });
       }
 
       // Advance to sold (same terminal stage as the contract close path).
@@ -7226,7 +7425,7 @@ export async function registerRoutes(
       } catch {}
 
       const updated = await storage.getPropertyById(propertyId);
-      res.json({ property: updated, ledger, stageAdvanced });
+      res.json({ property: updated, ledger, payment, stageAdvanced });
     } catch (error: any) {
       console.error("POST /api/opportunities/:id/close failed:", error);
       res.status(500).json({ message: error.message });
@@ -7238,7 +7437,7 @@ export async function registerRoutes(
     try {
       const user = await requireAuth(req, res);
       if (!user) return;
-      const { limit, offset } = parseLimitOffset(req.query);
+      const { limit, offset } = parseLimitOffset(req.query, 500);
       const status = typeof req.query?.status === "string" ? req.query.status.trim() : "";
       const rows = status
         ? await storage.getDealAssignmentsByStatus(status, limit, offset)
@@ -7300,12 +7499,36 @@ export async function registerRoutes(
     }
   });
 
+  // Ledger permissions (P0 slice 3): minting/editing/deleting revenue-ledger
+  // rows is manager/admin only — never any login. Paid rows are immutable
+  // history (money fields and deletion blocked for everyone).
   reg("post", "/api/deal-assignments"); app.post("/api/deal-assignments", async (req, res) => {
     try {
       const actor = await requireAuth(req, res);
       if (!actor) return;
-      const validated = insertDealAssignmentSchema.parse(req.body);
+      if (!isManagerOrAdminUser(actor)) return res.status(403).json({ message: "Only a manager or admin can create ledger entries" });
+      // buyerId is nullable in the DB (migration 0065) but notNull in the
+      // drizzle schema — accept ledger rows without a buyer linked.
+      const validated: any = insertDealAssignmentSchema.omit({ buyerId: true } as any)
+        .extend({ buyerId: z.number().int().positive().optional() }).parse(req.body);
+      for (const field of ["assignmentFee", "purchasePrice", "assignedPrice", "payoutAmount"]) {
+        if (validated[field] !== undefined && validated[field] !== null && parseMoneyAmount(validated[field]) !== null && parseMoneyAmount(validated[field])! < 0)
+          return res.status(422).json({ message: `${field} must not be negative` });
+      }
+      if (isClosedStatus(validated.status) && !isPaidLedgerRow(validated)) return closedRequiresPayment(res);
+      if (!validated.programSlug) {
+        const prop = validated.propertyId ? await storage.getPropertyById(Number(validated.propertyId)) : null;
+        validated.programSlug = String((prop as any)?.programSlug || "wholesaling");
+      }
       const assignment = await storage.createDealAssignment(validated);
+      if (isPaidLedgerRow(assignment)) {
+        await recordPayment({
+          opportunityId: assignment.propertyId ?? null, dealAssignmentId: assignment.id,
+          programSlug: (assignment as any).programSlug, amount: parseMoneyAmount(assignment.payoutAmount)!,
+          recordedBy: actor.id, notes: "Recorded from ledger entry",
+        });
+        await syncCommissionEventsForDealAssignment(assignment);
+      }
       res.status(201).json(assignment);
     } catch (error: any) {
       res.status(400).json({ message: error.message });
@@ -7316,8 +7539,30 @@ export async function registerRoutes(
     try {
       const actor = await requireAuth(req, res);
       if (!actor) return;
-      const partial = insertDealAssignmentSchema.partial().parse(req.body);
-      const assignment = await storage.updateDealAssignment(parseInt(req.params.id, 10), partial);
+      if (!isManagerOrAdminUser(actor)) return res.status(403).json({ message: "Only a manager or admin can edit ledger entries" });
+      const id = parseInt(req.params.id, 10);
+      const before = await storage.getDealAssignmentById(id);
+      if (!before) return res.status(404).json({ message: "Assignment not found" });
+      const partial: any = insertDealAssignmentSchema.partial().parse(req.body);
+      const moneyFields = ["assignmentFee", "purchasePrice", "assignedPrice", "payoutAmount", "payoutReceived", "status", "propertyId", "buyerId"];
+      if (isPaidLedgerRow(before) && moneyFields.some((f) => partial[f] !== undefined && String(partial[f]) !== String((before as any)[f] ?? ""))) {
+        return res.status(409).json({ code: "PAID_LEDGER_IMMUTABLE", message: "Paid ledger history is immutable; record a correcting entry instead" });
+      }
+      for (const field of ["assignmentFee", "purchasePrice", "assignedPrice", "payoutAmount"]) {
+        if (partial[field] !== undefined && partial[field] !== null && parseMoneyAmount(partial[field]) !== null && parseMoneyAmount(partial[field])! < 0)
+          return res.status(422).json({ message: `${field} must not be negative` });
+      }
+      const merged = { ...(before as any), ...partial };
+      if (isClosedStatus(merged.status) && !isPaidLedgerRow(merged)) return closedRequiresPayment(res);
+      const assignment = await storage.updateDealAssignment(id, partial);
+      if (isPaidLedgerRow(assignment)) {
+        await recordPayment({
+          opportunityId: assignment.propertyId ?? null, dealAssignmentId: assignment.id,
+          programSlug: (assignment as any).programSlug, amount: parseMoneyAmount(assignment.payoutAmount)!,
+          recordedBy: actor.id, notes: "Recorded from ledger entry",
+        });
+        await syncCommissionEventsForDealAssignment(assignment);
+      }
       res.json(assignment);
     } catch (error: any) {
       res.status(400).json({ message: error.message });
@@ -7328,11 +7573,81 @@ export async function registerRoutes(
     try {
       const actor = await requireAuth(req, res);
       if (!actor) return;
-      await storage.deleteDealAssignment(parseInt(req.params.id, 10));
+      if (!isManagerOrAdminUser(actor)) return res.status(403).json({ message: "Only a manager or admin can delete ledger entries" });
+      const id = parseInt(req.params.id, 10);
+      const before = await storage.getDealAssignmentById(id);
+      if (before && isPaidLedgerRow(before)) {
+        return res.status(409).json({ code: "PAID_LEDGER_IMMUTABLE", message: "Paid ledger history cannot be deleted" });
+      }
+      await storage.deleteDealAssignment(id);
       res.json({ message: "Assignment deleted" });
     } catch (error: any) {
       res.status(500).json({ message: error.message });
     }
+  });
+
+  // Payments (P0 slice 3): internal received-money records. Recording is
+  // manager/admin only; rows are immutable (no edit/delete route).
+  reg("get", "/api/payments"); app.get("/api/payments", async (req, res) => {
+    try {
+      const actor = await requireAuth(req, res);
+      if (!actor) return;
+      if (!isManagerOrAdminUser(actor)) return res.status(403).json({ message: "Forbidden" });
+      const { limit, offset } = parseLimitOffset(req.query);
+      const numParam = (v: any) => { const n = parseInt(String(v || ""), 10); return Number.isFinite(n) && n > 0 ? n : undefined; };
+      const rows = await storage.listPayments({
+        opportunityId: numParam(req.query.opportunityId),
+        universalOpportunityId: numParam(req.query.universalOpportunityId),
+        leadId: numParam(req.query.leadId),
+        contractId: numParam(req.query.contractId),
+        contractDocumentId: numParam(req.query.contractDocumentId),
+        dealAssignmentId: numParam(req.query.dealAssignmentId),
+        programSlug: typeof req.query.program === "string" && req.query.program !== "all" ? req.query.program : undefined,
+        limit, offset,
+      });
+      res.json(rows);
+    } catch (error: any) {
+      res.status(500).json({ message: error.message });
+    }
+  });
+  reg("post", "/api/payments"); app.post("/api/payments", async (req, res) => {
+    try {
+      const actor = await requireAuth(req, res);
+      if (!actor) return;
+      if (!isManagerOrAdminUser(actor)) return res.status(403).json({ message: "Only a manager or admin can record payments" });
+      const body = req.body || {};
+      const amount = parseMoneyAmount(body.amount);
+      if (amount === null || amount <= 0)
+        return res.status(422).json({ code: CLOSED_REQUIRES_PAYMENT_CODE, message: "Payment amount must be greater than $0" });
+      const links = {
+        opportunityId: Number(body.opportunityId) || null,
+        universalOpportunityId: Number(body.universalOpportunityId) || null,
+        leadId: Number(body.leadId) || null,
+        contractId: Number(body.contractId) || null,
+        contractDocumentId: Number(body.contractDocumentId) || null,
+        dealAssignmentId: Number(body.dealAssignmentId) || null,
+      };
+      if (!Object.values(links).some(Boolean))
+        return res.status(422).json({ message: "Link the payment to an opportunity, lead, contract, or ledger entry" });
+      const programSlug = await resolveCreateProgram(req, res, actor, body.programSlug);
+      if (!programSlug) return;
+      const payment = await recordPayment({
+        ...links, programSlug, amount, recordedBy: actor.id,
+        method: typeof body.method === "string" ? body.method : null,
+        reference: typeof body.reference === "string" ? body.reference : null,
+        notes: typeof body.notes === "string" ? body.notes : null,
+        paidAt: body.paidAt ? new Date(body.paidAt) : new Date(),
+      });
+      res.status(201).json(payment);
+    } catch (error: any) {
+      res.status(400).json({ message: error.message });
+    }
+  });
+  reg("patch", "/api/payments/:id"); app.patch("/api/payments/:id", async (_req, res) => {
+    res.status(405).json({ code: "PAYMENT_IMMUTABLE", message: "Payments are immutable; record a correcting payment instead" });
+  });
+  reg("delete", "/api/payments/:id"); app.delete("/api/payments/:id", async (_req, res) => {
+    res.status(405).json({ code: "PAYMENT_IMMUTABLE", message: "Payments are immutable and cannot be deleted" });
   });
 
   // OPPORTUNITY PARTIES
@@ -10076,6 +10391,11 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
       const actor = await requireAuth(req, res);
       if (!actor) return;
       const validated = insertPropertySchema.parse(req.body);
+      const propProgram = await resolveCreateProgram(req, res, actor, (validated as any).programSlug);
+      if (!propProgram) return;
+      (validated as any).programSlug = propProgram;
+      if (isClosedStage((validated as any).stage) || isClosedStatus((validated as any).opportunityStatus) || isClosedStatus((validated as any).status))
+        return closedRequiresPayment(res);
       const property = await storage.createProperty(validated);
       
       if (req.session.userId) {
@@ -10097,7 +10417,15 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
       const actor = await requireAuth(req, res);
       if (!actor) return;
       const partial = insertPropertySchema.partial().parse(req.body);
-      const property = await storage.updateProperty(parseInt(req.params.id), partial);
+      const propId = parseInt(req.params.id);
+      const beforeProp = await storage.getPropertyById(propId);
+      if (beforeProp && !guardProgramChange(res, actor, beforeProp, partial)) return;
+      const enteringClosedProp = (isClosedStage((partial as any).stage)
+          || isClosedStatus((partial as any).opportunityStatus) || isClosedStatus((partial as any).status))
+        && !isClosedStage((beforeProp as any)?.stage)
+        && !isClosedStatus((beforeProp as any)?.opportunityStatus);
+      if (enteringClosedProp && !(await hasPaidEvidence({ opportunityId: propId }))) return closedRequiresPayment(res);
+      const property = await storage.updateProperty(propId, partial);
       
       if (req.session.userId) {
         await storage.createGlobalActivity({
@@ -10216,7 +10544,7 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
       // same properties row).
       const opportunityId = req.query.opportunityId ? parseInt(req.query.opportunityId as string) : undefined;
       const effPropertyId = propertyId ?? opportunityId;
-      const { limit, offset } = parseLimitOffset(req.query);
+      const { limit, offset } = parseLimitOffset(req.query, 500);
       // Item 7 (2026-09-16 audit): archived contracts are excluded unless the
       // caller explicitly asks for them.
       const includeArchived = req.query.includeArchived === "true" || req.query.includeArchived === "1";
@@ -10259,14 +10587,18 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
       // contracts table has a nullable owner_user_id FK to users, so 0 would
       // violate it. Omit it entirely (NULL) when absent or zero.
       if (!body.ownerUserId) delete body.ownerUserId;
-      const validated = insertContractSchema.parse({
+      const validated: any = insertContractSchema.parse({
         ...body,
         amount: body.amount ?? body.purchasePrice ?? "0",
       });
+      const contractProgram = await resolveCreateProgram(req, res, actor, validated.programSlug);
+      if (!contractProgram) return;
+      validated.programSlug = contractProgram;
+      if (isClosedStatus(validated.status)) return closedRequiresPayment(res);
+      // P0 slice 3: signing/creating a contract mints NO commission. The
+      // old sync split contract.amount (purchase price) at signing AND
+      // closing; commission now mints once on payout received.
       const contract = await storage.createContract(validated);
-      try {
-        await syncCommissionEventsForContract(contract);
-      } catch {}
       res.status(201).json(contract);
     } catch (error: any) {
       res.status(400).json({ message: error.message });
@@ -10276,11 +10608,16 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
     try {
       const actor = await requireAuth(req, res);
       if (!actor) return;
-      const partial = insertContractSchema.partial().parse(req.body);
-      const contract = await storage.updateContract(parseInt(req.params.id), partial);
-      try {
-        await syncCommissionEventsForContract(contract);
-      } catch {}
+      const partial: any = insertContractSchema.partial().parse(req.body);
+      const contractId = parseInt(req.params.id);
+      const beforeContract = await storage.getContractById(contractId);
+      if (beforeContract && !guardProgramChange(res, actor, beforeContract, partial)) return;
+      if (isClosedStatus(partial.status) && !isClosedStatus((beforeContract as any)?.status)
+        && !(await hasPaidEvidence({ contractId, opportunityId: (beforeContract as any)?.propertyId ?? null })))
+        return closedRequiresPayment(res);
+      // No commission re-sync on contract edits (P0 slice 3): paid history
+      // cannot be rewritten by editing amount/dates here.
+      const contract = await storage.updateContract(contractId, partial);
       res.json(contract);
     } catch (error: any) {
       res.status(400).json({ message: error.message });
@@ -10644,7 +10981,7 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
     try {
       const authCtx = await requireAuth(req, res);
       if (!authCtx) return;
-      const { limit, offset } = parseLimitOffset(req.query);
+      const { limit, offset } = parseLimitOffset(req.query, 500);
       const documents = await storage.getContractDocuments(limit, offset);
       res.json(documents);
     } catch (error: any) {
@@ -10732,7 +11069,8 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
     try {
       const authCtx = await requireAuth(req, res);
       if (!authCtx) return;
-      const validated = insertContractDocumentSchema.parse(req.body);
+      const validated: any = insertContractDocumentSchema.parse(req.body);
+      if (isClosedStatus(validated.status)) return closedRequiresPayment(res);
       const document = await storage.createContractDocument(validated);
       res.status(201).json(document);
     } catch (error: any) {
@@ -10743,7 +11081,10 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
     try {
       const authCtx = await requireAuth(req, res);
       if (!authCtx) return;
-      const partial = insertContractDocumentSchema.partial().parse(req.body);
+      const partial: any = insertContractDocumentSchema.partial().parse(req.body);
+      // Closing goes through POST /:id/close (paid checklist + payment
+      // record); a raw status PATCH cannot fake a close.
+      if (isClosedStatus(partial.status)) return closedRequiresPayment(res);
       const document = await storage.updateContractDocument(parseInt(req.params.id), partial);
       res.json(document);
     } catch (error: any) {
@@ -10815,8 +11156,9 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
       // Item 3 (2026-09-16 audit): the close must fail LOUDLY, not silently.
       // Enforce the same rules the client dialog shows — a real fee and a
       // completed checklist — so an incomplete close can never be accepted.
-      if (assignmentFee === null) {
-        return res.status(400).json({ message: "Enter the assignment fee collected (0 or more).", code: "FEE_REQUIRED" });
+      // Closed = paid (P0 slice 3): fee must be > $0 (negative/$0 rejected).
+      if (assignmentFee === null || Number(assignmentFee) <= 0) {
+        return res.status(422).json({ message: "Closed = paid: enter the assignment fee actually collected (greater than $0).", code: CLOSED_REQUIRES_PAYMENT_CODE });
       }
       if (!buyerPaid || !titleReceived || !fundsWired || !docsRecorded) {
         return res.status(400).json({ message: "Complete all closing checklist items before closing the deal.", code: "CHECKLIST_INCOMPLETE" });
@@ -10843,17 +11185,19 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
           },
         });
       } catch { mergedMergeData = undefined; }
-      const updated = await storage.updateContractDocument(docId, { status: "closed", ...(mergedMergeData ? { mergeData: mergedMergeData } : {}), updatedAt: new Date() } as any);
-
-      // Write/refresh the per-deal payout ledger row (deal_assignments).
       const propertyId = doc.propertyId ?? null;
+      let ledger: any = null;
+      let payment: any = null;
+      let docProgramSlug = "wholesaling";
       if (propertyId) {
+        const linkedProperty: any = await storage.getPropertyById(propertyId);
+        docProgramSlug = String(linkedProperty?.programSlug || "wholesaling");
         try {
           const existing = await storage.getDealAssignmentsByPropertyId(propertyId);
-          const prior = (existing || [])[0];
-          const payoutReceived = buyerPaid && fundsWired && docsRecorded;
+          const prior = (existing || []).find((r: any) => String(r.status) === "closed") || (existing || [])[0];
           const payload = {
             propertyId,
+            programSlug: docProgramSlug,
             assignmentFee,
             status: "closed",
             closingDate: new Date(),
@@ -10861,19 +11205,35 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
             titleCleared: titleReceived,
             closingScheduled: fundsWired,
             documentsComplete: docsRecorded,
-            payoutReceived,
-            payoutAmount: payoutReceived ? assignmentFee : null,
+            payoutReceived: true,
+            payoutAmount: assignmentFee,
             notes: [closingCosts ? `Closing costs: $${closingCosts}` : "", closingData.notes || ""].filter(Boolean).join(" — ") || null,
             updatedAt: new Date(),
           };
-          if (prior) {
-            await storage.updateDealAssignment(prior.id, payload);
-          } else {
-            await storage.createDealAssignment(payload);
-          }
+          ledger = prior
+            ? await storage.updateDealAssignment(prior.id, payload)
+            : await storage.createDealAssignment(payload);
         } catch (e: any) {
           console.error("close: deal_assignments ledger write failed:", e?.message);
+          return res.status(500).json({ message: "Could not record revenue on the deal ledger." });
         }
+      }
+      try {
+        payment = await recordPayment({
+          opportunityId: propertyId, contractDocumentId: docId,
+          dealAssignmentId: ledger?.id ?? null, programSlug: docProgramSlug,
+          amount: Number(assignmentFee), recordedBy: user.id,
+          method: typeof closingData.paymentMethod === "string" ? closingData.paymentMethod : null,
+          reference: typeof closingData.paymentReference === "string" ? closingData.paymentReference : null,
+          notes: "Recorded by contract close",
+        });
+        if (ledger) await syncCommissionEventsForDealAssignment(ledger);
+      } catch (e: any) {
+        console.error("close: payment record failed:", e?.message);
+        return res.status(500).json({ message: "Could not record the payment for this close." });
+      }
+      const updated = await storage.updateContractDocument(docId, { status: "closed", ...(mergedMergeData ? { mergeData: mergedMergeData } : {}), updatedAt: new Date() } as any);
+      if (propertyId) {
 
         // Advance the opportunity to sold (projected fee lives in Financial Analysis;
         // this records the collected fee on the ledger).
@@ -10898,7 +11258,7 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
         }
       } catch {}
 
-      res.json({ contract: updated, stageAdvanced });
+      res.json({ contract: updated, ledger, payment, stageAdvanced });
     } catch (error: any) {
       console.error("POST /api/contract-documents/:id/close failed:", error);
       res.status(500).json({ message: error.message });
@@ -13827,6 +14187,9 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
       if (!user) return;
       const createSchema = insertTaskSchema.omit({ createdBy: true } as any);
       const validated: any = createSchema.parse(req.body || {});
+      const taskProgram = await resolveCreateProgram(req, res, user, validated.programSlug);
+      if (!taskProgram) return;
+      validated.programSlug = taskProgram;
       const assignedToUserId =
         typeof validated.assignedToUserId === "number" ? validated.assignedToUserId : user.id;
       const ok = await requireAssigneeInActiveTeam(req, res, user, assignedToUserId);
@@ -13852,6 +14215,7 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
       if (!canMutateTask(user, task)) return res.status(403).json({ message: "Forbidden" });
       const patchSchema = insertTaskSchema.partial().omit({ createdBy: true } as any);
       const patch: any = patchSchema.parse(req.body || {});
+      if (!guardProgramChange(res, user, task, patch)) return;
       if (typeof patch.assignedToUserId === "number") {
         const ok = await requireAssigneeInActiveTeam(req, res, user, patch.assignedToUserId);
         if (!ok) return;
@@ -13915,6 +14279,9 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
     if (!user) return null;
     const createSchema = insertTaskSchema.omit({ createdBy: true, relatedEntityType: true, relatedEntityId: true } as any);
     const validated: any = createSchema.parse(req.body || {});
+    const entityTaskProgram = await resolveCreateProgram(req, res, user, validated.programSlug);
+    if (!entityTaskProgram) return null;
+    validated.programSlug = entityTaskProgram;
     const assignedToUserId = typeof validated.assignedToUserId === "number" ? validated.assignedToUserId : user.id;
     const task = await createTask({
       ...validated,
@@ -14699,7 +15066,15 @@ reg("post", "/api/buyer-offers/:id/counter"); app.post("/api/buyer-offers/:id/co
       const user = await requireAuth(req, res);
       if (!user) return;
       if (!isManagerUser(user)) return res.status(403).json({ message: "Forbidden" });
-      const validated = insertDealParticipantSchema.parse(req.body);
+      const validated: any = insertDealParticipantSchema.parse(req.body);
+      const split = validateSplitPct(validated.splitPct);
+      if (!split.ok) return res.status(422).json({ message: (split as any).message });
+      const existingParticipants = await storage.listDealParticipants({ sourceType: validated.sourceType, sourceId: validated.sourceId });
+      const otherPcts = (existingParticipants || [])
+        .filter((row: any) => !(Number(row.userId) === Number(validated.userId) && String(row.role) === String(validated.role)))
+        .map((row: any) => parseMoneyAmount(row.splitPct));
+      if (!splitsWithinGross([...otherPcts, split.value]))
+        return res.status(422).json({ message: "Participant splits on one deal cannot total more than 100% of the payout" });
       const row = await storage.upsertDealParticipant(validated);
       res.status(201).json(row);
     } catch (error: any) {
@@ -14738,6 +15113,9 @@ reg("post", "/api/buyer-offers/:id/counter"); app.post("/api/buyer-offers/:id/co
       if (!user) return;
       if (!isManagerUser(user)) return res.status(403).json({ message: "Forbidden" });
       const id = parseInt(req.params.id);
+      const entry = await storage.getCommissionLedgerEntryById(id);
+      const decision = decideCommissionTransition({ actorId: user.id, entry, action: "approve" });
+      if (!decision.ok) return res.status(decision.status).json({ code: decision.code, message: decision.message });
       const updated = await storage.updateCommissionLedgerEntry(id, { status: "approved", approvedByUserId: user.id, approvedAt: new Date() } as any);
       await storage.createApprovalEvent({ entityType: "commission_ledger_entry", entityId: id, action: "approved", byUserId: user.id } as any);
       res.json(updated);
@@ -14751,6 +15129,9 @@ reg("post", "/api/buyer-offers/:id/counter"); app.post("/api/buyer-offers/:id/co
       if (!user) return;
       if (!isManagerUser(user)) return res.status(403).json({ message: "Forbidden" });
       const id = parseInt(req.params.id);
+      const entry = await storage.getCommissionLedgerEntryById(id);
+      const decision = decideCommissionTransition({ actorId: user.id, entry, action: "dispute" });
+      if (!decision.ok) return res.status(decision.status).json({ code: decision.code, message: decision.message });
       const { reason } = req.body || {};
       const updated = await storage.updateCommissionLedgerEntry(id, { status: "disputed", disputedReason: typeof reason === "string" ? reason : null } as any);
       await storage.createApprovalEvent({ entityType: "commission_ledger_entry", entityId: id, action: "disputed", byUserId: user.id, notes: typeof reason === "string" ? reason : null } as any);
@@ -14765,6 +15146,9 @@ reg("post", "/api/buyer-offers/:id/counter"); app.post("/api/buyer-offers/:id/co
       if (!user) return;
       if (!isManagerUser(user)) return res.status(403).json({ message: "Forbidden" });
       const id = parseInt(req.params.id);
+      const entry = await storage.getCommissionLedgerEntryById(id);
+      const decision = decideCommissionTransition({ actorId: user.id, entry, action: "mark-paid" });
+      if (!decision.ok) return res.status(decision.status).json({ code: decision.code, message: decision.message });
       const updated = await storage.updateCommissionLedgerEntry(id, { status: "paid", paidAt: new Date() } as any);
       await storage.createApprovalEvent({ entityType: "commission_ledger_entry", entityId: id, action: "paid", byUserId: user.id } as any);
       res.json(updated);
@@ -14817,7 +15201,10 @@ reg("post", "/api/buyer-offers/:id/counter"); app.post("/api/buyer-offers/:id/co
     try {
       const user = await requireAuth(req, res);
       if (!user) return;
-      const validated = insertBuyerSchema.parse({ ...req.body, userId: user.id });
+      const validated: any = insertBuyerSchema.parse({ ...req.body, userId: user.id });
+      const buyerProgram = await resolveCreateProgram(req, res, user, validated.programSlug);
+      if (!buyerProgram) return;
+      validated.programSlug = buyerProgram;
       const buyer = await storage.createBuyer(validated);
       // Hard invariant (audit C2): a create that does not return the persisted row
       // is a failure. Never report success without a real database record.
@@ -14921,10 +15308,13 @@ reg("post", "/api/buyer-offers/:id/counter"); app.post("/api/buyer-offers/:id/co
       } AND ${
         toOk ? sql`p.created_at < ${toOk}` : sql`TRUE`
       }`;
-      const dealWhere = sql`WHERE ${
-        fromOk ? sql`da.created_at >= ${fromOk}` : sql`TRUE`
+      // Revenue counts paid only (P0 slice 3): closed + payout received +
+      // positive payout amount, dated by closing/payout, not row creation.
+      const dealWhere = sql`WHERE da.status = 'closed' AND da.payout_received = TRUE
+        AND COALESCE(da.payout_amount, '0')::numeric > 0 AND ${
+        fromOk ? sql`COALESCE(da.closing_date, da.created_at) >= ${fromOk}` : sql`TRUE`
       } AND ${
-        toOk ? sql`da.created_at < ${toOk}` : sql`TRUE`
+        toOk ? sql`COALESCE(da.closing_date, da.created_at) < ${toOk}` : sql`TRUE`
       }`;
       const leadsRows: any = await db.execute(sql`
         SELECT
