@@ -176,13 +176,22 @@ export function stageLabel(stage: string): string {
  *  (closed_paid included — never an "Other" bucket). Legacy stage keys still
  *  present on loaded rows are appended so no card is orphaned during the
  *  vocabulary transition. */
+/** One stage vocabulary: legacy aliases fold into the canonical key so
+ * board columns, counts, and stage-change checklists always agree. */
+export const STAGE_ALIASES: Record<string, string> = {
+  disposition: "in_disposition", negotiation: "negotiating", pending: "in_disposition",
+};
+export function normalizeStage(stage: unknown): string {
+  const s = String(stage || "").trim().toLowerCase();
+  return STAGE_ALIASES[s] || s;
+}
 export function boardColumnsForProgram(
   programStages: string[] | null | undefined,
   presentStages: Array<string | null | undefined> = [],
 ): Array<{ value: string; label: string }> {
   const seen = new Set<string>(); const columns: Array<{ value: string; label: string }> = [];
   for (const raw of [...(programStages || []), ...presentStages]) {
-    const value = String(raw || "").trim();
+    const value = normalizeStage(raw);
     if (!value || seen.has(value)) continue;
     seen.add(value); columns.push({ value, label: stageLabel(value) });
   }
@@ -252,7 +261,7 @@ function prog(p: Partial<ProgramConfig> & Pick<ProgramConfig,"slug"|"name"|"sell
 export const DEFAULT_PROGRAM_SLUG = "wholesaling";
 export const SEED_PROGRAMS: ProgramConfig[] = [
   prog({ slug:"wholesaling", name:"Wholesaling / Ocean Luxe", sells:"Distressed-property seller deals, assigned to cash buyers", audience:"Wholesalers and acquisition teams",
-    offer:"Cash as-is offer, assignment fee at closing", pipelineStages:["lead","contacted","qualified","negotiating","under_contract","disposition","closed_paid","dead"],
+    offer:"Cash as-is offer, assignment fee at closing", pipelineStages:["lead","contacted","qualified","negotiating","under_contract","in_disposition","reserved","closed_paid","dead"],
     scripts:[
       {key:"seller_intro",label:"DRAFT Seller intro",body:"DRAFT: Hi, this is Benjamin — I buy houses as-is for cash. Is selling something you'd consider if the number worked?"},
       {key:"qualification",label:"DRAFT Qualification",body:"DRAFT: What is your timeline, the condition/repairs needed, and the price that would make selling easy?"},
@@ -353,9 +362,17 @@ export function parseWizardImportCsv(csv: string): { accepted: WizardImportRow[]
   const accepted:WizardImportRow[]=[]; const rejected:{line:number;reason:string}[]=[];
   lines.slice(1).forEach((l,i)=>{
     const c=split(l); const get=(n:number)=>n>=0?String(c[n]||"").trim():"";
-    const row:WizardImportRow={address:get(col.address),city:get(col.city),state:get(col.state).toUpperCase().slice(0,2),
+    const stateRaw=get(col.state).trim();
+    const row:WizardImportRow={address:get(col.address),city:get(col.city),
+      state:/^[A-Za-z]{2}$/.test(stateRaw)?stateRaw.toUpperCase():"",
       zipCode:get(col.zip),ownerName:get(col.owner)||"Unknown",ownerPhone:get(col.phone)||null,ownerEmail:get(col.email)||null};
+    // No fabricated identity: a row without city/state/ZIP cannot be
+    // deduped, so it is rejected with the reason instead of imported as
+    // "Unknown, FL 00000" (which minted duplicates on every re-import).
     if(!row.address) rejected.push({line:i+2,reason:"Missing address"});
+    else if(!row.city) rejected.push({line:i+2,reason:"Missing city (required to dedupe)"});
+    else if(!row.state) rejected.push({line:i+2,reason:"Missing/invalid state — use the 2-letter code"});
+    else if(!/^\d{5}(-\d{4})?$/.test(row.zipCode)) rejected.push({line:i+2,reason:"Missing/invalid ZIP (required to dedupe)"});
     else if(row.ownerEmail && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(row.ownerEmail)) rejected.push({line:i+2,reason:"Invalid email"});
     else accepted.push(row);
   });

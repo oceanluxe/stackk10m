@@ -19,6 +19,10 @@ import {
   users,
 } from "../shared-schema.js";
 import type { InsertBuyer, InsertContact, InsertLead, InsertProperty } from "../shared-schema.js";
+import {
+  buyerIdentityKey, contactIdentityKey, findDuplicate, identityKeys,
+  mergeRecordFields, propertyIdentityKey, scrubReport,
+} from "../services/intake/dedupe.js";
 
 export type CrmEntityType = "lead" | "opportunity" | "contact" | "buyer";
 export type ImportFileFormat = "csv" | "xlsx";
@@ -31,6 +35,10 @@ export type ImportOptions = {
   batchSize?: number;
   defaultLeadSource?: string;
   deriveStateFromZip?: boolean;
+  /** Create-tagging: program every imported lead/opportunity belongs to. */
+  programSlug?: string;
+  /** Written back by processImportJob: before/after dedupe scrub counts. */
+  scrubReport?: Record<string, number>;
 };
 
 export type ExportFormat = "csv" | "xlsx";
@@ -673,37 +681,28 @@ function computeNormalizedPart(v: string | null) {
     .replace(/\s+/g, " ");
 }
 
-export function computeLeadDedupeKey(input: { address: string; city: string; state: string; zipCode: string; ownerName: string }) {
-  return [
-    computeNormalizedPart(input.address),
-    computeNormalizedPart(input.city),
-    computeNormalizedPart(input.state),
-    computeNormalizedPart(input.zipCode),
-    computeNormalizedPart(input.ownerName),
+export function computeLeadDedupeKey(input: { address: string; city: string; state: string; zipCode: string; ownerName?: string; programSlug?: string | null }) {
+  return propertyIdentityKey(input as any) || [
+    computeNormalizedPart(input.address), computeNormalizedPart(input.city),
+    computeNormalizedPart(input.state), computeNormalizedPart(input.zipCode),
+    computeNormalizedPart(input.ownerName || ""),
   ].join("|");
 }
 
-export function computeOpportunityDedupeKey(input: { apn?: string | null; address: string; city: string; state: string; zipCode: string }) {
-  return [
-    computeNormalizedPart(input.apn || ""),
-    computeNormalizedPart(input.address),
-    computeNormalizedPart(input.city),
-    computeNormalizedPart(input.state),
+export function computeOpportunityDedupeKey(input: { apn?: string | null; address: string; city: string; state: string; zipCode: string; programSlug?: string | null }) {
+  return propertyIdentityKey(input as any) || [
+    computeNormalizedPart(input.apn || ""), computeNormalizedPart(input.address),
+    computeNormalizedPart(input.city), computeNormalizedPart(input.state),
     computeNormalizedPart(input.zipCode),
   ].join("|");
 }
 
 export function computeContactDedupeKey(input: { name: string; email?: string | null; phone?: string | null }) {
-  return [computeNormalizedPart(input.email || ""), computeNormalizedPart(input.phone || ""), computeNormalizedPart(input.name)].join("|");
+  return contactIdentityKey(input);
 }
 
 export function computeBuyerDedupeKey(input: { name: string; company?: string | null; email?: string | null; phone?: string | null }) {
-  return [
-    computeNormalizedPart(input.email || ""),
-    computeNormalizedPart(input.phone || ""),
-    computeNormalizedPart(input.name),
-    computeNormalizedPart(input.company || ""),
-  ].join("|");
+  return buyerIdentityKey(input);
 }
 
 export type ImportRowError = { field?: string; message: string };
@@ -1050,6 +1049,11 @@ export async function processImportJob(jobId: number, limits: JobRunLimits = {})
         : [];
       const validAssignees = new Set(assigneeRows.map((r) => r.id));
 
+      // Dedupe state spans batches: a duplicate 600 rows later in the file
+      // merges into the first occurrence instead of creating a second row.
+      const seenInFile = new Map<string, any>();
+      const scrub = { totalRows: parsed.rows.length, duplicateWithinFile: 0, duplicateExisting: 0, netNew: 0, invalidIdentity: 0 };
+      const importProgram = String(options.programSlug || "").trim() || "wholesaling";
       const maxRows = limits.maxRows && limits.maxRows > 0 ? limits.maxRows : null;
       const maxBatches = limits.maxBatches && limits.maxBatches > 0 ? limits.maxBatches : null;
       let batchesRun = 0;
@@ -1070,7 +1074,6 @@ export async function processImportJob(jobId: number, limits: JobRunLimits = {})
           }),
         );
 
-        const seenKeys = new Set<string>();
         const candidates: { rowNumber: number; rawRow: Record<string, unknown>; data: any; key: string }[] = [];
         for (let j = 0; j < prepared.length; j++) {
           const rowNumber = i + j + 2;
@@ -1100,6 +1103,23 @@ export async function processImportJob(jobId: number, limits: JobRunLimits = {})
             continue;
           }
 
+          // Closed = paid applies to import too: a spreadsheet cannot mint
+          // a closed lead/deal with no payment record.
+          const statusIn = String((prep.data as any).status || "").trim().toLowerCase();
+          const stageIn = String((prep.data as any).stage || "").trim().toLowerCase();
+          if ((entityType === "lead" && ["closed", "sold", "closed_paid"].includes(statusIn))
+            || (entityType === "opportunity" && (["closed", "sold", "closed_paid"].includes(statusIn) || ["closed", "sold", "closed_paid"].includes(stageIn)))) {
+            errorCount += 1;
+            await tx.insert(crmImportJobErrors).values({
+              jobId, rowNumber,
+              errors: JSON.stringify([{ message: "Closed status requires a linked payment record (closed = paid); import as an open status and close in the CRM" }]),
+              rawRow: JSON.stringify(rawRow),
+            } as any);
+            continue;
+          }
+          if (entityType === "lead" || entityType === "opportunity") {
+            (prep.data as any).programSlug = importProgram;
+          }
           const key =
             entityType === "lead"
               ? computeLeadDedupeKey(prep.data as any)
@@ -1108,20 +1128,31 @@ export async function processImportJob(jobId: number, limits: JobRunLimits = {})
                 : entityType === "contact"
                   ? computeContactDedupeKey(prep.data as any)
                   : computeBuyerDedupeKey(prep.data as any);
+          if ((entityType === "lead" || entityType === "opportunity") && !key.startsWith("v2:")) scrub.invalidIdentity += 1;
 
-          if (seenKeys.has(key)) {
-            errorCount += 1;
-            await tx.insert(crmImportJobErrors).values({
-              jobId,
-              rowNumber,
-              errors: JSON.stringify([{ message: "Duplicate row within import file" }]),
-              rawRow: JSON.stringify(rawRow),
-            } as any);
+          const first = seenInFile.get(key);
+          if (first) {
+            // Duplicate within file: fold its extra fields into the first
+            // occurrence (phone/notes from row 2 are not lost), count it
+            // in the scrub report, never create a second record.
+            scrub.duplicateWithinFile += 1;
+            skippedCount += 1;
+            if (onDuplicate !== "skip") {
+              const kind = entityType === "lead" ? "lead" : "opportunity";
+              Object.assign(first.data, mergeRecordFields(first.data, prep.data, kind as any));
+              if (first.existingId && !dryRun) {
+                const patch = mergeRecordFields(first.existingRow || {}, prep.data, kind as any);
+                if (Object.keys(patch).length) {
+                  if (entityType === "lead") await tx.update(leads).set({ ...patch, updatedAt: new Date() } as any).where(eq(leads.id, first.existingId));
+                  else if (entityType === "opportunity") await tx.update(properties).set({ ...patch, updatedAt: new Date() } as any).where(eq(properties.id, first.existingId));
+                }
+              }
+            }
             continue;
           }
-          seenKeys.add(key);
-
-          candidates.push({ rowNumber, rawRow, data: prep.data, key });
+          const candidate = { rowNumber, rawRow, data: prep.data, key, existingId: null as number | null, existingRow: null as any };
+          seenInFile.set(key, candidate);
+          candidates.push(candidate);
         }
 
         const keys = candidates.map((c) => c.key);
@@ -1143,19 +1174,47 @@ export async function processImportJob(jobId: number, limits: JobRunLimits = {})
           }
         }
 
+        // Legacy rows (null/old-format dedupe_key) are invisible to the key
+        // lookup; fall back to candidate identity matching so re-importing
+        // over pre-dedupe data merges instead of duplicating.
+        if (entityType === "lead" || entityType === "opportunity") {
+          for (const c of candidates) {
+            if (existingByKey.has(c.key)) continue;
+            const found = await findDuplicate(tx as any, entityType === "lead" ? "leads" : "properties", c.data);
+            if (found) existingByKey.set(c.key, found.row);
+          }
+        }
+
         for (const c of candidates) {
           const existing = existingByKey.get(c.key);
+          if (existing) { scrub.duplicateExisting += 1; (c as any).existingId = existing.id; (c as any).existingRow = existing; }
+          else scrub.netNew += 1;
 
           if (!existing) {
             if (!dryRun) {
-              if (entityType === "lead") {
-                await tx.insert(leads).values({ ...(c.data as any), dedupeKey: c.key } as any);
-              } else if (entityType === "opportunity") {
-                await tx.insert(properties).values({ ...(c.data as any), dedupeKey: c.key } as any);
+              if (entityType === "lead" || entityType === "opportunity") {
+                // Concurrent import/create race: the partial unique index
+                // (migration 0085) turns the loser into a no-op instead of
+                // a duplicate row.
+                const inserted = entityType === "lead"
+                  ? await tx.insert(leads).values({ ...(c.data as any), dedupeKey: c.key } as any)
+                      .onConflictDoNothing({ target: [leads.programSlug, leads.dedupeKey], where: sql`dedupe_key LIKE 'v2:%'` })
+                      .returning({ id: leads.id })
+                  : await tx.insert(properties).values({ ...(c.data as any), dedupeKey: c.key } as any)
+                      .onConflictDoNothing({ target: [properties.programSlug, properties.dedupeKey], where: sql`dedupe_key LIKE 'v2:%'` })
+                      .returning({ id: properties.id });
+                if (!inserted.length) {
+                  // Lost the race: count as merged duplicate, not created.
+                  createdCount -= 1; updatedCount += 1; scrub.netNew -= 1; scrub.duplicateExisting += 1;
+                } else {
+                  (c as any).existingId = inserted[0].id;
+                }
               } else if (entityType === "contact") {
-                await tx.insert(contacts).values({ ...(c.data as any), dedupeKey: c.key } as any);
+                await tx.insert(contacts).values({ ...(c.data as any), dedupeKey: c.key } as any)
+                  .onConflictDoNothing({ target: [(contacts as any).dedupeKey], where: sql`dedupe_key LIKE 'v2:%'` });
               } else {
-                await tx.insert(buyers).values({ ...(c.data as any), dedupeKey: c.key } as any);
+                await tx.insert(buyers).values({ ...(c.data as any), dedupeKey: c.key } as any)
+                  .onConflictDoNothing({ target: [(buyers as any).dedupeKey], where: sql`dedupe_key LIKE 'v2:%'` });
               }
             }
             createdCount += 1;
@@ -1172,22 +1231,25 @@ export async function processImportJob(jobId: number, limits: JobRunLimits = {})
             continue;
           }
 
-          const patch: any = { dedupeKey: c.key, updatedAt: new Date() };
-          for (const [k, v] of Object.entries(c.data)) {
-            if (k === "createdAt" || k === "updatedAt" || k === "id") continue;
-            const incoming = v as any;
-
-            if (onDuplicate === "overwrite") {
-              patch[k] = incoming ?? null;
-              continue;
+          let patch: any;
+          if (onDuplicate === "overwrite") {
+            patch = { dedupeKey: c.key, updatedAt: new Date() };
+            for (const [k, v] of Object.entries(c.data)) {
+              if (["createdAt", "updatedAt", "id", "programSlug"].includes(k)) continue;
+              // Overwrite never clears a do-not-contact flag.
+              if (["doNotCall", "doNotText", "doNotEmail"].includes(k)) { patch[k] = Boolean(existing[k]) || Boolean(v); continue; }
+              patch[k] = (v as any) ?? null;
             }
-
-            if (k === "notes") {
-              patch.notes = mergeNotes(existing.notes, incoming);
-              continue;
+          } else if (entityType === "lead" || entityType === "opportunity") {
+            // Canonical merge: fill blanks, append notes once, keep the
+            // more advanced status, revive archived/dead, stamp v2 key.
+            patch = { ...mergeRecordFields(existing, c.data, entityType === "lead" ? "lead" : "opportunity"), dedupeKey: c.key, updatedAt: new Date() };
+          } else {
+            patch = { dedupeKey: c.key, updatedAt: new Date() };
+            for (const [k, v] of Object.entries(c.data)) {
+              if (["createdAt", "updatedAt", "id"].includes(k)) continue;
+              patch[k] = k === "notes" ? mergeNotes(existing.notes, v as any) : mergeScalar(existing[k], v);
             }
-
-            patch[k] = mergeScalar(existing[k], incoming);
           }
 
           if (entityType === "lead") {
@@ -1224,6 +1286,7 @@ export async function processImportJob(jobId: number, limits: JobRunLimits = {})
         await tx
           .update(crmImportJobs)
           .set({
+            options: JSON.stringify({ ...options, scrubReport: { ...scrub, created: createdCount, merged: updatedCount, skipped: skippedCount, errors: errorCount } }),
             status: "completed",
             totalRows: parsed.rows.length,
             processedRows,
@@ -1440,4 +1503,44 @@ export function verifyExportToken(job: { tokenHash: string | null | undefined; e
     if (Number.isFinite(t) && t < Date.now()) return false;
   }
   return hashToken(token) === job.tokenHash;
+}
+
+/**
+ * Before-import scrub: validate + dedupe-check the whole file against
+ * itself and existing records, so the employee sees net-new vs duplicate
+ * counts BEFORE anything is written. Read-only.
+ */
+export async function previewImportScrub(
+  entityType: CrmEntityType,
+  rows: Record<string, unknown>[],
+  mapping: Record<string, string>,
+  opts: { programSlug?: string; defaultLeadSource?: string } = {},
+) {
+  const programSlug = String(opts.programSlug || "").trim() || "wholesaling";
+  const valid: any[] = [];
+  let invalidRows = 0;
+  for (const row of rows) {
+    const prep = mapAndValidateRow(entityType, row, mapping, {
+      defaultLeadSource: entityType === "lead" ? (opts.defaultLeadSource || "Import") : undefined,
+      deriveStateFromZip: entityType === "lead" || entityType === "opportunity",
+    });
+    if (!prep.ok) { invalidRows++; continue; }
+    if (entityType === "lead" || entityType === "opportunity") (prep.data as any).programSlug = programSlug;
+    valid.push(prep.data);
+  }
+  if (entityType !== "lead" && entityType !== "opportunity") {
+    const seen = new Set<string>(); let duplicateWithinFile = 0;
+    for (const d of valid) {
+      const k = entityType === "contact" ? computeContactDedupeKey(d) : computeBuyerDedupeKey(d);
+      if (seen.has(k)) duplicateWithinFile++; else seen.add(k);
+    }
+    return { totalRows: rows.length, validRows: valid.length, invalidRows, duplicateWithinFile, duplicateExisting: null, netNew: seen.size, programSlug };
+  }
+  // Existing identities in this program (key column + legacy address fields).
+  const tbl = entityType === "lead" ? sql`leads` : sql`properties`;
+  const existingRes: any = await db.execute(sql`
+    SELECT address, city, state, zip_code AS "zipCode", program_slug AS "programSlug"
+    FROM ${tbl} WHERE COALESCE(program_slug, 'wholesaling') = ${programSlug}`).catch(() => ({ rows: [] }));
+  const report = scrubReport(valid, existingRes.rows || []);
+  return { ...report, validRows: valid.length, invalidRows, programSlug };
 }

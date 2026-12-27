@@ -18,7 +18,7 @@ import { PipelineBoard } from "@/components/pipeline/PipelineBoard";
 import { useTruthfulCounts } from "@/hooks/useTruthfulCounts";
 import { useActiveProgram } from "@/lib/activeProgram";
 import { useActiveProgramConfig } from "@/lib/programConfig";
-import { boardColumnsForProgram } from "@shared/programs";
+import { boardColumnsForProgram, normalizeStage } from "@shared/programs";
 import { OpportunityPipelineCard } from "@/components/pipeline/OpportunityPipelineCard";
 import { EntityActivity } from "@/components/activity/EntityActivity";
 import { CrmImportExportDialog } from "@/components/crm/CrmImportExportDialog";
@@ -949,7 +949,7 @@ export default function Opportunities() {
       prop.state.toLowerCase().includes(searchQuery.toLowerCase());
     // Match on the canonical stage (falling back to legacy status aliases) so the
     // filter dropdown and the board speak the same language.
-    const propStage = String(prop.stage || statusFilterToStage(String(prop.status || "")) || "");
+    const propStage = normalizeStage(prop.stage || statusFilterToStage(String(prop.status || "")) || "");
     const matchesStatus = statusInFilter.length
       ? statusInFilter.some((v: string) => v === propStage || v === prop.status)
       : (statusFilter === "all" || propStage === statusFilter || prop.status === statusFilter);
@@ -1242,7 +1242,7 @@ export default function Opportunities() {
             columnCounts={!searchQuery && statusFilter === "all" && statusInFilter.length === 0 && dealTypeFilter === "all" ? truthful?.opportunitiesByStage ?? null : null}
             items={filteredProperties}
             getId={(p: any) => p.id}
-            getStatus={(p: any) => (p.stage ? String(p.stage) : p.status ? statusFilterToStage(String(p.status)) : null)}
+            getStatus={(p: any) => (p.stage ? normalizeStage(p.stage) : p.status ? statusFilterToStage(String(p.status)) : null)}
             emptyText="No opportunities"
             onMoveItem={(p: any, stage) => quickUpdatePropertyMutation.mutate({ id: p.id, data: { status: stage } })}
             renderItem={(p: any) => (

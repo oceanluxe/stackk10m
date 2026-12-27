@@ -253,23 +253,49 @@ async function executeAction(event: AutomationEvent, automationName: string, act
   }
 
 
-  if (actionType === "tag.add") {
+  if (actionType === "tag.add" || actionType === "tag.remove") {
     const tag = String(cfg.tag || "").trim();
     if (!tag) return { ok: false, kind: "tag", error: "Missing tag name" };
-    return { ok: true, kind: "tag", operation: "add", tag, entityType: event.entity?.type, entityId: event.entity?.id };
-  }
-
-  if (actionType === "tag.remove") {
-    const tag = String(cfg.tag || "").trim();
-    if (!tag) return { ok: false, kind: "tag", error: "Missing tag name" };
-    return { ok: true, kind: "tag", operation: "remove", tag, entityType: event.entity?.type, entityId: event.entity?.id };
+    // Real implementation (was fake-success): leads carry a tags array.
+    if (event.entity?.type !== "lead" || !event.entity?.id) {
+      return { ok: false, kind: "tag", error: "Tag actions only apply to leads" };
+    }
+    try {
+      const lead: any = await storage.getLeadById(event.entity.id);
+      if (!lead) return { ok: false, kind: "tag", error: "Lead not found" };
+      const current: string[] = Array.isArray(lead.tags) ? lead.tags.map(String) : [];
+      const next = actionType === "tag.add"
+        ? [...new Set([...current, tag])]
+        : current.filter((t) => t !== tag);
+      if (next.length !== current.length || next.some((t, i) => t !== current[i])) {
+        await storage.updateLead(event.entity.id, { tags: next } as any);
+      }
+      return { ok: true, kind: "tag", operation: actionType === "tag.add" ? "add" : "remove", tag, entityType: "lead", entityId: event.entity.id, tags: next };
+    } catch (e: any) {
+      return { ok: false, kind: "tag", error: String(e?.message || e) };
+    }
   }
 
   if (actionType === "stage.change") {
-    const stage = String(cfg.stage || "").trim();
+    const rawStage = String(cfg.stage || "").trim().toLowerCase();
+    const stage = rawStage === "disposition" ? "in_disposition" : rawStage === "negotiation" ? "negotiating" : rawStage;
     if (!stage) return { ok: false, kind: "stage", error: "Missing target stage" };
-    if (event.entity?.type !== "opportunity") return { ok: false, kind: "stage", error: "Stage change only applies to opportunities" };
-    return { ok: true, kind: "stage", targetStage: stage, entityType: event.entity?.type, entityId: event.entity?.id };
+    if (event.entity?.type !== "opportunity" || !event.entity?.id) return { ok: false, kind: "stage", error: "Stage change only applies to opportunities" };
+    // Closed = paid: automations cannot mint a closed deal.
+    if (["sold", "closed", "closed_paid"].includes(stage)) {
+      return { ok: false, kind: "stage", error: "Automations cannot move a deal to a closed stage (closed = paid)" };
+    }
+    try {
+      const opp: any = await storage.getPropertyById(event.entity.id);
+      if (!opp) return { ok: false, kind: "stage", error: "Opportunity not found" };
+      if (["dead", "voided"].includes(String(opp.stage || "").toLowerCase())) {
+        return { ok: false, kind: "stage", error: `Cannot move out of terminal stage '${opp.stage}'` };
+      }
+      await storage.updateProperty(event.entity.id, { stage, stageChangedAt: new Date(), lastActivityAt: new Date() } as any);
+      return { ok: true, kind: "stage", targetStage: stage, entityType: "opportunity", entityId: event.entity.id };
+    } catch (e: any) {
+      return { ok: false, kind: "stage", error: String(e?.message || e) };
+    }
   }
 
   if (actionType === "message.internal") {

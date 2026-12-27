@@ -8,6 +8,35 @@ import { db } from "../../db.js";
 import {
   planOpportunityAssetBackfill, type AssetRecord, type OpportunityRecord,
 } from "../../../shared/opportunity-asset.js";
+import { normalizeStreet } from "../intake/dedupe.js";
+
+/** Universal identity: normalized title/label within program. Address-like
+ * titles get street normalization ("123 Main St" == "123 Main Street"). */
+export function normalizeUniversalTitle(raw: unknown): string {
+  const s = String(raw || "").trim();
+  if (/^\d/.test(s)) return normalizeStreet(s.split(",")[0]);
+  return s.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+}
+export async function findUniversalOpportunityDuplicate(programSlug: string, title: string, leadId?: number | null) {
+  const key = normalizeUniversalTitle(title);
+  if (!key) return null;
+  const res: any = await db.execute(sql`
+    SELECT ${OPP_COLS} FROM opportunities
+    WHERE program_slug = ${programSlug || "wholesaling"}
+      AND (${leadId ? sql`lead_id = ${leadId}` : sql`false`} OR lower(title) LIKE ${"%" + key.split(" ").slice(0, 3).join("%") + "%"})
+    ORDER BY id ASC LIMIT 50`).catch(() => ({ rows: [] }));
+  return rows(res).find((r: any) =>
+    (leadId && Number(r.leadId) === Number(leadId)) || normalizeUniversalTitle(r.title) === key) || null;
+}
+export async function findAssetDuplicate(programSlug: string, type: string, label: string) {
+  const key = normalizeUniversalTitle(label);
+  if (!key) return null;
+  const res: any = await db.execute(sql`
+    SELECT ${ASSET_COLS} FROM assets
+    WHERE program_slug = ${programSlug || "wholesaling"} AND type = ${type || "generic"}
+    ORDER BY id ASC LIMIT 200`).catch(() => ({ rows: [] }));
+  return rows(res).find((r: any) => normalizeUniversalTitle(r.label) === key) || null;
+}
 
 const rows = (res: any): any[] => res?.rows || [];
 const OPP_COLS = sql`id, legacy_property_id AS "legacyPropertyId", program_slug AS "programSlug",
