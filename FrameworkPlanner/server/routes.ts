@@ -99,6 +99,8 @@ import {
   tasks, taskSlaRules, taskAudit, quarantinedRecords, insertTaskSlaRuleSchema,
   buyers
 } from "./shared-schema.js";
+// PARKED-COLUMNS-HOTFIX: prod-existing column subsets (see parked-columns-hotfix.ts)
+import { leadsProd, tasksProd } from "./parked-columns-hotfix.js";
 import { z } from "zod";
 import { computeArvFromComps, computeCommissionMath, computeDealMath, computeRepairTotal, commissionSnapshotInputSchema, underwritingSchemaV1, underwritingTemplateConfigSchema } from "../shared/underwriting.js";
 import {
@@ -160,6 +162,7 @@ import { opportunityAssetToLegacyShape, universalOpportunitiesEnabled, validateA
 import { applyBackfillPlan, createAsset, createUniversalOpportunity, getUniversalOpportunity, listAssets, listUniversalOpportunities, planBackfillFromDb, updateAsset, updateUniversalOpportunity } from "./services/opportunities/universal-store.js";
 import { SEED_PROGRAMS, WIZARD_STEPS, PROGRAM_BUILD_FORBIDDEN, ALL_PROGRAMS, canBuildPrograms, canUseGardenView, isGardenScope, moduleEnabledForProgram, programFeaturesForTier, scopeByProgram, seedProgram, validateCustomFieldValues, validateProgramConfig } from "../shared/programs.js";
 import { PROGRAM_DEPTH, SOFI_LANES, countByProgramStage, depthForProgram, mainPipeline, sofiBankingEstimate, validateStageAdvance } from "../shared/program-depth.js";
+import { registerWorkingProsRoutes } from "./working-pros-routes.js";
 import { buildPlaybookMarkdown, buildTrainingSheetMarkdown } from "../shared/program-playbooks.js";
 import { INVENTORY_ITEMS, inventoryBySku, inventorySummary, repairQuote, retailPrice, searchInventory } from "../shared/inventory.js";
 import { FEATURE_LABELS, INTERNAL_ONLY_FEATURES, activationProgress, setActivationStep, tenantFeatureForApiPath, validateBranding } from "../shared/tenant.js";
@@ -3859,13 +3862,13 @@ export async function registerRoutes(
           count(*) filter (where last_touch_at is null or last_touch_at < ${cutoff.toISOString()})::int as stale
         from leads
         where archived_at is null and status not in ('dead','voided','closed')
-          and (${scope.program}::text is null or ${scope.garden} or coalesce(program_slug,'wholesaling') = ${scope.program})
+          and (${scope.program}::text is null or ${scope.garden} or 'wholesaling' = ${scope.program}) /* PARKED-COLUMNS-HOTFIX */
       `);
       const staleTop = await db.execute(sql`
         select id, address, city, state, last_touch_at as "lastTouchAt"
         from leads
         where archived_at is null and status not in ('dead','voided','closed')
-          and (${scope.program}::text is null or ${scope.garden} or coalesce(program_slug,'wholesaling') = ${scope.program})
+          and (${scope.program}::text is null or ${scope.garden} or 'wholesaling' = ${scope.program}) /* PARKED-COLUMNS-HOTFIX */
           and (last_touch_at is null or last_touch_at < ${cutoff.toISOString()})
         order by last_touch_at asc nulls first
         limit 5
@@ -3873,7 +3876,7 @@ export async function registerRoutes(
       let byProgram:any[] = [];
       if (scope.garden) {
         try { const bp:any = await db.execute(sql`
-          select coalesce(program_slug,'wholesaling') as program, count(*)::int as leads
+          select 'wholesaling' as program, count(*)::int as leads /* PARKED-COLUMNS-HOTFIX */
           from leads where archived_at is null group by 1 order by 2 desc`);
           byProgram = bp.rows || []; } catch {}
       }
@@ -7044,11 +7047,11 @@ export async function registerRoutes(
     let leadStages: Array<string|null> = []; let oppStages: Array<string|null> = [];
     let leadsAvailable = true; let oppsAvailable = true;
     try {
-      const r: any = await db.execute(sql`SELECT status FROM leads WHERE program_slug = ${slug} AND archived_at IS NULL`);
+      const r: any = await db.execute(sql`SELECT status FROM leads WHERE ${slug} = 'wholesaling' AND archived_at IS NULL`); // PARKED-COLUMNS-HOTFIX
       leadStages = (r?.rows || []).map((x: any) => x.status);
     } catch { leadsAvailable = false; }
     try {
-      const r: any = await db.execute(sql`SELECT stage FROM properties WHERE program_slug = ${slug}`);
+      const r: any = await db.execute(sql`SELECT stage FROM properties WHERE ${slug} = 'wholesaling'`); // PARKED-COLUMNS-HOTFIX
       oppStages = (r?.rows || []).map((x: any) => x.stage);
     } catch { oppsAvailable = false; }
     return {
@@ -7188,6 +7191,11 @@ export async function registerRoutes(
         retail: retailPrice(inventoryBySku(sku)!, markup) });
     } catch (e:any) { res.status(500).json({ message:e.message }); }
   });
+  // Working Pros launch slice (Dec 27, 2026): jobs/pros/links/affiliates/
+  // dashboard + bot V3/extension ingest contract. Prod-safe storage
+  // (leads/contacts JSON envelope) until parked migrations apply.
+  // Build/prep only today — no hunting, minting, sending, or outreach.
+  registerWorkingProsRoutes({ app, reg, requireAuth, db, sql });
   // Radar → CRM intake. Radars authenticate with an lxrm_ API key (or a
   // session) and POST here; Discord stays the notification layer. Intake
   // validates per-program required fields, dedupes on source+externalId,
@@ -16343,7 +16351,7 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
       const whereClause = and(...whereParts);
       const limit = q.limit ?? 100;
       const offset = q.offset ?? 0;
-      const items = await db.select().from(tasks).where(whereClause)
+      const items = await db.select().from(tasksProd).where(whereClause)
         .orderBy(tasks.dueAt).limit(limit).offset(offset);
       const countRows = await db.select({ count: sql<number>`count(*)::int` }).from(tasks).where(whereClause);
       res.json({ items, total: Number((countRows as any)?.[0]?.count || 0) });
@@ -16539,7 +16547,7 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
 
       let checked = 0, escalated = 0, slaSet = 0;
       // Only tasks not already escalated and not completed, excluding quarantined.
-      const candidates = await db.select().from(tasks).where(and(
+      const candidates = await db.select().from(tasksProd).where(and(
         ne(tasks.status, "completed"),
         isNull(tasks.escalatedAt),
         quarantinedTaskExclusion(),
@@ -16553,7 +16561,7 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
         // Compute SLA due from creation (or existing slaDueAt).
         if (!t.slaDueAt) {
           const slaDue = new Date(new Date(t.createdAt).getTime() + rule.slaHours * 3600000);
-          await db.update(tasks).set({ slaDueAt: slaDue }).where(eq(tasks.id, t.id));
+          await db.update(tasksProd).set({ slaDueAt: slaDue }).where(eq(tasks.id, t.id));
           slaSet++;
           if (slaDue > now) continue;
         } else if (new Date(t.slaDueAt) > now) {
@@ -16561,7 +16569,7 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
         }
         // SLA breached and not yet escalated -> escalate once (no duplicates: escalatedAt gate).
         const escalateTo = rule.escalationUserId || t.assignedToUserId;
-        await db.update(tasks).set({
+        await db.update(tasksProd).set({
           escalatedAt: now,
           escalatedToUserId: escalateTo,
           triageStatus: "escalated",
@@ -19131,13 +19139,13 @@ reg("post", "/api/buyer-offers/:id/counter"); app.post("/api/buyer-offers/:id/co
       if (!Number.isInteger(userId) || userId <= 0) {
         return res.status(400).json({ message: "userId is required" });
       }
-      const leadRows = await db.select().from(leads).where(eq(leads.id, leadId)).limit(1);
+      const leadRows = await db.select().from(leadsProd).where(eq(leads.id, leadId)).limit(1);
       if (!leadRows.length) return res.status(404).json({ message: "Lead not found" });
       const target = await db.select().from(users).where(eq(users.id, userId)).limit(1);
       if (!target.length || !target[0].isActive) {
         return res.status(400).json({ message: "Cannot assign to an inactive or missing user" });
       }
-      await db.update(leads).set({ assignedTo: userId }).where(eq(leads.id, leadId));
+      await db.update(leadsProd).set({ assignedTo: userId }).where(eq(leads.id, leadId));
       await db.insert(assignmentLog).values({
         leadId,
         assignedToUserId: userId,
@@ -19159,7 +19167,7 @@ reg("post", "/api/buyer-offers/:id/counter"); app.post("/api/buyer-offers/:id/co
       const { eq } = await import("drizzle-orm");
       const leadId = Number(req.params.id);
       const { reason } = req.body || {};
-      await db.update(leads).set({ assignedTo: null }).where(eq(leads.id, leadId));
+      await db.update(leadsProd).set({ assignedTo: null }).where(eq(leads.id, leadId));
       await db.insert(assignmentLog).values({
         leadId,
         assignedToUserId: null,
@@ -19193,7 +19201,7 @@ reg("post", "/api/buyer-offers/:id/counter"); app.post("/api/buyer-offers/:id/co
       if (!target.length || !target[0].isActive) {
         return res.status(400).json({ message: "Cannot assign to an inactive or missing user" });
       }
-      await db.update(leads).set({ assignedTo: userId }).where(inArray(leads.id, leadIds));
+      await db.update(leadsProd).set({ assignedTo: userId }).where(inArray(leads.id, leadIds));
       await db.insert(assignmentLog).values(
         leadIds.map((leadId) => ({
           leadId,

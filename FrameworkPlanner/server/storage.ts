@@ -29,6 +29,11 @@ import {
   type CommissionSnapshot, type InsertCommissionSnapshot,
   storedFiles, type StoredFile, type InsertStoredFile
 } from "./shared-schema.js";
+// PARKED-COLUMNS-HOTFIX: prod-existing column subsets (see parked-columns-hotfix.ts)
+import {
+  leadsProd, propertiesProd, campaignsProd, contractsProd, tasksProd, buyersProd,
+  fillParkedFields, fillParkedRows, stripParkedFields, parkedProgramSlugWhere,
+} from "./parked-columns-hotfix.js";
 import { 
   type Lead, type InsertLead, 
   type LeadNote, type InsertLeadNote,
@@ -932,9 +937,9 @@ const AUTOMATION_CONFIG_CACHE_TTL_MS = 30_000;
 export class DatabaseStorage implements IStorage {
   // Leads
   async getLeads(limit?: number, offset: number = 0): Promise<Lead[]> {
-    let q: any = db.select().from(leads);
+    let q: any = db.select().from(leadsProd);
     if (typeof limit === "number") q = q.limit(limit).offset(offset);
-    return q as unknown as Promise<Lead[]>;
+    return fillParkedRows("leads", await q) as unknown as Lead[]; // PARKED-COLUMNS-HOTFIX
   }
 
   async listLeads(input: {
@@ -1007,7 +1012,7 @@ export class DatabaseStorage implements IStorage {
     }
 
     const programSlug = String((input as any).programSlug || "").trim();
-    if (programSlug) whereParts.push(eq((leads as any).programSlug, programSlug));
+    if (programSlug) whereParts.push(parkedProgramSlugWhere(programSlug)); // PARKED-COLUMNS-HOTFIX
     const zip = String(input.zip || "").trim();
     if (zip) whereParts.push(eq(leads.zipCode, zip));
 
@@ -1114,10 +1119,10 @@ export class DatabaseStorage implements IStorage {
     else if (sortKey === "assigned_user") orderByParts.push(sql`${leads.assignedTo} ${dirSql} NULLS LAST`, desc(leads.createdAt), desc(leads.id));
     else orderByParts.push(desc(leads.createdAt), desc(leads.id));
 
-    let q: any = db.select().from(leads);
+    let q: any = db.select().from(leadsProd);
     if (whereClause) q = q.where(whereClause);
     q = q.orderBy(...orderByParts).limit(limit).offset(offset);
-    const items = (await q) as unknown as Lead[];
+    const items = fillParkedRows("leads", await q) as unknown as Lead[]; // PARKED-COLUMNS-HOTFIX
 
     let cq: any = db.select({ count: sql<number>`count(*)::int` }).from(leads);
     if (whereClause) cq = cq.where(whereClause);
@@ -1150,24 +1155,24 @@ export class DatabaseStorage implements IStorage {
     return undefined;
   }
   async getLeadById(id: number): Promise<Lead | undefined> {
-    const result = await db.select().from(leads).where(eq(leads.id, id)).limit(1);
-    return result[0];
+    const result = await db.select().from(leadsProd).where(eq(leads.id, id)).limit(1);
+    return result[0] ? fillParkedFields("leads", result[0]) : result[0]; // PARKED-COLUMNS-HOTFIX
   }
 
   async createLead(lead: InsertLead): Promise<Lead> {
     const patch = relasPatch(lead as any);
-    const result = await db.insert(leads).values({ ...(lead as any), ...patch }).returning();
+    const result = await db.insert(leadsProd).values(stripParkedFields("leads", { ...(lead as any), ...patch })).returning(); // PARKED-COLUMNS-HOTFIX
     if (result[0]) await snapshotRelasScore("lead", result[0].id, patch, null);
-    return result[0];
+    return result[0] ? fillParkedFields("leads", result[0]) : result[0]; // PARKED-COLUMNS-HOTFIX
   }
 
   async updateLead(id: number, lead: Partial<InsertLead>): Promise<Lead> {
     const before = await this.getLeadById(id);
     const merged: any = { ...(before as any), ...(lead as any) };
     const patch = relasPatch(merged);
-    const result = await db.update(leads).set({ ...(lead as any), ...patch }).where(eq(leads.id, id)).returning();
+    const result = await db.update(leadsProd).set(stripParkedFields("leads", { ...(lead as any), ...patch })).where(eq(leads.id, id)).returning(); // PARKED-COLUMNS-HOTFIX
     if (result[0]) await snapshotRelasScore("lead", id, patch, (before as any)?.relasScore ?? null);
-    return result[0];
+    return result[0] ? fillParkedFields("leads", result[0]) : result[0]; // PARKED-COLUMNS-HOTFIX
   }
 
   async deleteLead(id: number): Promise<void> {
@@ -1590,17 +1595,17 @@ export class DatabaseStorage implements IStorage {
   }
 
   async getCampaigns(userId: number): Promise<Campaign[]> {
-    return db.select().from(campaigns).where(eq(campaigns.userId, userId)).orderBy(desc(campaigns.createdAt));
+    return fillParkedRows("campaigns", await db.select().from(campaignsProd).where(eq(campaigns.userId, userId)).orderBy(desc(campaigns.createdAt))); // PARKED-COLUMNS-HOTFIX
   }
 
   async createCampaign(input: InsertCampaign): Promise<Campaign> {
-    const result = await db.insert(campaigns).values(input as any).returning();
-    return result[0];
+    const result = await db.insert(campaignsProd).values(stripParkedFields("campaigns", input as any)).returning(); // PARKED-COLUMNS-HOTFIX
+    return result[0] ? fillParkedFields("campaigns", result[0]) : result[0]; // PARKED-COLUMNS-HOTFIX
   }
 
   async updateCampaign(id: number, patch: Partial<InsertCampaign>): Promise<Campaign> {
-    const result = await db.update(campaigns).set({ ...patch, updatedAt: new Date() } as any).where(eq(campaigns.id, id)).returning();
-    return result[0];
+    const result = await db.update(campaignsProd).set(stripParkedFields("campaigns", { ...patch, updatedAt: new Date() } as any)).where(eq(campaigns.id, id)).returning(); // PARKED-COLUMNS-HOTFIX
+    return result[0] ? fillParkedFields("campaigns", result[0]) : result[0]; // PARKED-COLUMNS-HOTFIX
   }
 
   async deleteCampaign(id: number): Promise<void> {
@@ -1710,20 +1715,20 @@ export class DatabaseStorage implements IStorage {
 
   // Properties
   async getProperties(limit?: number, offset: number = 0, assignedTo?: number): Promise<Property[]> {
-    let q: any = db.select().from(properties);
+    let q: any = db.select().from(propertiesProd);
     if (typeof assignedTo === "number" && Number.isFinite(assignedTo)) q = q.where(eq(properties.assignedTo, assignedTo));
     if (typeof limit === "number") q = q.limit(limit).offset(offset);
-    return q as unknown as Promise<Property[]>;
+    return fillParkedRows("properties", await q) as unknown as Property[]; // PARKED-COLUMNS-HOTFIX
   }
 
   async getPropertyById(id: number): Promise<Property | undefined> {
-    const result = await db.select().from(properties).where(eq(properties.id, id)).limit(1);
-    return result[0];
+    const result = await db.select().from(propertiesProd).where(eq(properties.id, id)).limit(1);
+    return result[0] ? fillParkedFields("properties", result[0]) : result[0]; // PARKED-COLUMNS-HOTFIX
   }
 
   async getPropertyBySourceLeadId(sourceLeadId: number): Promise<Property | undefined> {
-    const result = await db.select().from(properties).where(eq(properties.sourceLeadId, sourceLeadId)).limit(1);
-    return result[0];
+    const result = await db.select().from(propertiesProd).where(eq(properties.sourceLeadId, sourceLeadId)).limit(1);
+    return result[0] ? fillParkedFields("properties", result[0]) : result[0]; // PARKED-COLUMNS-HOTFIX
   }
 
   async getPropertiesBySourceLeadIds(sourceLeadIds: number[]): Promise<Array<{ id: number; sourceLeadId: number }>> {
@@ -1741,9 +1746,9 @@ export class DatabaseStorage implements IStorage {
       ? await this.getLeadById((property as any).sourceLeadId) : undefined;
     const mergedCreate:any = { ...(sourceLead as any), ...(property as any) };
     const patch = { ...opportunityFinancialPatch(mergedCreate), ...relasPatch(mergedCreate) };
-    const result = await db.insert(properties).values({ ...(property as any), ...patch }).returning();
+    const result = await db.insert(propertiesProd).values(stripParkedFields("properties", { ...(property as any), ...patch })).returning(); // PARKED-COLUMNS-HOTFIX
     if (result[0]) await snapshotRelasScore("opportunity", result[0].id, patch, null);
-    return result[0];
+    return result[0] ? fillParkedFields("properties", result[0]) : result[0]; // PARKED-COLUMNS-HOTFIX
   }
 
   async updateProperty(id: number, property: Partial<InsertProperty>): Promise<Property> {
@@ -1751,16 +1756,16 @@ export class DatabaseStorage implements IStorage {
     const merged: any = { ...(before as any), ...(property as any) };
     const sourceLead = merged.sourceLeadId ? await this.getLeadById(merged.sourceLeadId) : undefined;
     const patch = { ...opportunityFinancialPatch(merged), ...relasPatch({ ...(sourceLead as any), ...merged }) };
-    const result = await db.update(properties).set({ ...(property as any), ...patch }).where(eq(properties.id, id)).returning();
+    const result = await db.update(propertiesProd).set(stripParkedFields("properties", { ...(property as any), ...patch })).where(eq(properties.id, id)).returning(); // PARKED-COLUMNS-HOTFIX
     if (result[0]) await snapshotRelasScore("opportunity", id, patch, (before as any)?.relasScore ?? null);
     // Slice 3: dated follow-up on stage change (only with a real assignee as creator)
     try {
       const stageChanged = (property as any).stage && before && (property as any).stage !== (before as any).stage;
       const fu = stageChanged ? followUpForStageChange((property as any).stage) : null;
       const creator = Number(result[0]?.assignedTo || (before as any)?.assignedTo || 0);
-      if (fu && creator > 0) await db.insert(tasks).values({ title: fu.title, type: fu.type, dueAt: fu.dueAt, status: "open", relatedEntityType: "opportunity", relatedEntityId: id, assignedToUserId: creator, createdBy: creator } as any);
+      if (fu && creator > 0) await db.insert(tasksProd).values({ title: fu.title, type: fu.type, dueAt: fu.dueAt, status: "open", relatedEntityType: "opportunity", relatedEntityId: id, assignedToUserId: creator, createdBy: creator } as any);
     } catch {}
-    return result[0];
+    return result[0] ? fillParkedFields("properties", result[0]) : result[0]; // PARKED-COLUMNS-HOTFIX
   }
 
   async deleteProperty(id: number): Promise<void> {
@@ -2190,42 +2195,42 @@ export class DatabaseStorage implements IStorage {
   async getContracts(limit?: number, offset: number = 0, opts?: { includeArchived?: boolean }): Promise<Contract[]> {
     // Item 7 (2026-09-16 audit): archived contracts are excluded by default;
     // callers opt in explicitly.
-    let q: any = db.select().from(contracts);
+    let q: any = db.select().from(contractsProd);
     if (!opts?.includeArchived) q = q.where(isNull(contracts.archivedAt));
     if (typeof limit === "number") q = q.limit(limit).offset(offset);
-    return q as unknown as Promise<Contract[]>;
+    return fillParkedRows("contracts", await q) as unknown as Contract[]; // PARKED-COLUMNS-HOTFIX
   }
 
   async getContractsByPropertyId(propertyId: number, limit?: number, offset: number = 0, opts?: { includeArchived?: boolean }): Promise<Contract[]> {
-    let q: any = db.select().from(contracts).where(eq(contracts.propertyId, propertyId));
+    let q: any = db.select().from(contractsProd).where(eq(contracts.propertyId, propertyId));
     if (!opts?.includeArchived) q = q.where(and(eq(contracts.propertyId, propertyId), isNull(contracts.archivedAt)));
     if (typeof limit === "number") q = q.limit(limit).offset(offset);
-    return q as unknown as Promise<Contract[]>;
+    return fillParkedRows("contracts", await q) as unknown as Contract[]; // PARKED-COLUMNS-HOTFIX
   }
 
   async archiveContract(id: number, archived: boolean): Promise<Contract | undefined> {
     // Item 7: genuine archive/unarchive — the list endpoints exclude archived.
     const result = await db
-      .update(contracts)
+      .update(contractsProd)
       .set({ archivedAt: archived ? new Date() : null } as any)
       .where(eq(contracts.id, id))
       .returning();
-    return result[0];
+    return result[0] ? fillParkedFields("contracts", result[0]) : result[0]; // PARKED-COLUMNS-HOTFIX
   }
 
   async getContractById(id: number): Promise<Contract | undefined> {
-    const result = await db.select().from(contracts).where(eq(contracts.id, id)).limit(1);
-    return result[0];
+    const result = await db.select().from(contractsProd).where(eq(contracts.id, id)).limit(1);
+    return result[0] ? fillParkedFields("contracts", result[0]) : result[0]; // PARKED-COLUMNS-HOTFIX
   }
 
   async createContract(contract: InsertContract): Promise<Contract> {
-    const result = await db.insert(contracts).values(contract as any).returning();
-    return result[0];
+    const result = await db.insert(contractsProd).values(stripParkedFields("contracts", contract as any)).returning(); // PARKED-COLUMNS-HOTFIX
+    return result[0] ? fillParkedFields("contracts", result[0]) : result[0]; // PARKED-COLUMNS-HOTFIX
   }
 
   async updateContract(id: number, contract: Partial<InsertContract>): Promise<Contract> {
-    const result = await db.update(contracts).set(contract as any).where(eq(contracts.id, id)).returning();
-    return result[0];
+    const result = await db.update(contractsProd).set(stripParkedFields("contracts", contract as any)).where(eq(contracts.id, id)).returning(); // PARKED-COLUMNS-HOTFIX
+    return result[0] ? fillParkedFields("contracts", result[0]) : result[0]; // PARKED-COLUMNS-HOTFIX
   }
 
   async deleteContract(id: number): Promise<void> {
@@ -3526,15 +3531,15 @@ export class DatabaseStorage implements IStorage {
   // Buyers
   async getBuyers(limit?: number, offset: number = 0): Promise<Buyer[]> {
     // Newest first so freshly added buyers are immediately visible in the CRM list.
-    let q: any = db.select().from(buyers).orderBy(desc(buyers.id));
+    let q: any = db.select().from(buyersProd).orderBy(desc(buyers.id));
     // No limit passed = no cap. Callers that page must pass an explicit limit.
     if (typeof limit === "number") q = q.limit(limit).offset(offset);
-    return q as unknown as Promise<Buyer[]>;
+    return fillParkedRows("buyers", await q) as unknown as Buyer[]; // PARKED-COLUMNS-HOTFIX
   }
 
   async getBuyerById(id: number): Promise<Buyer | undefined> {
-    const result = await db.select().from(buyers).where(eq(buyers.id, id)).limit(1);
-    return result[0];
+    const result = await db.select().from(buyersProd).where(eq(buyers.id, id)).limit(1);
+    return result[0] ? fillParkedFields("buyers", result[0]) : result[0]; // PARKED-COLUMNS-HOTFIX
   }
 
   async createBuyer(buyer: InsertBuyer): Promise<Buyer> {
@@ -3543,32 +3548,31 @@ export class DatabaseStorage implements IStorage {
     // existing row instead of inserting a duplicate buyer.
     const { buyerDedupeKey } = await import("./services/buyer-dedupe.js");
     const key = (buyer as any).dedupeKey?.trim() || buyerDedupeKey(buyer as any);
-    const values = { ...(buyer as any), dedupeKey: key || null };
+    const values = stripParkedFields("buyers", { ...(buyer as any), dedupeKey: key || null }); // PARKED-COLUMNS-HOTFIX
     const inserted = await db
-      .insert(buyers)
+      .insert(buyersProd)
       .values(values)
       .onConflictDoNothing({
         target: [buyers.dedupeKey],
         where: isNotNull(buyers.dedupeKey),
       })
       .returning();
-    if (inserted[0]) return inserted[0];
+    if (inserted[0]) return fillParkedFields("buyers", inserted[0]); // PARKED-COLUMNS-HOTFIX
     // Conflict: someone already holds this key — return the existing buyer.
     const [existing] = await db
-      .select()
-      .from(buyers)
+      .select().from(buyersProd)
       .where(eq(buyers.dedupeKey, key))
       .limit(1);
-    if (existing) return existing;
+    if (existing) return fillParkedFields("buyers", existing); // PARKED-COLUMNS-HOTFIX
     // Extremely rare race (key cleared between insert and select): fall back
     // to a plain insert so the hard create invariant in the route still holds.
-    const retry = await db.insert(buyers).values(values).returning();
-    return retry[0];
+    const retry = await db.insert(buyersProd).values(values).returning();
+    return retry[0] ? fillParkedFields("buyers", retry[0]) : retry[0]; // PARKED-COLUMNS-HOTFIX
   }
 
   async updateBuyer(id: number, buyer: Partial<InsertBuyer>): Promise<Buyer> {
-    const result = await db.update(buyers).set(buyer as any).where(eq(buyers.id, id)).returning();
-    return result[0];
+    const result = await db.update(buyersProd).set(stripParkedFields("buyers", buyer as any)).where(eq(buyers.id, id)).returning(); // PARKED-COLUMNS-HOTFIX
+    return result[0] ? fillParkedFields("buyers", result[0]) : result[0]; // PARKED-COLUMNS-HOTFIX
   }
 
   async deleteBuyer(id: number): Promise<void> {
@@ -3845,11 +3849,11 @@ export class DatabaseStorage implements IStorage {
 
   async setBuyerDnc(buyerId: number, dnc: boolean): Promise<Buyer> {
     const result = await db
-      .update(buyers)
+      .update(buyersProd)
       .set({ doNotCall: dnc, dncUpdatedAt: new Date(), updatedAt: new Date() } as any)
       .where(eq(buyers.id, buyerId))
       .returning();
-    return result[0];
+    return result[0] ? fillParkedFields("buyers", result[0]) : result[0]; // PARKED-COLUMNS-HOTFIX
   }
 
   private mapCallSessionRow(row: any): CallSession {
@@ -4072,7 +4076,7 @@ export class DatabaseStorage implements IStorage {
     if (input.type) whereParts.push(eq(tasks.type, input.type));
     if (input.priority) whereParts.push(eq(tasks.priority, input.priority));
     if (input.relatedEntityType) whereParts.push(eq(tasks.relatedEntityType, input.relatedEntityType));
-    if ((input as any).programSlug) whereParts.push(eq((tasks as any).programSlug, String((input as any).programSlug)));
+    if ((input as any).programSlug) whereParts.push(parkedProgramSlugWhere(String((input as any).programSlug))); // PARKED-COLUMNS-HOTFIX
     if (typeof input.relatedEntityId === "number") whereParts.push(eq(tasks.relatedEntityId, input.relatedEntityId));
 
     if (!input.status && !input.includeCompleted) {
@@ -4084,13 +4088,13 @@ export class DatabaseStorage implements IStorage {
 
     const whereClause = whereParts.length ? and(...whereParts) : undefined;
 
-    let q: any = db.select().from(tasks);
+    let q: any = db.select().from(tasksProd);
     if (whereClause) q = q.where(whereClause);
     q = q
       .orderBy(sql`due_at is null`, asc(tasks.dueAt), desc(tasks.createdAt))
       .limit(limit)
       .offset(offset);
-    const items = (await q) as unknown as Task[];
+    const items = fillParkedRows("tasks", await q) as unknown as Task[]; // PARKED-COLUMNS-HOTFIX
 
     let cq: any = db.select({ count: sql<number>`count(*)::int` }).from(tasks);
     if (whereClause) cq = cq.where(whereClause);
@@ -4101,13 +4105,13 @@ export class DatabaseStorage implements IStorage {
   }
 
   async getTaskById(id: number): Promise<Task | undefined> {
-    const result = await db.select().from(tasks).where(eq(tasks.id, id)).limit(1);
-    return result[0] as any;
+    const result = await db.select().from(tasksProd).where(eq(tasks.id, id)).limit(1);
+    return (result[0] ? fillParkedFields("tasks", result[0]) : result[0]) as any; // PARKED-COLUMNS-HOTFIX
   }
 
   async createTask(input: InsertTask): Promise<Task> {
-    const result = await db.insert(tasks).values(input as any).returning();
-    return result[0] as any;
+    const result = await db.insert(tasksProd).values(stripParkedFields("tasks", input as any)).returning(); // PARKED-COLUMNS-HOTFIX
+    return (result[0] ? fillParkedFields("tasks", result[0]) : result[0]) as any; // PARKED-COLUMNS-HOTFIX
   }
 
   async updateTask(id: number, patch: Partial<InsertTask>): Promise<Task> {
@@ -4117,8 +4121,8 @@ export class DatabaseStorage implements IStorage {
       updates.reminderSentAt = null;
       updates.overdueAlertSentAt = null;
     }
-    const result = await db.update(tasks).set(updates).where(eq(tasks.id, id)).returning();
-    return result[0] as any;
+    const result = await db.update(tasksProd).set(stripParkedFields("tasks", updates)).where(eq(tasks.id, id)).returning(); // PARKED-COLUMNS-HOTFIX
+    return (result[0] ? fillParkedFields("tasks", result[0]) : result[0]) as any; // PARKED-COLUMNS-HOTFIX
   }
 
   async deleteTask(id: number): Promise<void> {
@@ -4129,7 +4133,7 @@ export class DatabaseStorage implements IStorage {
     const now = new Date();
     const status = String(input.status || "completed");
     const result = await db
-      .update(tasks)
+      .update(tasksProd)
       .set({
         status,
         completedAt: input.completedAt,
@@ -4139,7 +4143,7 @@ export class DatabaseStorage implements IStorage {
       } as any)
       .where(eq(tasks.id, id))
       .returning();
-    return result[0] as any;
+    return (result[0] ? fillParkedFields("tasks", result[0]) : result[0]) as any; // PARKED-COLUMNS-HOTFIX
   }
 
   async listTelephonyMedia(userId: number, kind: string, limit: number = 50): Promise<CallMedia[]> {
@@ -4930,11 +4934,10 @@ export class DatabaseStorage implements IStorage {
 
   // Tasks
   async getTasksByRelatedEntity(entityType: string, entityId: number): Promise<Task[]> {
-    return db
-      .select()
-      .from(tasks)
+    return fillParkedRows("tasks", await db // PARKED-COLUMNS-HOTFIX
+      .select().from(tasksProd)
       .where(and(eq(tasks.relatedEntityType, entityType), eq(tasks.relatedEntityId, entityId)))
-      .orderBy(desc(tasks.createdAt));
+      .orderBy(desc(tasks.createdAt)));
   }
 
   // ===================== Documentation (playbook) =====================

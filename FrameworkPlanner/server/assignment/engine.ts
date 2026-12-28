@@ -21,6 +21,8 @@ import {
   userCapacity,
   users,
 } from "../shared-schema.js";
+// PARKED-COLUMNS-HOTFIX: prod-existing column subsets (see parked-columns-hotfix.ts)
+import { leadsProd } from "../parked-columns-hotfix.js";
 import {
   ASSIGNMENT_RULE_TYPES,
   normalizeState,
@@ -305,7 +307,7 @@ export async function persistAssignment(
   assignedBy: number | null,
 ): Promise<void> {
   if (decision.assignedToUserId != null) {
-    await db.update(leads).set({ assignedTo: decision.assignedToUserId }).where(eq(leads.id, leadId));
+    await db.update(leadsProd).set({ assignedTo: decision.assignedToUserId }).where(eq(leads.id, leadId));
   }
   await db.insert(assignmentLog).values({
     leadId,

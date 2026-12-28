@@ -283,8 +283,92 @@ describe("queue drain", () => {
     expect(resolveDrainJobDelayMs(null)).toBe(35000);
   });
 
+  it("resolves the drain time budget from explicit input", async () => {
+    const { resolveDrainBudgetMs } = await import("../server/cron/skip-trace-daily-enrichment.js");
+    expect(resolveDrainBudgetMs(90000)).toBe(90000);
+    expect(resolveDrainBudgetMs(0)).toBe(0);
+    expect(resolveDrainBudgetMs(150000.9)).toBe(150000);
+  });
+
+  it("falls back to env then default 150000ms for the drain time budget", async () => {
+    const { resolveDrainBudgetMs } = await import("../server/cron/skip-trace-daily-enrichment.js");
+    vi.stubEnv("SKIP_TRACE_DRAIN_BUDGET_MS", "90000");
+    expect(resolveDrainBudgetMs()).toBe(90000);
+    vi.stubEnv("SKIP_TRACE_DRAIN_BUDGET_MS", "");
+    expect(resolveDrainBudgetMs()).toBe(150000);
+    expect(resolveDrainBudgetMs(null)).toBe(150000);
+  });
+
+  it("starts drain jobs only within the time budget", async () => {
+    const { shouldStartDrainJob } = await import("../server/cron/skip-trace-daily-enrichment.js");
+    expect(shouldStartDrainJob(0, 150000)).toBe(true);
+    expect(shouldStartDrainJob(150000, 150000)).toBe(true);
+    expect(shouldStartDrainJob(150001, 150000)).toBe(false);
+    expect(shouldStartDrainJob(999999, 0)).toBe(true);
+  });
+
   it("exports the drain function", async () => {
     const mod = await import("../server/cron/skip-trace-daily-enrichment.js");
     expect(typeof mod.drainSkipTraceQueue).toBe("function");
+  });
+
+  it("requires every trace field to be non-blank", async () => {
+    const { hasRequiredTraceFields } = await import("../server/cron/skip-trace-daily-enrichment.js");
+    const full = { ownerName: "Jane Doe", address: "1 Main St", city: "Orlando", state: "FL", zipCode: "32801" };
+    expect(hasRequiredTraceFields(full)).toBe(true);
+    for (const k of Object.keys(full) as Array<keyof typeof full>) {
+      expect(hasRequiredTraceFields({ ...full, [k]: "" })).toBe(false);
+      expect(hasRequiredTraceFields({ ...full, [k]: "   " })).toBe(false);
+      expect(hasRequiredTraceFields({ ...full, [k]: null })).toBe(false);
+      expect(hasRequiredTraceFields({ ...full, [k]: undefined })).toBe(false);
+    }
+    expect(hasRequiredTraceFields({})).toBe(false);
+  });
+
+  it("resolves the drain skip cap from explicit input, env, then default 100", async () => {
+    const { resolveDrainSkipCap } = await import("../server/cron/skip-trace-daily-enrichment.js");
+    expect(resolveDrainSkipCap(25)).toBe(25);
+    expect(resolveDrainSkipCap(0)).toBe(0);
+    expect(resolveDrainSkipCap(10.9)).toBe(10);
+    vi.stubEnv("SKIP_TRACE_DRAIN_SKIP_CAP", "40");
+    expect(resolveDrainSkipCap()).toBe(40);
+    vi.stubEnv("SKIP_TRACE_DRAIN_SKIP_CAP", "");
+    expect(resolveDrainSkipCap()).toBe(100);
+    expect(resolveDrainSkipCap(null)).toBe(100);
+  });
+
+  it("skips incomplete jobs without consuming batch slots", async () => {
+    const { planDrainCandidates } = await import("../server/cron/skip-trace-daily-enrichment.js");
+    // Clogged front: 4 incomplete jobs ahead of runnable ones, batch of 4.
+    const candidates = [
+      { id: 1, traceable: false }, { id: 2, traceable: false },
+      { id: 3, traceable: false }, { id: 4, traceable: false },
+      { id: 5, traceable: true }, { id: 6, traceable: true },
+      { id: 7, traceable: true }, { id: 8, traceable: true },
+      { id: 9, traceable: true },
+    ];
+    const plan = planDrainCandidates(candidates, 4, 100);
+    expect(plan.skipIds).toEqual([1, 2, 3, 4]);
+    expect(plan.runIds).toEqual([5, 6, 7, 8]);
+  });
+
+  it("respects the skip cap and still fills the batch behind it", async () => {
+    const { planDrainCandidates } = await import("../server/cron/skip-trace-daily-enrichment.js");
+    const candidates = [
+      ...Array.from({ length: 10 }, (_, i) => ({ id: i + 1, traceable: false })),
+      { id: 11, traceable: true }, { id: 12, traceable: true },
+    ];
+    const plan = planDrainCandidates(candidates, 2, 3);
+    expect(plan.skipIds).toEqual([1, 2, 3]);
+    expect(plan.runIds).toEqual([11, 12]);
+    // Cap 0 disables skip-marking; runnable jobs are still planned.
+    expect(planDrainCandidates(candidates, 2, 0)).toEqual({ skipIds: [], runIds: [11, 12] });
+  });
+
+  it("plans nothing for an empty queue and caps runs at the batch limit", async () => {
+    const { planDrainCandidates } = await import("../server/cron/skip-trace-daily-enrichment.js");
+    expect(planDrainCandidates([], 4, 100)).toEqual({ skipIds: [], runIds: [] });
+    const all = Array.from({ length: 9 }, (_, i) => ({ id: i + 1, traceable: true }));
+    expect(planDrainCandidates(all, 4, 100).runIds).toEqual([1, 2, 3, 4]);
   });
 });
