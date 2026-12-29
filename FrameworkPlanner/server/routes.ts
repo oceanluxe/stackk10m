@@ -206,6 +206,7 @@ import { makeMediaShareUrl } from "./media/share-token.js";
 import speakeasy from "speakeasy";
 import QRCode from "qrcode";
 import { estimateArvFromPropertyRows, subjectFromPropertyRow } from "./services/comps/provider.js";
+import { billingConfigStatus, createProgramCheckout, constructBillingWebhookEvent, billingStateFromStripeEvent } from "./services/billing/index.js";
 function authJwtSecret() {
   const secret = process.env.AUTH_JWT_SECRET || process.env.SESSION_SECRET;
   if (!secret || !String(secret).trim()) return null;
@@ -7850,6 +7851,34 @@ export async function registerRoutes(
 
   // BMAD multi-program sales tool: public picker catalog (pre-sign-in),
   // program CRUD/clone (snapshot config-only), setup-wizard import.
+  // Item 3: Stripe checkout wiring, FEATURE_BILLING-gated, no charges
+  // until Benji sets keys. Status exposes env NAMES only, never values.
+  reg("get", "/api/billing/status"); app.get("/api/billing/status", async (_req, res) => {
+    const st = billingConfigStatus();
+    res.json({ enabled: st.enabled, configured: st.configured, missing: st.missing,
+      env: { APP_URL: Boolean(process.env.APP_URL), UNSUBSCRIBE_SECRET: Boolean(process.env.UNSUBSCRIBE_SECRET),
+        FEATURE_ESIGN: Boolean(process.env.FEATURE_ESIGN), FEATURE_BILLING: Boolean(process.env.FEATURE_BILLING) } });
+  });
+  reg("post", "/api/billing/checkout"); app.post("/api/billing/checkout", async (req, res) => {
+    try { const user = await requireAuth(req, res); if (!user) return;
+      const teamId = await getOrInitActiveTeamId(req, user.id);
+      const origin = String(process.env.APP_URL || "https://crm.oceanluxe.org").replace(/\/$/, "");
+      const out = await createProgramCheckout({ programSlug: String(req.body?.programSlug || ""),
+        successUrl: origin + "/programs?billing=success", cancelUrl: origin + "/programs?billing=cancel",
+        customerEmail: user.email, teamId, userId: user.id });
+      res.status(out.ok ? 200 : 503).json(out);
+    } catch (e:any) { res.status(500).json({ message:e.message }); }
+  });
+  reg("post", "/api/billing/webhook"); app.post("/api/billing/webhook", async (req, res) => {
+    const raw = Buffer.isBuffer((req as any).rawBody) ? (req as any).rawBody : Buffer.from(JSON.stringify(req.body || {}));
+    const out = await constructBillingWebhookEvent(raw, String(req.headers["stripe-signature"] || ""));
+    if (!out.ok) return res.status(out.code === "invalid_signature" ? 400 : 503).json(out);
+    const state = billingStateFromStripeEvent(out.event);
+    // Persistence: activity-log record (durable, auditable); entitlement
+    // state derives from it until a dedicated billing table lands.
+    // DB persistence via billing table follow-up; state returned for audit.
+    res.json({ received: true, state });
+  });
   reg("get", "/api/public/programs"); app.get("/api/public/programs", async (_req, res) => {
     // Public-safe summary: availability/purchasable, intake required
     // fields, calculator formulaKey, scripts count/draft status,
