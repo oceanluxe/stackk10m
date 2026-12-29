@@ -184,3 +184,20 @@ export function fillParkedRows<T>(table: ParkedTableKey, rows: T[]): T[] {
 export function parkedProgramSlugWhere(slug: string): SQL {
   return String(slug || "").trim() === "wholesaling" ? sql`true` : sql`false`;
 }
+
+/**
+ * Raw stage-count queries for programPipelineCounts, filtered the same
+ * parked-safe way as every other program-scoped query. The previous form
+ * interpolated the slug VALUE (`WHERE ${slug} = 'wholesaling'`), which
+ * compared a bound parameter to a literal: wholesaling counted everything
+ * by accident and every other program counted zero. Referencing the
+ * program_slug column directly would throw in prod while it is parked.
+ * REVERT with this module: filter `program_slug = ${slug}` on both tables.
+ */
+export function parkedProgramStageCountQueries(slug: string): { leads: SQL; properties: SQL } {
+  const scope = parkedProgramSlugWhere(slug);
+  return {
+    leads: sql`SELECT status FROM leads WHERE ${scope} AND archived_at IS NULL`,
+    properties: sql`SELECT stage FROM properties WHERE ${scope}`,
+  };
+}

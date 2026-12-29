@@ -40,7 +40,7 @@ export const SEED_PROGRAM_DEFINITIONS: Record<string, ProgramDefinition> = {
 "working-pros":{
  identity:d("Working Pros, for home-service pros/lead operators; routes homeowner job leads to local pros","Referral code REPBCAZE9."),
  offer:d("Pro membership / lead routing; list price $9.99/mo per Dec 9 record","Exact customer package inclusions TBD by Monty/Benji."),
- closedPaid:d("Closed when pro subscription or job is paid","$3/mo affiliate residual per pro signed up, 30-day hold per Dec 9 record."),
+ closedPaid:d("Closed only when job payment has cleared; pro membership/subscription and affiliate residuals are separate ledgers and never close a job","Membership revenue, job revenue and $3/mo affiliate residuals (30-day hold per Dec 9 record) are three separate ledgers, never blended into one closed number."),
  leadSource:d("Facebook groups, Craigslist, Nextdoor radars into Discord intake; import","Filtered routing: all #v2-intake, RI/MA #hs-hot-leads, state + source channels. Dedupe post id."),
  qualification:d("Homeowner demand, trade match, area, urgency; labor-demand specific job counts","Exclude platform funnels, job seekers, spam. Score>=60 radar bar."),
  pipeline:d("Pro onboarding: applied→vetting→agreement+W-9→active/routable (suspended on expiry, routing blocked). Jobs: new→contacted→quoted→booked (pre-closed: accepted+date+payment method)→completed→closed_paid","Membership revenue is a separate ledger from job closed-paid."),

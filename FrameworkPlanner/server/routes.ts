@@ -101,7 +101,9 @@ import {
   buyers
 } from "./shared-schema.js";
 // PARKED-COLUMNS-HOTFIX: prod-existing column subsets (see parked-columns-hotfix.ts)
-import { leadsProd, tasksProd } from "./parked-columns-hotfix.js";
+import { leadsProd, tasksProd, parkedProgramStageCountQueries } from "./parked-columns-hotfix.js";
+import { publicProgramSummary } from "./program-public.js";
+import { buildIntakeLead, missingIntakeFields } from "./intake-lead.js";
 import { z } from "zod";
 import { computeArvFromComps, computeCommissionMath, computeDealMath, computeRepairTotal, commissionSnapshotInputSchema, underwritingSchemaV1, underwritingTemplateConfigSchema } from "../shared/underwriting.js";
 import {
@@ -7764,9 +7766,10 @@ export async function registerRoutes(
   // BMAD multi-program sales tool: public picker catalog (pre-sign-in),
   // program CRUD/clone (snapshot config-only), setup-wizard import.
   reg("get", "/api/public/programs"); app.get("/api/public/programs", async (_req, res) => {
-    res.json({ programs: SEED_PROGRAMS.map(p => ({ slug:p.slug, name:p.name, sells:p.sells, audience:p.audience,
-      offer:p.offer, monthlyPriceUsd:50, whiteLabel:true, aiAssistantIncluded:true, aiAssistantSetupAtActivation:true,
-      commissionRule:p.commissionRule, pipelineStages:p.pipelineStages })) });
+    // Public-safe summary: availability/purchasable, intake required
+    // fields, calculator formulaKey, scripts count/draft status,
+    // labels/modules — no definition/weights/script bodies (program-public.ts).
+    res.json({ programs: SEED_PROGRAMS.map(publicProgramSummary) });
   });
   reg("get", "/api/programs"); app.get("/api/programs", async (req, res) => {
     try { const user = await requireAuth(req, res); if (!user) return;
@@ -7830,12 +7833,17 @@ export async function registerRoutes(
     const depth = depthForProgram(slug);
     let leadStages: Array<string|null> = []; let oppStages: Array<string|null> = [];
     let leadsAvailable = true; let oppsAvailable = true;
+    // Parked-safe program scoping (program_slug is parked in prod): same
+    // semantics as parkedProgramSlugWhere everywhere else — wholesaling
+    // rows are all prod rows, other programs have none until migrations
+    // apply. Never interpolate the slug value as a column comparison.
+    const countQueries = parkedProgramStageCountQueries(slug); // PARKED-COLUMNS-HOTFIX
     try {
-      const r: any = await db.execute(sql`SELECT status FROM leads WHERE ${slug} = 'wholesaling' AND archived_at IS NULL`); // PARKED-COLUMNS-HOTFIX
+      const r: any = await db.execute(countQueries.leads);
       leadStages = (r?.rows || []).map((x: any) => x.status);
     } catch { leadsAvailable = false; }
     try {
-      const r: any = await db.execute(sql`SELECT stage FROM properties WHERE ${slug} = 'wholesaling'`); // PARKED-COLUMNS-HOTFIX
+      const r: any = await db.execute(countQueries.properties);
       oppStages = (r?.rows || []).map((x: any) => x.stage);
     } catch { oppsAvailable = false; }
     return {
@@ -7998,24 +8006,7 @@ export async function registerRoutes(
       const program = await getProgram(programSlug, teamId);
       const cf = await validateRecordCustomFields(req, user, "lead", programSlug, body.customFields, res);
       if (cf === null) return;
-      const depth = depthForProgram(programSlug)!;
-      const provided = new Set([...Object.keys(body), ...Object.keys(cf || {})]);
-      const fieldAliases: Record<string,string[]> = {
-        address:["address"], city:["city"], state:["state"], zipCode:["zipCode","zip"], ownerName:["ownerName","name","title"],
-        trade:["trade"], serviceArea:["serviceArea","area"], permalink:["permalink","url"], homeownerName:["homeownerName","name","title"],
-        utility:["utility"], monthlyBill:["monthlyBill"], friendName:["friendName","name","title"],
-        directRelationshipBasis:["directRelationshipBasis"], productFit:["productFit","product_interest"],
-        disclosureGiven:["disclosureGiven"], existingSofiProductCheck:["existingSofiProductCheck"],
-        deviceModel:["deviceModel","device_model"], issue:["issue"], contact:["contact","ownerPhone","phone","ownerEmail","email"],
-        merchantIdentity:["merchantIdentity","name","title"], category:["category"], inventoryPhotos:["inventoryPhotos","photos"],
-        pricing:["pricing","price"], fulfilmentMethod:["fulfilmentMethod"], photos:["photos","inventoryPhotos"],
-        size:["size"], grade:["grade"], price:["price","pricing"], authenticityEvidence:["authenticityEvidence"],
-        scope:["scope"], area:["area","serviceArea"], timeline:["timeline"], budget:["budget"],
-        businessName:["businessName","name","title"], decisionMaker:["decisionMaker"],
-        currentWebPresence:["currentWebPresence","current_site"], need:["need"], budgetSignal:["budgetSignal","budget"],
-      };
-      const missing = depth.intake.requiredFields.filter(f =>
-        !(fieldAliases[f] || [f]).some(a => provided.has(a) && String(body[a] ?? (cf || {})[a] ?? "").trim() !== ""));
+      const missing = missingIntakeFields(programSlug, body, cf || {});
       if (missing.length)
         return res.status(422).json({ message: "Missing required intake fields for " + programSlug + ": " + missing.join(", "), missing });
       const dedupeKey = "intake:" + programSlug + ":" + source + ":" + externalId;
@@ -8024,21 +8015,12 @@ export async function registerRoutes(
         if ((dup as any).rows?.length)
           return res.status(409).json({ message: "Duplicate intake lead", leadId: (dup as any).rows[0].id, dedupeKey });
       } catch {}
-      const lead = await storage.createLead({
-        address: String(body.address || body.title || body.name || "Intake lead (no address supplied)").slice(0, 255),
-        city: String(body.city || "Unknown").slice(0, 100),
-        state: String(body.state || "FL").slice(0, 2).toUpperCase(),
-        zipCode: String(body.zipCode || body.zip || "00000").slice(0, 10),
-        ownerName: String(body.ownerName || body.name || body.title || "Unknown").slice(0, 255),
-        ownerPhone: body.ownerPhone || body.phone || null,
-        ownerEmail: body.ownerEmail || body.email || null,
-        source, programSlug, dedupeKey,
-        status: "new",
-        customFields: cf || {},
-        notes: JSON.stringify({ intake: true, externalId, permalink: body.permalink || body.url || null,
-          score: body.score ?? null, programSlug, source }),
-      } as any);
-      res.status(201).json({ leadId: lead.id, programSlug, source, externalId, dedupeKey,
+      // Validated program fields persist (customFields + notes envelope);
+      // no fabricated Unknown/FL/00000 identity; status = program entry
+      // stage. See intake-lead.ts for the documented NOT NULL fallbacks.
+      const leadInput = buildIntakeLead({ programSlug, source, externalId, dedupeKey, body, customFields: cf || {} });
+      const lead = await storage.createLead(leadInput as any);
+      res.status(201).json({ leadId: lead.id, programSlug, source, externalId, dedupeKey, status: leadInput.status,
         sharedLeadId: lead.id, autoContacted: false });
     } catch (e:any) { res.status(500).json({ message:e.message }); }
   });

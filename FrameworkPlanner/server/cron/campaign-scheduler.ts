@@ -25,7 +25,7 @@ import {
 //      of sending at 2am (C-P0-3).
 // Campaign email always carries a signed unsubscribe footer and fails
 // closed if one cannot be built (C-P0-4); List-Unsubscribe headers are
-// built but not yet forwarded by the email router (see sendEmail below).
+// forwarded through the email router to the provider (see sendEmail).
 // Mail steps stay manual-only: queued for a human, never sent.
 
 function parseHHMM(v: any): { h: number; m: number } | null {
@@ -78,11 +78,10 @@ export async function runCampaignSchedulerTick(deps: CampaignSchedulerDeps = {})
   const query: QueryFn = deps.query || ((text, params) => pool.query(text, params as any) as any);
   const sendSms = deps.sendSms || ((input) => telnyx.sendSms(input));
   const sendEmail = deps.sendEmail || ((input) =>
-    // Email router (Telnyx/Resend selection) has no custom-header support
-    // yet: List-Unsubscribe headers are dropped here, the signed
-    // unsubscribe link in the footer body still ships. Follow-up: add
-    // headers to email-router SendEmailInput and forward input.headers.
-    sendEmailViaRouter({ to: input.to, subject: input.subject, text: input.text, html: input.html }));
+    // Forward List-Unsubscribe headers through the email router (Telnyx
+    // `headers` body field / Resend `headers`); dropping them here was
+    // the recheck bug — footer link alone is not one-click unsubscribe.
+    sendEmailViaRouter({ to: input.to, subject: input.subject, text: input.text, html: input.html, headers: input.headers }));
   const nowFn = deps.now || outreachNow;
 
   const due = await query(
