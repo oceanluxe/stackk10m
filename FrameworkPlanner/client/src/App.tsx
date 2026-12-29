@@ -92,6 +92,7 @@ const ProgramsPage = React.lazy(() => import("@/pages/programs"));
 const InventoryPage = React.lazy(() => import("@/pages/inventory"));
 const WorkingProsPage = React.lazy(() => import("@/pages/working-pros"));
 const SetupWizardPage = React.lazy(() => import("@/pages/programs").then(m => ({ default: m.SetupWizardPage })));
+const AiTrainingPage = React.lazy(() => import("@/pages/ai-training"));
 const TeamPulsePage = React.lazy(() => import("@/pages/team-pulse"));
 // INVESTOR-PORTAL-P2: separate investor UI shell (flag-gated inside the module).
 const InvestorRoutes = React.lazy(() => import("@/investor/routes"));
@@ -169,17 +170,23 @@ function Router() {
         </Suspense>
       )} />
 
-      {/* Public E-Sign Route (no auth, token-authenticated) */}
-      {/* Public self-built e-sign v2 ceremony (no auth, HMAC token-authenticated) */}
+      {/* Public E-Sign Routes (no auth, token-authenticated).
+          /esign/:token = self-built e-sign v2 ceremony (HMAC token);
+          /sign/signer/:token = multi-signer contracts (Slice 1);
+          /sign/:token = single-signer envelopes. */}
       <Route path="/esign/:token" component={() => (
         <Suspense fallback={<div className="flex items-center justify-center min-h-screen"><HouseLogoLoader size={100} /></div>}>
           <EsignSignPage />
         </Suspense>
       )} />
-
+      <Route path="/sign/signer/:token" component={() => (
+        <Suspense fallback={<div className="flex items-center justify-center min-h-screen"><HouseLogoLoader size={100} /></div>}>
+          <SignContractPage kind="signer" />
+        </Suspense>
+      )} />
       <Route path="/sign/:token" component={() => (
         <Suspense fallback={<div className="flex items-center justify-center min-h-screen"><HouseLogoLoader size={100} /></div>}>
-          <SignContractPage />
+          <SignContractPage kind="envelope" />
         </Suspense>
       )} />
 
@@ -294,6 +301,7 @@ function Router() {
       <Route path="/audit" component={() => <ProtectedRoute component={AuditPage} />} />
       <Route path="/audit-log" component={() => <ProtectedRoute component={AuditLogPage} />} />
       <Route path="/enrichment-review" component={() => <ProtectedRoute component={EnrichmentReviewPage} />} />
+      <Route path="/ai-training" component={() => <ProtectedRoute component={AiTrainingPage} />} />
 
       {/* INVESTOR-PORTAL-P2: investor portal route group (/investor/*).
           The module renders the CRM 404 when INVESTOR_PORTAL_ENABLED is off,

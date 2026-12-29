@@ -4,6 +4,7 @@
 import { sql } from "drizzle-orm";
 import { db } from "../../db.js";
 import { SEED_PROGRAMS, cloneProgramConfig, parseWizardImportCsv, seedProgram, validateProgramConfig, type ProgramConfig } from "../../../shared/programs.js";
+import { findDuplicate, identityKeys, mergeRecordFields, propertyIdentityKey } from "../intake/dedupe.js";
 
 export async function listPrograms(teamId?: number | null): Promise<ProgramConfig[]> {
   const bySlug = new Map(SEED_PROGRAMS.map(p => [p.slug, p]));
@@ -40,17 +41,64 @@ export async function cloneProgram(input: { sourceSlug: string; name: string; sl
 }
 export async function wizardImport(input: { programSlug: string; csv: string; dryRun?: boolean }) {
   const parsed = parseWizardImportCsv(input.csv);
-  let inserted = 0; const errors = [...parsed.rejected];
-  if (!input.dryRun) {
-    for (const [i, r] of parsed.accepted.entries()) {
-      try {
-        await db.execute(sql`
-          INSERT INTO leads (address, city, state, zip_code, owner_name, owner_phone, owner_email, source)
-          VALUES (${r.address}, ${r.city || "Unknown"}, ${r.state || "FL"}, ${r.zipCode || "00000"}, ${r.ownerName}, ${r.ownerPhone}, ${r.ownerEmail}, 'setup-wizard-import')`); // PARKED-COLUMNS-HOTFIX: program_slug column parked; rows implicitly wholesaling
-        inserted++;
-      } catch (e: any) { errors.push({ line: i + 2, reason: `Insert failed: ${e?.message || "unknown"}` }); }
+  let inserted = 0, merged = 0, duplicateWithinFile = 0;
+  const errors = [...parsed.rejected];
+  const seen = new Map<string, any>();
+  for (const [i, r] of parsed.accepted.entries()) {
+    const row = { ...r, programSlug: input.programSlug, source: "setup-wizard-import" };
+    const key = propertyIdentityKey(row) || identityKeys(row).soft || `row:${i}`;
+    const first = seen.get(key);
+    if (first) {
+      duplicateWithinFile++;
+      Object.assign(first, mergeRecordFields(first, row, "lead"));
+      continue;
     }
+    seen.set(key, row);
+    try {
+      const dup = await findDuplicate(db as any, "leads", row);
+      if (dup) {
+        merged++;
+        if (!input.dryRun) {
+          const patch = mergeRecordFields(dup.row, row, "lead");
+          if (patch.ownerPhone) await db.execute(sql`UPDATE leads SET owner_phone = ${patch.ownerPhone} WHERE id = ${dup.row.id}`);
+          if (patch.ownerEmail) await db.execute(sql`UPDATE leads SET owner_email = ${patch.ownerEmail} WHERE id = ${dup.row.id}`);
+          if (patch.dedupeKey) await db.execute(sql`UPDATE leads SET dedupe_key = ${patch.dedupeKey} WHERE id = ${dup.row.id}`);
+          if (patch.archivedAt === null) await db.execute(sql`UPDATE leads SET archived_at = NULL WHERE id = ${dup.row.id}`);
+        }
+        continue;
+      }
+      if (!input.dryRun) {
+        // PARKED-COLUMNS-HOTFIX: program_slug column parked in prod, so it
+        // is not written (rows implicitly wholesaling until migrations
+        // 0110-0118 land); the v2 dedupe_key embeds the program, and bare
+        // ON CONFLICT DO NOTHING keeps the race a no-op without
+        // referencing the parked column.
+        const res: any = await db.execute(sql`
+          INSERT INTO leads (address, city, state, zip_code, owner_name, owner_phone, owner_email, source, dedupe_key)
+          VALUES (${r.address}, ${r.city || "Unknown"}, ${r.state || "FL"}, ${r.zipCode || "00000"}, ${r.ownerName}, ${r.ownerPhone}, ${r.ownerEmail}, 'setup-wizard-import', ${key.startsWith("v2:") ? key : null})
+          ON CONFLICT DO NOTHING
+          RETURNING id`);
+        if (!(res?.rows || []).length) { merged++; continue; }
+      }
+      inserted++;
+    } catch (e: any) { errors.push({ line: i + 2, reason: `Insert failed: ${e?.message || "unknown"}` }); }
   }
   return { programSlug: input.programSlug, dryRun: Boolean(input.dryRun), total: parsed.total,
-    accepted: parsed.accepted.length, inserted, rejected: errors.length, errors };
+    accepted: parsed.accepted.length, inserted, merged, duplicateWithinFile,
+    netNew: inserted, rejected: errors.length, errors };
+}
+
+/** Program memberships for a user (program_members). Empty = no explicit
+ *  memberships recorded (seed-catalog legacy); callers decide policy. */
+export async function listUserProgramMemberships(userId: number): Promise<string[]> {
+  try {
+    const res: any = await db.execute(sql`SELECT program_slug FROM program_members WHERE user_id = ${userId}`);
+    return (res?.rows || []).map((r: any) => String(r.program_slug)).filter(Boolean);
+  } catch { return []; }
+}
+export async function programHasMembers(slug: string): Promise<boolean> {
+  try {
+    const res: any = await db.execute(sql`SELECT 1 FROM program_members WHERE program_slug = ${slug} LIMIT 1`);
+    return (res?.rows || []).length > 0;
+  } catch { return false; }
 }

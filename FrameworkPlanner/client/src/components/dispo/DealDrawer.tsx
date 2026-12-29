@@ -36,6 +36,7 @@ export interface DealCardData {
   askingPrice: number | null;
   assignmentFee: number | null;
   matchCount: number;
+  offerCount?: number | null;
 }
 
 function money(n: number | null): string {

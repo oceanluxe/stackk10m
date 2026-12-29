@@ -3,7 +3,7 @@
 // Legacy `properties` conflates both; it stays intact and read-only during
 // transition. Cutover is flag-gated and defaults to legacy behaviour.
 // Closed = paid: status "closed_paid" mirrors the closed_paid stage; the
-// linked-payment enforcement itself is Phase E, not faked here.
+// linked-payment enforcement is server-side (P0 slice 3, server/money.ts).
 import { DEFAULT_PROGRAM_SLUG } from "./programs.js";
 
 export const UNIVERSAL_OPPORTUNITIES_FLAG = "FEATURE_UNIVERSAL_OPPORTUNITIES";
@@ -162,41 +162,97 @@ export function opportunityAssetToLegacyShape(
   };
 }
 
+// P0 slice 4: validators emit ONLY fields present in the input. The old
+// shape filled every absent field with a default (program wholesaling,
+// links null, financials/customFields {}), and stores merged that over the
+// record — editing a title wiped program, links, financials and buy-box.
+// Explicit null clears a nullable field; absent means "leave it alone".
+const has = (input: any, key: string) => input !== null && typeof input === "object" && key in input && input[key] !== undefined;
+
 export function validateOpportunityInput(input: any, stages?: string[]):
   { ok: true; value: Partial<OpportunityRecord> } | { ok: false; error: string } {
-  const title = str(input?.title);
-  if (input?.title !== undefined && !title) return { ok: false, error: "Opportunity title required" };
-  const stage = str(input?.stage);
-  if (stage && stages?.length && !stages.includes(stage))
-    return { ok: false, error: `Stage must be one of ${stages.join(", ")}` };
-  let status = str(input?.status) as OpportunityStatus | null;
-  if (status && !OPPORTUNITY_STATUSES.includes(status))
-    return { ok: false, error: `Status must be one of ${OPPORTUNITY_STATUSES.join(", ")}` };
-  if (stage === "closed_paid") status = "closed_paid"; // closed = paid, one meaning
-  return { ok: true, value: {
-    ...(title ? { title } : {}), ...(stage ? { stage } : {}), ...(status ? { status } : {}),
-    programSlug: str(input?.programSlug) || DEFAULT_PROGRAM_SLUG,
-    leadId: num(input?.leadId), contactId: num(input?.contactId), partnerId: num(input?.partnerId),
-    assignedTo: num(input?.assignedTo), valueUsd: money(input?.valueUsd), feeUsd: money(input?.feeUsd),
-    score: num(input?.score), notes: str(input?.notes),
-    customFields: (input?.customFields && typeof input.customFields === "object") ? input.customFields : {},
-    financials: (input?.financials && typeof input.financials === "object") ? input.financials : {},
-    legacyPropertyId: num(input?.legacyPropertyId),
-    scoreConfidence: str(input?.scoreConfidence), scoreReasons: input?.scoreReasons ?? null,
-    nextActionAt: iso(input?.nextActionAt), stageChangedAt: iso(input?.stageChangedAt),
-  } };
+  const value: Partial<OpportunityRecord> = {};
+  if (has(input, "title")) {
+    const title = str(input.title);
+    if (!title) return { ok: false, error: "Opportunity title required" };
+    value.title = title;
+  }
+  if (has(input, "stage")) {
+    const stage = str(input.stage);
+    if (!stage) return { ok: false, error: "Opportunity stage required" };
+    if (stages?.length && !stages.includes(stage))
+      return { ok: false, error: `Stage must be one of ${stages.join(", ")}` };
+    value.stage = stage;
+    if (stage === "closed_paid") value.status = "closed_paid"; // closed = paid, one meaning
+  }
+  if (has(input, "status") && value.status === undefined) {
+    const status = str(input.status) as OpportunityStatus | null;
+    if (!status || !OPPORTUNITY_STATUSES.includes(status))
+      return { ok: false, error: `Status must be one of ${OPPORTUNITY_STATUSES.join(", ")}` };
+    value.status = status;
+  }
+  if (has(input, "programSlug")) {
+    const slug = str(input.programSlug);
+    if (!slug) return { ok: false, error: "programSlug must not be empty" };
+    value.programSlug = slug;
+  }
+  for (const key of ["leadId", "contactId", "partnerId", "assignedTo"] as const) {
+    if (has(input, key)) value[key] = num(input[key]);
+  }
+  for (const key of ["valueUsd", "feeUsd"] as const) {
+    if (has(input, key)) {
+      const n = num(input[key]);
+      if (input[key] !== null && input[key] !== "" && n === null)
+        return { ok: false, error: `${key} must be a number` };
+      if (n !== null && n < 0) return { ok: false, error: `${key} must not be negative` };
+      value[key] = money(input[key]);
+    }
+  }
+  if (has(input, "notes")) value.notes = str(input.notes);
+  if (has(input, "customFields")) {
+    if (!input.customFields || typeof input.customFields !== "object" || Array.isArray(input.customFields))
+      return { ok: false, error: "customFields must be an object" };
+    value.customFields = input.customFields;
+  }
+  if (has(input, "financials")) {
+    if (!input.financials || typeof input.financials !== "object" || Array.isArray(input.financials))
+      return { ok: false, error: "financials must be an object" };
+    value.financials = input.financials;
+  }
+  if (has(input, "nextActionAt")) value.nextActionAt = iso(input.nextActionAt);
+  if (has(input, "stageChangedAt")) value.stageChangedAt = iso(input.stageChangedAt);
+  // legacyPropertyId / score / scoreConfidence / scoreReasons are system-owned
+  // (backfill + RELAS); client-supplied values are stripped, never stored.
+  return { ok: true, value };
 }
 export function validateAssetInput(input: any):
   { ok: true; value: Partial<AssetRecord> } | { ok: false; error: string } {
-  const label = str(input?.label);
-  if (input?.label !== undefined && !label) return { ok: false, error: "Asset label required" };
-  const type = (str(input?.type) || "generic") as AssetType;
-  if (!ASSET_TYPES.includes(type)) return { ok: false, error: `Asset type must be one of ${ASSET_TYPES.join(", ")}` };
-  return { ok: true, value: {
-    ...(label ? { label } : {}), type,
-    programSlug: str(input?.programSlug) || DEFAULT_PROGRAM_SLUG,
-    legacyPropertyId: num(input?.legacyPropertyId),
-    attributes: (input?.attributes && typeof input.attributes === "object") ? input.attributes : {},
-    customFields: (input?.customFields && typeof input.customFields === "object") ? input.customFields : {},
-  } };
+  const value: Partial<AssetRecord> = {};
+  if (has(input, "label")) {
+    const label = str(input.label);
+    if (!label) return { ok: false, error: "Asset label required" };
+    value.label = label;
+  }
+  if (has(input, "type")) {
+    const type = str(input.type) as AssetType | null;
+    if (!type || !ASSET_TYPES.includes(type))
+      return { ok: false, error: `Asset type must be one of ${ASSET_TYPES.join(", ")}` };
+    value.type = type;
+  }
+  if (has(input, "programSlug")) {
+    const slug = str(input.programSlug);
+    if (!slug) return { ok: false, error: "programSlug must not be empty" };
+    value.programSlug = slug;
+  }
+  if (has(input, "attributes")) {
+    if (!input.attributes || typeof input.attributes !== "object" || Array.isArray(input.attributes))
+      return { ok: false, error: "attributes must be an object" };
+    value.attributes = input.attributes;
+  }
+  if (has(input, "customFields")) {
+    if (!input.customFields || typeof input.customFields !== "object" || Array.isArray(input.customFields))
+      return { ok: false, error: "customFields must be an object" };
+    value.customFields = input.customFields;
+  }
+  return { ok: true, value };
 }

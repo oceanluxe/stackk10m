@@ -25,6 +25,7 @@ import {
   getImportJob,
   listImportJobErrors,
   parseUpload,
+  previewImportScrub,
   processExportJob,
   processImportJob,
   renewExportToken,
@@ -104,14 +105,11 @@ import { leadsProd, tasksProd } from "./parked-columns-hotfix.js";
 import { z } from "zod";
 import { computeArvFromComps, computeCommissionMath, computeDealMath, computeRepairTotal, commissionSnapshotInputSchema, underwritingSchemaV1, underwritingTemplateConfigSchema } from "../shared/underwriting.js";
 import {
-  OPPORTUNITY_STAGES,
-  OPPORTUNITY_STAGE_CONFIG,
-  isValidStage,
-  canTransitionOpportunityStage as canTransitionStage,
+  OPPORTUNITY_STAGES as CANONICAL_OPPORTUNITY_STAGES,
+  OPPORTUNITY_STAGE_CONFIG as CANONICAL_OPPORTUNITY_STAGE_CONFIG,
   DEFAULT_PIPELINE_COLUMNS,
   validatePipelineColumns,
 } from "../shared/pipeline-stages.js";
-import type { OpportunityStage } from "../shared/pipeline-stages.js";
 import { settingsFromRow as agentPhoneSettingsFromRow, validateAgentPhoneSettings } from "./dialer/user-settings.js";
 import { validateWidgetLayout } from "./dialer/widget-layouts.js";
 import { createSkipTraceJob, isHttpError, runProviderSkipTraceForEntity, runSkipTraceJob } from "./services/skipTrace/orchestrator.js";
@@ -136,7 +134,12 @@ import { getWebRtcReadiness, getWebRtcClientConfig } from "./services/telecom/we
 import { getAiAssistantConfig } from "./services/telecom/ai-config.js";
 import * as callSessions from "./services/telecom/call-sessions.js";
 import { writeAuditEvent } from "./services/audit/writeAuditEvent.js";
+import { createDbSignupProvisioningStore, normalizeProgramSlug, provisionSignupOnboarding } from "./services/onboarding/signup-provisioning.js";
 import { dispatchAutomationEvent, dryRunAutomation } from "./services/automations/engine.js";
+import {
+  applyEmailUnsubscribe, campaignCanSend, checkEmailContactable, checkPhoneContactable,
+  preserveRedactedSecrets, quietHoursDecision, redactSecretsDeep, verifyUnsubscribeToken,
+} from "./outreach-safety.js";
 const require = createRequire(import.meta.url);
 const packageJson: any = (() => {
   try {
@@ -146,7 +149,18 @@ const packageJson: any = (() => {
   }
 })();
 import { mergeTemplate, contractPreviewText, unresolvedMergeFields, UnresolvedMergeFieldsError } from "./services/esign/merge.js";
-import { generateSignedPdfBase64 } from "./services/esign/pdf.js";
+import { generateSignedPdf } from "./services/esign/pdf.js";
+import {
+  appendEnvelopeAudit, AttemptLimiter, auditEventHash, buildCertificate, buildWebhookPayload, canAccessEsignRecord,
+  canPartyActNow, certificateLines, documentContentHash, envelopeAuditHead, hashAccessCode,
+  hashApiKey, isEsignWebhookEvent, lifecycleGuard, mintApiKey, missingRequiredFields,
+  normalizeRole, normalizeSigningMode, parseAnchorFields, anchorMatchesSigner,
+  roleMustAct, safeParseJson, sanitizeEnvelopeForApi, sealPdfHash, sha256HexOf,
+  validateAccessCode, validateBulkRecipients, validatePlacementField,
+  validateWebhookUrl, verifyAccessCode, verifyAuditChain, deriveWebhookSecret,
+  ESIGN_WEBHOOK_EVENTS, type CertificateParty, type EsignWebhookEvent,
+} from "./services/esign/core.js";
+import { attemptEsignWebhookDelivery, dispatchEsignWebhook } from "./services/esign/webhooks.js";
 import { buildMergeData, applyTemplateToContract, validateContractForSend } from "./services/contracts/contract-service.js";
 import { searchOpportunities, dedupeFollowUpsDryRun, truthfulCounts } from "./services/queue/daily-queue.js";
 import { pipelineValue } from "./services/deals/deal-math.js";
@@ -159,25 +173,36 @@ import { createMailerEnrollment, getMailerEnrollment, getMailerPdfBase64, listMa
 import { resolveTenant, saveTenantConfig } from "./services/tenant/tenant-store.js";
 import { listPrograms, getProgram, saveProgram, cloneProgram, wizardImport } from "./services/programs/programs.js";
 import { opportunityAssetToLegacyShape, universalOpportunitiesEnabled, validateAssetInput, validateOpportunityInput } from "../shared/opportunity-asset.js";
-import { applyBackfillPlan, createAsset, createUniversalOpportunity, getUniversalOpportunity, listAssets, listUniversalOpportunities, planBackfillFromDb, updateAsset, updateUniversalOpportunity } from "./services/opportunities/universal-store.js";
-import { SEED_PROGRAMS, WIZARD_STEPS, PROGRAM_BUILD_FORBIDDEN, ALL_PROGRAMS, canBuildPrograms, canUseGardenView, isGardenScope, moduleEnabledForProgram, programFeaturesForTier, scopeByProgram, seedProgram, validateCustomFieldValues, validateProgramConfig } from "../shared/programs.js";
+import { applyBackfillPlan, createAsset, createUniversalOpportunity, findAssetDuplicate, findUniversalOpportunityDuplicate, getAsset, getUniversalOpportunity, listAssets, listUniversalOpportunities, planBackfillFromDb, updateAsset, updateUniversalOpportunity } from "./services/opportunities/universal-store.js";
+import { partnerToLegacyBuyerShape, scoreWholesalePartnerMatches, universalPartnersEnabled, validatePartnerInput } from "../shared/partner.js";
+import { applyPartnerBackfillPlan, createPartner, getPartner, listPartners, listWholesaleCashBuyerPartners, planPartnerBackfillFromDb, updatePartner } from "./services/partners/partner-store.js";
+import { SEED_PROGRAMS, WIZARD_STEPS, PROGRAM_BUILD_FORBIDDEN, ALL_PROGRAMS, canBuildPrograms, canUseGardenView, isGardenScope, moduleEnabledForProgram, normalizeStage, programFeaturesForTier, scopeByProgram, seedProgram, validateCustomFieldValues, validateProgramConfig } from "../shared/programs.js";
+import { buyerIdentityKey, contactIdentityKey, findDuplicate, findDuplicateGroups, isUniqueViolation, mergeRecordFields, mergeRecords, normalizeEmailKey, normalizePhoneKey, propertyIdentityKey } from "./services/intake/dedupe.js";
 import { PROGRAM_DEPTH, SOFI_LANES, countByProgramStage, depthForProgram, mainPipeline, sofiBankingEstimate, validateStageAdvance } from "../shared/program-depth.js";
 import { registerWorkingProsRoutes } from "./working-pros-routes.js";
 import { buildPlaybookMarkdown, buildTrainingSheetMarkdown } from "../shared/program-playbooks.js";
 import { INVENTORY_ITEMS, inventoryBySku, inventorySummary, repairQuote, retailPrice, searchInventory } from "../shared/inventory.js";
 import { FEATURE_LABELS, INTERNAL_ONLY_FEATURES, activationProgress, setActivationStep, tenantFeatureForApiPath, validateBranding } from "../shared/tenant.js";
-import { sendContractSigningEmail, sendContractReminderEmail } from "./services/contracts/email.js";
+import { sendContractSigningEmail, sendContractReminderEmail, sendContractNoticeEmail } from "./services/contracts/email.js";
+import {
+  CONSENT_TEXT, CONSENT_VERSION, collectNoticeEmails, consentTextForLanguage,
+  guardSignerLink, hashSignerToken, mintSignerToken, rollContractStatus,
+  sanitizeSignerForApi, signerLinkExpiry, signerSendErrors, signerSigningUrl,
+} from "./services/esign/signer-flow.js";
 import { startContractReminderWorker } from "./cron/contract-reminders.js";
 import { getPropertyPhotoSignedUrl, getPropertyPhotoContent, uploadPropertyPhoto, propertyPhotoStorageHealth } from "./media/propertyPhotos.js";
 import Stripe from "stripe";
 import { getDocumentContent, getDocumentSignedUrl, isDocumentVaultConfigured, makeDocumentStorageKey, sha256Hex, uploadDocumentObject } from "./media/documentVault.js";
 import { registerMediaRoutes } from "./media/media-routes.js";
+import { CLOSED_REQUIRES_PAYMENT_CODE, CLOSED_REQUIRES_PAYMENT_MESSAGE, commissionEntryIsResyncable, commissionGrossForPayout, decideCommissionTransition, hasPositivePayment, isClosedStage, isClosedStatus, isPaidLedgerRow, isPositiveMoney, parseMoneyAmount, splitsWithinGross, validateSplitPct } from "./money.js";
+import { canAccessCoreRecord, canChangeTenantTier, canCreateUser, decideProgramScope, exportAssignedToPin, isManagerOrAdminUser, isSessionTokenPayload, isStrictAdminUser, isTwoFactorTokenPayload, sanitizeUserPatch, AUTH_TOKEN_SCOPE, TWO_FACTOR_TOKEN_SCOPE } from "./authz.js";
 import { detectMimeFromMagic, maxMediaUploadBytes, maxImageUploadBytes, maxVideoUploadBytes, probeImageDimensions, validateMediaFile, validatePropertyPhotoFile, PROPERTY_PHOTO_MIME_TYPES } from "./media/mime-guard.js";
 import { getMediaAssetById, assertMediaTeam, attachMedia, setMediaDeliveryMode, listMediaByAttachments } from "./media/mediaVault.js";
 import { planMessageDelivery, linkFallbackText } from "./media/mms-plan.js";
 import { makeMediaShareUrl } from "./media/share-token.js";
 import speakeasy from "speakeasy";
 import QRCode from "qrcode";
+import { estimateArvFromPropertyRows, subjectFromPropertyRow } from "./services/comps/provider.js";
 function authJwtSecret() {
   const secret = process.env.AUTH_JWT_SECRET || process.env.SESSION_SECRET;
   if (!secret || !String(secret).trim()) return null;
@@ -217,11 +242,14 @@ const BOOT_TIME = new Date();
 // Item 9 (2026-09-16 audit): this build registers 474 routes statically (470
 // at runtime); the floor must sit below runtime counts so healthy boots don't
 // warn with "470/450".
-const EXPECTED_ROUTE_COUNT = 465;
+const EXPECTED_ROUTE_COUNT = 467;
 
-function parseLimitOffset(query: any): { limit: number; offset: number } {
+function parseLimitOffset(query: any, maxLimitOverride?: number): { limit: number; offset: number } {
   const DEFAULT_LIMIT = 50;
-  const MAX_LIMIT = process.env.NODE_ENV === "production" ? 100 : 500;
+  // Revenue aggregation lists (deal-assignments/contract-documents/contracts)
+  // pass a 500 override so dashboard math does not silently slice to 50/100;
+  // every other list keeps the production cap.
+  const MAX_LIMIT = maxLimitOverride ?? (process.env.NODE_ENV === "production" ? 100 : 500);
   let limit: number = DEFAULT_LIMIT;
   const limitRaw = query?.limit;
   if (typeof limitRaw === "string" && limitRaw.trim() !== "") {
@@ -243,11 +271,23 @@ function parseLimitOffset(query: any): { limit: number; offset: number } {
 async function issueAuthToken(payload: { sub: string; email?: string }) {
   const secret = authJwtSecret();
   if (!secret) return null;
-  return await new SignJWT({ email: payload.email })
+  return await new SignJWT({ email: payload.email, scope: AUTH_TOKEN_SCOPE })
     .setProtectedHeader({ alg: "HS256" })
     .setSubject(payload.sub)
     .setIssuedAt()
     .setExpirationTime("7d")
+    .sign(secret);
+}
+// 2FA temp token: scoped to the second-factor check only, 5-minute expiry.
+// It is NOT a session token; the Bearer middleware rejects its scope.
+async function issueTwoFactorTempToken(payload: { sub: string; email?: string }) {
+  const secret = authJwtSecret();
+  if (!secret) return null;
+  return await new SignJWT({ email: payload.email, scope: TWO_FACTOR_TOKEN_SCOPE })
+    .setProtectedHeader({ alg: "HS256" })
+    .setSubject(payload.sub)
+    .setIssuedAt()
+    .setExpirationTime("5m")
     .sign(secret);
 }
 function isManagerUser(user: any) {
@@ -396,23 +436,19 @@ async function ensureCommissionLedgerForEvent(event: any) {
   const sourceType = String(event?.sourceType || "");
   const sourceId = Number(event?.sourceId);
   if (!sourceType || !Number.isFinite(sourceId)) return;
+  // P0 slice 3: commissions mint ONCE, on payout actually received. Contract
+  // signing/closing milestones never mint (they split the purchase price).
+  if (String(event?.milestone || "") !== "assignment_payout_received") return;
+  const gross = parseMoney(event?.grossAmount);
+  if (gross === null || gross <= 0) return;
   let participants = await storage.listDealParticipants({ sourceType, sourceId });
   if (!participants.length) {
     let derivedUserId: number | null = null;
-    if (sourceType === "contract") {
-      const contract = await storage.getContractById(sourceId);
-      const propertyId = contract?.propertyId ? Number(contract.propertyId) : null;
-      if (propertyId) {
-        const property = await storage.getPropertyById(propertyId);
-        if (property?.assignedTo) derivedUserId = Number(property.assignedTo);
-      }
-    } else if (sourceType === "deal_assignment") {
-      const assignment = await storage.getDealAssignmentById(sourceId);
-      const propertyId = assignment?.propertyId ? Number(assignment.propertyId) : null;
-      if (propertyId) {
-        const property = await storage.getPropertyById(propertyId);
-        if (property?.assignedTo) derivedUserId = Number(property.assignedTo);
-      }
+    const assignment = await storage.getDealAssignmentById(sourceId);
+    const propertyId = assignment?.propertyId ? Number(assignment.propertyId) : null;
+    if (propertyId) {
+      const property = await storage.getPropertyById(propertyId);
+      if (property?.assignedTo) derivedUserId = Number(property.assignedTo);
     }
     if (derivedUserId) {
       await storage.upsertDealParticipant({ sourceType, sourceId, userId: derivedUserId, role: "primary" } as any);
@@ -420,65 +456,135 @@ async function ensureCommissionLedgerForEvent(event: any) {
     }
   }
   if (!participants.length) return;
-  const gross = parseMoney(event?.grossAmount);
-  for (const p of participants) {
-    const pct = parseMoney((p as any).splitPct);
-    const amount = gross !== null && pct !== null ? gross * (pct / 100) : 0;
+  // Paid/approved/disputed history is immutable: a re-sync only ever
+  // refreshes draft entries, never resets approved/paid back to draft.
+  const existingEntries = await storage.listCommissionLedgerEntries({ eventId: event.id, limit: 500 });
+  const lockedUserIds = new Set((existingEntries || [])
+    .filter((e: any) => !commissionEntryIsResyncable(e)).map((e: any) => Number(e.userId)));
+  for (const participant of participants) {
+    if (lockedUserIds.has(Number(participant.userId))) continue;
+    const pct = parseMoney((participant as any).splitPct);
+    const amount = pct !== null ? gross * (pct / 100) : 0;
     await storage.upsertCommissionLedgerEntry({
       eventId: event.id,
-      userId: p.userId,
+      userId: participant.userId,
       amount: amount.toFixed(2) as any,
       status: "draft" as any,
-      ruleSnapshot: { grossAmount: gross, splitPct: pct, method: pct !== null ? "pct_of_gross" : "manual" } as any,
+      ruleSnapshot: { grossAmount: gross, splitPct: pct, method: pct !== null ? "pct_of_payout" : "manual", basis: "payout_received" } as any,
     } as any);
   }
 }
-async function syncCommissionEventsForContract(contract: any) {
-  const contractId = Number(contract?.id);
-  if (!Number.isFinite(contractId)) return;
-  const signDate = isoDateOnly(contract?.signDate);
-  const closeDate = isoDateOnly(contract?.closeDate);
-  const grossAmount = parseMoney(contract?.amount);
-  if (signDate) {
-    const ev = await storage.upsertCommissionEvent({
-      sourceType: "contract",
-      sourceId: contractId,
-      milestone: "contract_signed",
-      eventDate: signDate as any,
-      grossAmount: grossAmount === null ? null : (grossAmount.toFixed(2) as any),
-      metadata: { contractId } as any,
-    } as any);
-    await ensureCommissionLedgerForEvent(ev);
-  }
-  if (closeDate) {
-    const ev = await storage.upsertCommissionEvent({
-      sourceType: "contract",
-      sourceId: contractId,
-      milestone: "contract_closed",
-      eventDate: closeDate as any,
-      grossAmount: grossAmount === null ? null : (grossAmount.toFixed(2) as any),
-      metadata: { contractId } as any,
-    } as any);
-    await ensureCommissionLedgerForEvent(ev);
-  }
-}
+// P0 slice 3: the ONLY commission-minting path. Gross is the payout/assignment
+// fee actually received (payoutReceived + payoutAmount > 0), never the
+// purchase price, and it fires once per deal assignment (unique milestone).
 async function syncCommissionEventsForDealAssignment(assignment: any) {
   const id = Number(assignment?.id);
   if (!Number.isFinite(id)) return;
-  const payoutReceived = Boolean((assignment as any).payoutReceived);
-  const payoutAmount = parseMoney((assignment as any).payoutAmount);
-  const closingDate = isoDateOnly((assignment as any).closingDate) || isoDateOnly(new Date());
-  if (payoutReceived) {
-    const ev = await storage.upsertCommissionEvent({
-      sourceType: "deal_assignment",
-      sourceId: id,
-      milestone: "assignment_payout_received",
-      eventDate: closingDate as any,
-      grossAmount: payoutAmount === null ? null : (payoutAmount.toFixed(2) as any),
-      metadata: { dealAssignmentId: id } as any,
-    } as any);
-    await ensureCommissionLedgerForEvent(ev);
+  const gross = commissionGrossForPayout(assignment);
+  if (gross === null) return;
+  // If any entry for this payout is already approved/paid/disputed, the
+  // event gross is frozen too — later edits must not rewrite paid history.
+  const existingEvents = await storage.listCommissionEvents({ sourceType: "deal_assignment", sourceId: id, limit: 50 });
+  for (const ev of existingEvents || []) {
+    if (String((ev as any).milestone) !== "assignment_payout_received") continue;
+    const entries = await storage.listCommissionLedgerEntries({ eventId: (ev as any).id, limit: 500 });
+    if ((entries || []).some((e: any) => !commissionEntryIsResyncable(e))) return;
   }
+  const closingDate = isoDateOnly((assignment as any).closingDate) || isoDateOnly(new Date());
+  const ev = await storage.upsertCommissionEvent({
+    sourceType: "deal_assignment",
+    sourceId: id,
+    milestone: "assignment_payout_received",
+    eventDate: closingDate as any,
+    grossAmount: gross.toFixed(2) as any,
+    metadata: { dealAssignmentId: id, basis: "payout_received" } as any,
+  } as any);
+  await ensureCommissionLedgerForEvent(ev);
+}
+// --- Closed = paid evidence + payment recording (P0 slice 3) ---
+type PaymentLinks = { opportunityId?: number | null; universalOpportunityId?: number | null;
+  leadId?: number | null; contractId?: number | null; contractDocumentId?: number | null;
+  dealAssignmentId?: number | null };
+/** Paid evidence for a close: a linked payment row (amount > 0), or a legacy
+ *  payout ledger row (payoutReceived + payoutAmount > 0) for the property. */
+async function hasPaidEvidence(links: PaymentLinks): Promise<boolean> {
+  const filters: any[] = [];
+  if (links.opportunityId) filters.push({ opportunityId: links.opportunityId });
+  if (links.universalOpportunityId) filters.push({ universalOpportunityId: links.universalOpportunityId });
+  if (links.leadId) filters.push({ leadId: links.leadId });
+  if (links.contractId) filters.push({ contractId: links.contractId });
+  if (links.contractDocumentId) filters.push({ contractDocumentId: links.contractDocumentId });
+  if (links.dealAssignmentId) filters.push({ dealAssignmentId: links.dealAssignmentId });
+  for (const filter of filters) {
+    try {
+      if (hasPositivePayment(await storage.listPayments({ ...filter, limit: 50 }))) return true;
+    } catch { /* payments table pre-migration: fall through to ledger evidence */ }
+  }
+  if (links.opportunityId) {
+    const rows = await storage.getDealAssignmentsByPropertyId(links.opportunityId);
+    if ((rows || []).some((r: any) => isPaidLedgerRow(r))) return true;
+  }
+  if (links.dealAssignmentId) {
+    const row = await storage.getDealAssignmentById(links.dealAssignmentId);
+    if (row && isPaidLedgerRow(row)) return true;
+  }
+  return false;
+}
+function closedRequiresPayment(res: any) {
+  return res.status(422).json({ code: CLOSED_REQUIRES_PAYMENT_CODE, message: CLOSED_REQUIRES_PAYMENT_MESSAGE });
+}
+// ── Intake dedupe (Teams B+E): one property = one record per program ──
+// Create paths return the existing record merged with any new fields
+// instead of minting a duplicate. The partial unique index (migration
+// 0084) is the race backstop; a 23505 loser re-finds and merges.
+async function mergeIntoExistingLead(existing: any, incoming: any) {
+  const patch = mergeRecordFields(existing, incoming, "lead");
+  if (!Object.keys(patch).length) return storage.getLeadById(existing.id);
+  return storage.updateLead(existing.id, patch as any);
+}
+async function mergeIntoExistingOpportunity(existing: any, incoming: any) {
+  const patch = mergeRecordFields(existing, incoming, "opportunity");
+  if (!Object.keys(patch).length) return storage.getPropertyById(existing.id);
+  return storage.updateProperty(existing.id, patch as any);
+}
+// A dedupe-check error is logged and the create proceeds: if the DB is
+// truly down the insert fails too, and post-migration the partial unique
+// index still turns a racing duplicate into a merge. (Pre-migration
+// schema gaps must not take intake down entirely.)
+async function findLeadDuplicate(input: any, excludeId?: number) {
+  try { return await findDuplicate(db as any, "leads", input, { excludeId }); }
+  catch (e: any) { console.error("lead dedupe check failed:", e?.message || e); return null; }
+}
+async function findOpportunityDuplicate(input: any, excludeId?: number) {
+  try { return await findDuplicate(db as any, "properties", input, { excludeId }); }
+  catch (e: any) { console.error("opportunity dedupe check failed:", e?.message || e); return null; }
+}
+/** Record received money (internal only). Idempotent per deal assignment +
+ *  amount so a repeated close never double-records the same payout. */
+async function recordPayment(input: PaymentLinks & {
+  programSlug?: string | null; amount: number; recordedBy: number;
+  method?: string | null; reference?: string | null; notes?: string | null; paidAt?: Date;
+}) {
+  if (input.dealAssignmentId) {
+    const existing = await storage.listPayments({ dealAssignmentId: input.dealAssignmentId, limit: 50 });
+    const dupe = (existing || []).find((row: any) => parseMoneyAmount(row.amount) === input.amount);
+    if (dupe) return dupe;
+  }
+  return storage.createPayment({
+    programSlug: input.programSlug || "wholesaling",
+    opportunityId: input.opportunityId ?? null,
+    universalOpportunityId: input.universalOpportunityId ?? null,
+    leadId: input.leadId ?? null,
+    contractId: input.contractId ?? null,
+    contractDocumentId: input.contractDocumentId ?? null,
+    dealAssignmentId: input.dealAssignmentId ?? null,
+    amount: input.amount.toFixed(2) as any,
+    paidAt: input.paidAt || new Date(),
+    recordedBy: input.recordedBy,
+    method: input.method ?? null,
+    reference: input.reference ?? null,
+    notes: input.notes ?? null,
+  } as any);
 }
 function isConciergeUser(user: any) {
   const role = String(user?.role || "").trim().toLowerCase();
@@ -520,7 +626,7 @@ async function requireAuth(req: any, res: any) {
   }
   // Skip profile_picture (can be a multi-MB base64 blob) on the hot auth path.
   const user = await storage.getUserByIdWithoutProfilePicture(userId);
-  if (!user) {
+  if (!user || user.isActive === false) {
     res.status(401).json({ message: "Unauthorized" });
     return null;
   }
@@ -606,20 +712,58 @@ async function requireProgramBuilder(req: any, res: any) {
   }
   return { user, membership, teamId };
 }
-// Phase A: resolve ?program= scope. "all" = internal-only garden view;
-// external tenants get 403, never an aggregate. Absent = unscoped (legacy).
-async function resolveProgramScope(req:any, res:any, user:any): Promise<{program:string|null;garden:boolean;tier:string}|null> {
+// Program scope = authorization (P0 slice 2). Omission resolves to the
+// caller's own program (first membership, else default) — never all rows.
+// Garden (all) is internal-tier only. Explicit slug requires membership
+// when memberships exist for the caller or the program.
+async function resolveProgramScope(req:any, res:any, user:any): Promise<{program:string;garden:boolean;tier:string}|null> {
   const raw = typeof req.query?.program === "string" ? req.query.program.trim() : "";
   const teamId = await getOrInitActiveTeamId(req, user.id);
   const { config } = await resolveTenant(teamId);
-  if (isGardenScope(raw)) {
-    if (!canUseGardenView(config.tier)) {
-      res.status(403).json({ code:"GARDEN_INTERNAL_ONLY", message:"All-programs view is internal only" });
-      return null;
-    }
-    return { program: ALL_PROGRAMS, garden:true, tier:config.tier };
+  const memberships = await storage.listUserProgramMemberships(user.id);
+  const decision = decideProgramScope({
+    requested: raw, tier: config.tier, userMemberships: memberships,
+    programHasMembers: raw && raw !== "all" ? await storage.programHasMembers(raw) : false,
+    isAdmin: isStrictAdminUser(user),
+  });
+  if (!decision.ok) {
+    res.status(decision.status).json({ code: decision.code, message: decision.message });
+    return null;
   }
-  return { program: raw || null, garden:false, tier:config.tier };
+  return { program: decision.program, garden: decision.garden, tier: config.tier };
+}
+// P0 slice 4 create-tagging: every create is tagged with a program. An
+// explicit programSlug is authorization-checked like a scoped read; an
+// omitted slug defaults from the caller's program scope (first membership,
+// else default) — never silently wholesaling when the caller belongs to
+// another program, and never the garden slug "all".
+async function resolveCreateProgram(req: any, res: any, user: any, requested: unknown): Promise<string | null> {
+  const raw = typeof requested === "string" ? requested.trim() : "";
+  const memberships = await storage.listUserProgramMemberships(user.id);
+  if (!raw || raw === "all" || raw === "garden") {
+    return memberships[0] || "wholesaling";
+  }
+  const decision = decideProgramScope({
+    requested: raw, tier: "internal", userMemberships: memberships,
+    programHasMembers: await storage.programHasMembers(raw),
+    isAdmin: isStrictAdminUser(user),
+  });
+  if (!decision.ok) {
+    res.status(decision.status).json({ code: decision.code, message: decision.message });
+    return null;
+  }
+  return decision.program;
+}
+// P0 slice 4: editing a record must not move it to another program. Only a
+// strict admin may re-tag; everyone else gets a clear 403.
+function guardProgramChange(res: any, user: any, before: any, patch: any): boolean {
+  const next = typeof patch?.programSlug === "string" ? patch.programSlug.trim() : "";
+  const current = String(before?.programSlug || "wholesaling");
+  if (next && next !== current && !isStrictAdminUser(user)) {
+    res.status(403).json({ code: "PROGRAM_CHANGE_FORBIDDEN", message: "Only an admin can move a record to another program" });
+    return false;
+  }
+  return true;
 }
 async function requireProgramModule(req:any, res:any, user:any, module:any, defaultProgram?: string): Promise<boolean> {
   const raw = typeof req.query?.program === "string" && req.query.program.trim() ? req.query.program.trim()
@@ -636,7 +780,19 @@ async function requireProgramModule(req:any, res:any, user:any, module:any, defa
   }
   return true;
 }
-async function validateRecordCustomFields(req:any, user:any, entity:"lead"|"opportunity", programSlug:string, values:any, res:any): Promise<any|null|undefined> {
+// Phase C: opportunity partner link must resolve to a partner in the same
+// program when supplied. Absent partnerId stays null (unknown = no-data).
+async function validateOpportunityPartnerLink(req:any, res:any, programSlug:string): Promise<boolean> {
+  const partnerId = Number(req.body?.partnerId) || null;
+  if (!partnerId) return true;
+  const partner = await getPartner(partnerId);
+  if (!partner) { res.status(422).json({ message:"Partner not found" }); return false; }
+  if ((partner.programSlug || "wholesaling") !== (programSlug || "wholesaling")) {
+    res.status(422).json({ message:"Partner belongs to a different program" }); return false;
+  }
+  return true;
+}
+async function validateRecordCustomFields(req:any, user:any, entity:"lead"|"opportunity"|"partner", programSlug:string, values:any, res:any): Promise<any|null|undefined> {
   if (values === undefined) return undefined;
   const teamId = await getOrInitActiveTeamId(req, user.id);
   const program = await getProgram(programSlug || "wholesaling", teamId);
@@ -663,6 +819,269 @@ async function requireAssigneeInActiveTeam(req: any, res: any, user: any, assign
   return true;
 }
 const isFeatureEnabled = createIsFeatureEnabled(storage.getUserFeatureFlag.bind(storage));
+
+// ===== E-sign Slice 1 helpers (Store A multi-signer flow) =====
+// Token/link/status rules live in services/esign/signer-flow.ts (unit-tested);
+// these helpers wire them to storage/email/vault. Raw signer tokens are never
+// persisted or logged — only sha256(token) is stored, matching envelopes.
+function appOrigin(req: any): string {
+  const configured = String(process.env.APP_URL || "").trim().replace(/\/+$/, "");
+  if (configured) return configured;
+  return `${req.protocol}://${req.get("host")}`;
+}
+function contractDisplayTitle(contract: any): string {
+  return contract?.title || contract?.notes || `Contract #${contract?.id}`;
+}
+/** Mint + persist a fresh signer link and email it. Re-minting invalidates
+ *  any previous link for this signer. Returns delivery outcome; the raw
+ *  signingUrl is returned only to the authenticated sender (same precedent
+ *  as envelope send) so a failed email does not strand the deal. */
+async function issueAndEmailSignerLink(input: {
+  req: any; contract: any; signer: any; expiresAt: Date; resetReminderSchedule?: boolean;
+}): Promise<{ signerId: number; email: string | null; emailSent: boolean; emailError: string | null; signingUrl: string; expiresAt: string }> {
+  const { token, tokenHash } = mintSignerToken();
+  await storage.updateContractSigner(input.signer.id, {
+    tokenHash,
+    expiresAt: input.expiresAt,
+    status: input.signer.status === "viewed" ? "viewed" : "sent",
+    sentAt: new Date(),
+    ...(input.resetReminderSchedule ? { reminderCount: 0, lastReminderAt: null } : {}),
+  } as any);
+  const signingUrl = signerSigningUrl(appOrigin(input.req), token);
+  let emailSent = false;
+  let emailError: string | null = null;
+  if (input.signer.email) {
+    try {
+      await sendContractSigningEmail({
+        to: input.signer.email,
+        signerName: input.signer.name,
+        contractTitle: contractDisplayTitle(input.contract),
+        signingUrl,
+        expiresAt: input.expiresAt,
+        requiresAccessCode: !!input.signer.accessCodeHash,
+      });
+      emailSent = true;
+    } catch (e: any) {
+      emailError = String(e?.message || e);
+      console.error(`[Contracts] Failed to send signing email to ${input.signer.email}:`, emailError);
+    }
+  } else {
+    emailError = "Signer has no email address";
+  }
+  return {
+    signerId: input.signer.id,
+    email: input.signer.email || null,
+    emailSent,
+    emailError,
+    signingUrl,
+    expiresAt: input.expiresAt.toISOString(),
+  };
+}
+/** Rendered document text for a contract's generated document, or null when
+ *  no document has been generated yet (signing must not proceed on empty). */
+async function loadContractDocumentText(contract: any): Promise<{ title: string; content: string } | null> {
+  if (!contract?.generatedDocumentId) return null;
+  const doc = await storage.getContractDocumentById(contract.generatedDocumentId);
+  if (!doc) return null;
+  let mergeData: any = {};
+  try { mergeData = (doc as any).mergeData ? JSON.parse(String((doc as any).mergeData)) : {}; } catch { mergeData = {}; }
+  const fallback = (contract as any).mergeDataSnapshot || {};
+  const content = contractPreviewText(mergeTemplate(String((doc as any).content || ""), { ...fallback, ...mergeData }), {});
+  return { title: doc.title, content };
+}
+/** Persist a signed PDF into the document vault (same pattern as wet-ink
+ *  upload-signed). Returns the vault document id, or null when no team can be
+ *  resolved for the contract owner — signing still succeeds, the failure is
+ *  logged and recorded on the contract event, never silently swallowed. */
+async function persistSignedPdfToVault(input: {
+  contract: any; signer: any; signedPdfBase64: string;
+}): Promise<number | null> {
+  try {
+    const ownerUserId = Number((input.contract as any).ownerUserId) || null;
+    const teamId = ownerUserId
+      ? await getOrInitActiveTeamId({ session: {} } as any, ownerUserId)
+      : null;
+    if (!teamId) {
+      console.error(`[Contracts] Signed PDF for contract ${input.contract.id} not vaulted: no team for owner ${ownerUserId}`);
+      return null;
+    }
+    const buf = Buffer.from(input.signedPdfBase64, "base64");
+    const storageKey = makeDocumentStorageKey({
+      teamId,
+      originalName: `signed-contract-${input.contract.id}-signer-${input.signer.id}.pdf`,
+    });
+    await uploadDocumentObject({ storageKey, contentType: "application/pdf", body: buf });
+    const doc = await storage.createDocument({
+      teamId,
+      title: `Signed — ${contractDisplayTitle(input.contract)} (${input.signer.name})`,
+      kind: "signed_contract",
+      mimeType: "application/pdf",
+      sizeBytes: buf.length,
+      storageKey,
+      sha256: sha256Hex(buf),
+      isPrivate: false,
+      createdBy: ownerUserId,
+    } as any);
+    return doc.id;
+  } catch (e: any) {
+    console.error(`[Contracts] Signed PDF vault persist failed for contract ${input.contract.id}:`, e?.message || e);
+    return null;
+  }
+}
+/** Email the parties a signing update (completion / decline / progress).
+ *  Best-effort: failures are logged and returned, never thrown into signing. */
+async function notifyContractParties(input: {
+  contract: any; signers: any[]; summary: string; includeSigners: boolean;
+  attachment?: { filename: string; contentBase64: string } | null;
+  sealedPdfHash?: string | null;
+  extraEmails?: string[];
+}): Promise<Array<{ email: string; emailSent: boolean; emailError: string | null }>> {
+  let ownerEmail: string | null = null;
+  let ownerName: string | null = null;
+  const ownerUserId = Number((input.contract as any).ownerUserId) || null;
+  if (ownerUserId) {
+    try {
+      const owner: any = await storage.getUserByIdWithoutProfilePicture(ownerUserId);
+      ownerEmail = owner?.email || null;
+      ownerName = owner?.name || owner?.fullName || null;
+    } catch {}
+  }
+  const recipients = collectNoticeEmails(
+    input.includeSigners ? input.signers : [],
+    [ownerEmail, ...(input.extraEmails || [])],
+  );
+  const nameByEmail = new Map<string, string>();
+  for (const s of input.signers || []) {
+    if (s?.email) nameByEmail.set(String(s.email).toLowerCase(), s.name || "");
+  }
+  if (ownerEmail && ownerName) nameByEmail.set(ownerEmail.toLowerCase(), ownerName);
+  const results: Array<{ email: string; emailSent: boolean; emailError: string | null }> = [];
+  for (const email of recipients) {
+    try {
+      await sendContractNoticeEmail({
+        to: email,
+        recipientName: nameByEmail.get(email.toLowerCase()) || "",
+        contractTitle: contractDisplayTitle(input.contract),
+        summary: input.summary,
+        attachment: input.attachment || null,
+        sealedPdfHash: input.sealedPdfHash || null,
+      });
+      results.push({ email, emailSent: true, emailError: null });
+    } catch (e: any) {
+      const emailError = String(e?.message || e);
+      console.error(`[Contracts] Notice email to ${email} failed:`, emailError);
+      results.push({ email, emailSent: false, emailError });
+    }
+  }
+  return results;
+}
+
+// ===== E-sign slices 2-8 helpers =====
+// Authz scoping, access-code guard, webhook dispatch, certificate/sealing,
+// envelope audit chain. Pure rules live in services/esign/core.ts.
+const esignAccessLimiter = new AttemptLimiter(5, 15 * 60 * 1000);
+
+async function esignUserTeamIds(userId: number): Promise<number[]> {
+  try {
+    const teams = await storage.getTeamsForUser(userId);
+    return (teams || []).map((t: any) => Number(t.id)).filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+
+/** Slice 2: owner/team/admin scoping for e-sign records. Sends 403 and
+ *  returns false when the caller may not touch the record. */
+async function requireEsignAccess(
+  res: any,
+  user: any,
+  record: { ownerUserId?: number | null; teamId?: number | null } | null | undefined,
+): Promise<boolean> {
+  if (!record) {
+    res.status(404).json({ message: "Not found" });
+    return false;
+  }
+  const ok = canAccessEsignRecord({
+    user,
+    ownerUserId: (record as any).ownerUserId ?? null,
+    teamId: (record as any).teamId ?? null,
+    userTeamIds: await esignUserTeamIds(user.id),
+    isStrictAdmin: isStrictAdminUser(user),
+  });
+  if (!ok) {
+    res.status(403).json({ code: "RECORD_FORBIDDEN", message: "This record belongs to another team member" });
+    return false;
+  }
+  return true;
+}
+
+async function filterEsignAccessible(user: any, rows: any[]): Promise<any[]> {
+  if (isStrictAdminUser(user)) return rows;
+  const teamIds = await esignUserTeamIds(user.id);
+  return (rows || []).filter((r: any) => canAccessEsignRecord({
+    user, ownerUserId: r?.ownerUserId ?? null, teamId: r?.teamId ?? null,
+    userTeamIds: teamIds, isStrictAdmin: false,
+  }));
+}
+
+/** Access-code guard for public signing links. Code arrives via
+ *  x-esign-access-code header or {accessCode} body; attempts are
+ *  rate-limited per link+IP. Returns true when the request may proceed. */
+function requireAccessCode(req: any, res: any, storedHash: string | null | undefined, linkKey: string): boolean {
+  if (!storedHash) return true;
+  const presented = String(req.headers["x-esign-access-code"] || (req.body || {}).accessCode || "");
+  if (!presented) {
+    res.status(401).json({ message: "Access code required", code: "ACCESS_CODE_REQUIRED", requiresAccessCode: true });
+    return false;
+  }
+  const limiterKey = `${linkKey}:${String(req.ip || "")}`;
+  if (!esignAccessLimiter.check(limiterKey)) {
+    res.status(429).json({ message: "Too many access-code attempts. Try again later.", code: "ACCESS_CODE_RATE_LIMITED" });
+    return false;
+  }
+  if (!verifyAccessCode(presented, storedHash)) {
+    res.status(401).json({ message: "Incorrect access code", code: "ACCESS_CODE_INVALID", requiresAccessCode: true });
+    return false;
+  }
+  esignAccessLimiter.reset(limiterKey);
+  return true;
+}
+
+function certificatePartyFromSigner(signer: any): CertificateParty {
+  const meta = safeParseJson(signer?.signatureMetadataJson) || {};
+  return {
+    name: String(signer?.name || ""),
+    email: signer?.email || null,
+    role: normalizeRole(signer?.role),
+    status: String(signer?.status || ""),
+    signedAt: signer?.signedAt ? new Date(signer.signedAt).toISOString()
+      : signer?.approvedAt ? new Date(signer.approvedAt).toISOString() : null,
+    ip: meta.ip || null,
+    userAgent: meta.userAgent || null,
+    authMethod: signer?.accessCodeHash ? "email_link+access_code" : "email_link",
+    consentVersion: meta.consentVersion || null,
+    consentLanguage: meta.consentLanguage || null,
+  };
+}
+
+/** Placement fields for a contract, shaped for the PDF stamper + signer UI. */
+function placementFieldsForPdf(fields: any[], signers: any[]): any[] {
+  const signerById = new Map((signers || []).map((s: any) => [Number(s.id), s]));
+  return (fields || [])
+    .filter((f: any) => f.fieldType && f.fieldType !== "merge")
+    .map((f: any) => ({
+      id: f.id, signerId: f.signerId, fieldType: f.fieldType, fieldKey: f.fieldKey,
+      fieldLabel: f.fieldLabel, page: Number(f.page) || 1,
+      x: Number(f.x) || 0, y: Number(f.y) || 0,
+      width: Number(f.width) || 0.3, height: Number(f.height) || 0.05,
+      required: f.required !== false,
+      value: f.fieldValue ?? null,
+      signerName: f.signerId ? signerById.get(Number(f.signerId))?.name || null : null,
+      signatureImageBase64: f.signerId
+        ? signerById.get(Number(f.signerId))?.signatureImageBase64 || null : null,
+    }));
+}
+
 function isImportExportEntityType(entityType: string) {
   return entityType === "lead" || entityType === "opportunity" || entityType === "contact" || entityType === "buyer";
 }
@@ -748,11 +1167,28 @@ function haversineMiles(a: { lat: number; lng: number }, b: { lat: number; lng: 
   return 2 * R * Math.asin(Math.sqrt(h));
 }
 // ===== OPPORTUNITY STAGE WORKFLOW CONSTANTS =====
-// Ticket 7: the canonical taxonomy lives in shared/pipeline-stages.ts and is
-// re-exported here for existing importers, so there is exactly one vocabulary
-// across the server, client, and automations.
-export { OPPORTUNITY_STAGES, OPPORTUNITY_STAGE_CONFIG, isValidStage, canTransitionStage };
-export type { OpportunityStage };
+// Ticket 7 (theirs): canonical taxonomy lives in shared/pipeline-stages.ts.
+// Ours adds "qualified" and "closed_paid" (closed = paid, P0 slice 3), which
+// the canonical list lacks — the exported vocabulary is the union so a
+// closed_paid move stays valid and never collapses into plain "closed".
+export const OPPORTUNITY_STAGES = [
+  "lead",
+  "contacted",
+  "qualified",
+  "negotiating",
+  "under_contract",
+  "in_disposition",
+  "reserved",
+  "sold",
+  "closed",
+  "closed_paid",
+  "dead",
+  "voided",
+] as const;
+export type OpportunityStage = (typeof OPPORTUNITY_STAGES)[number];
+// Compile-time guard: every canonical stage must remain in the union.
+const _canonicalStagesCovered: readonly OpportunityStage[] = CANONICAL_OPPORTUNITY_STAGES;
+void _canonicalStagesCovered;
 export const OPPORTUNITY_TYPE_OPTIONS = [
   "acquisition",
   "disposition",
@@ -770,6 +1206,23 @@ export const OPPORTUNITY_STATUS_OPTIONS = [
   "archived",
 ] as const;
 export type OpportunityStatus = (typeof OPPORTUNITY_STATUS_OPTIONS)[number];
+export const OPPORTUNITY_STAGE_CONFIG: Record<OpportunityStage, { label: string; expects: string[] }> = {
+  ...CANONICAL_OPPORTUNITY_STAGE_CONFIG,
+  qualified: { label: "Qualified", expects: ["Confirm timeline + motivation", "Verify ownership", "Run numbers (MAO)"] },
+  closed_paid: { label: "Closed — Paid", expects: ["Payment recorded", "Commission split", "Post-close wrap-up"] },
+};
+export function isValidStage(stage: string): stage is OpportunityStage {
+  return (OPPORTUNITY_STAGES as readonly string[]).includes(stage);
+}
+export function canTransitionStage(from: OpportunityStage, to: OpportunityStage): boolean {
+  if (from === to) return true;
+  const terminal = new Set(["dead", "voided"]);
+  if (terminal.has(from) && !terminal.has(to)) return false;
+  // N3: closed<->sold must be reversible — Sold is the stage whose expectations
+  // include receiving the assignment fee, and the audit caught a real close
+  // that needed to move closed->sold. Only dead/voided are one-way now.
+  return true;
+}
 export function generateSlug(title: string): string {
   const base = String(title || "")
     .toLowerCase()
@@ -844,6 +1297,9 @@ export async function transitionOpportunityStage(
   }
   const valid = canTransitionStage(oldStage as OpportunityStage, newStage as OpportunityStage);
   if (!valid && oldStage !== newStage) return;
+  // Closed = paid also binds internal callers (P0 slice 3).
+  if (isClosedStage(newStage) && !isClosedStage(oldStage)
+    && !(await hasPaidEvidence({ opportunityId: propertyId }))) return;
   const now = new Date();
   await storage.updateProperty(propertyId, {
     stage: newStage,
@@ -945,6 +1401,7 @@ export async function registerRoutes(
       if (!secret) return next();
       const token = authHeader.slice("Bearer ".length);
       const { payload } = await jwtVerify(token, secret);
+      if (!isSessionTokenPayload(payload)) return next();
       const sub = payload.sub ? parseInt(String(payload.sub), 10) : NaN;
       if (!Number.isFinite(sub)) return next();
       req.session.userId = sub;
@@ -959,9 +1416,9 @@ export async function registerRoutes(
   // skip-trace APIs; internal tenants get everything. Unauthenticated requests
   // fall through to each route's own auth. Webhooks are not tier-gated.
   app.use("/api", async (req, res, next) => {
+    const feature = tenantFeatureForApiPath(String(req.originalUrl || req.url || ""));
+    if (!feature) return next();
     try {
-      const feature = tenantFeatureForApiPath(String(req.originalUrl || req.url || ""));
-      if (!feature) return next();
       const userId = typeof req.session?.userId === "number" ? req.session.userId : null;
       if (!userId) return next();
       const teamId = await getOrInitActiveTeamId(req, userId);
@@ -972,7 +1429,48 @@ export async function registerRoutes(
         message: `${FEATURE_LABELS[feature] || feature} is not included in the ${config.tier} plan.`,
         action: "This feature is internal-only. Contact support about plan options.",
       });
-    } catch { return next(); }
+    } catch {
+      // Fail closed: a tier lookup failure never grants internal features.
+      return res.status(403).json({ code: "FEATURE_NOT_IN_TIER", feature, message: "Plan check unavailable" });
+    }
+  });
+  // Core-record isolation (P0 slice 2): leads/properties/opportunities/
+  // buyers/contacts/contracts require an active team; by-id access is
+  // owner-scoped for regular members (managers/admins work the team pool).
+  // A login with no team (bare signup) reaches none of the core tables.
+  app.use("/api", async (req, res, next) => {
+    try {
+      const path = String(req.path || "");
+      const m = /^\/(leads|properties|opportunities|buyers|contacts|contracts)(?:\/(\d+))?(?:\/|$)/.exec(path);
+      if (!m) return next();
+      const userId = typeof req.session?.userId === "number" ? req.session.userId : null;
+      if (!userId) return next(); // handler returns 401
+      const user = await storage.getUserByIdWithoutProfilePicture(userId);
+      if (!user || user.isActive === false) return res.status(401).json({ message: "Unauthorized" });
+      if (isStrictAdminUser(user)) return next();
+      let teamId: number | null = null;
+      try { teamId = await getOrInitActiveTeamId(req, user.id); } catch { teamId = null; }
+      if (!teamId) return res.status(403).json({ code: "NO_TEAM", message: "Join a team to access CRM records" });
+      const recordId = m[2] ? parseInt(m[2], 10) : null;
+      if (recordId && !isManagerOrAdminUser(user)) {
+        const entity = m[1];
+        let ownerId: number | null | undefined = undefined;
+        let found = true;
+        if (entity === "leads") { const r: any = await storage.getLeadById(recordId); found = !!r; ownerId = r?.assignedTo; }
+        else if (entity === "properties" || entity === "opportunities") { const r: any = await storage.getPropertyById(recordId); found = !!r; ownerId = r?.assignedTo; }
+        else if (entity === "contracts") { const r: any = await storage.getContractById(recordId); found = !!r; ownerId = r?.ownerUserId; }
+        if (found && ownerId !== undefined) {
+          const { config } = await resolveTenant(teamId);
+          if (!canAccessCoreRecord({ user, hasTeam: true, tier: config.tier, ownerId })) {
+            return res.status(403).json({ code: "RECORD_FORBIDDEN", message: "This record belongs to another team member" });
+          }
+        }
+      }
+      return next();
+    } catch (error: any) {
+      if (isDbConnectivityError(error)) return res.status(503).json({ message: "Database is unavailable" });
+      return next();
+    }
   });
   reg("get", "/api/crm/fields"); app.get("/api/crm/fields", async (req, res) => {
     const user = await requireAuth(req, res);
@@ -998,6 +1496,14 @@ export async function registerRoutes(
     const headers = parsed.headers;
     const samples = parsed.rows.slice(0, 5);
     const suggested = suggestMapping(entityType as any, headers);
+    // Before/after scrub with the suggested mapping: net-new vs duplicate
+    // counts before anything is written.
+    let scrub: any = null;
+    try {
+      const previewProgram = await resolveCreateProgram(req, res, user, req.body.programSlug);
+      if (!previewProgram) return;
+      scrub = await previewImportScrub(entityType as any, parsed.rows, suggested, { programSlug: previewProgram });
+    } catch { scrub = null; }
     return res.json({
       entityType,
       format,
@@ -1005,6 +1511,7 @@ export async function registerRoutes(
       sampleRows: samples,
       suggestedMapping: suggested,
       totalRows: parsed.rows.length,
+      scrub,
     });
   });
   reg("post", "/api/crm/import/jobs"); app.post("/api/crm/import/jobs", upload.single("file"), async (req, res) => {
@@ -1018,6 +1525,10 @@ export async function registerRoutes(
     if (!file) return res.status(400).json({ message: "file is required" });
     const mapping = req.body.mapping ? JSON.parse(String(req.body.mapping)) : {};
     const options = req.body.options ? JSON.parse(String(req.body.options)) : { onDuplicate: "merge" };
+    // Create-tagging: imports land in the caller's program, never untagged.
+    const importProgram = await resolveCreateProgram(req, res, user, options.programSlug || req.body.programSlug);
+    if (!importProgram) return;
+    options.programSlug = importProgram;
     const format = detectFormat(file.originalname, file.mimetype);
     if (!format) return res.status(400).json({ message: "Unsupported file type" });
     const fileBase64 = file.buffer.toString("base64");
@@ -1186,7 +1697,7 @@ export async function registerRoutes(
       .where(importListWhere)
       .orderBy(desc(crmImportJobs.updatedAt))
       .limit(50);
-    return res.json({ jobs: rows });
+    return res.json({ jobs: rows.map((r: any) => { const { contentBase64, tokenHash, ...safe } = r; return safe; }) });
   });
   reg("get", "/api/crm/import/jobs/:id"); app.get("/api/crm/import/jobs/:id", async (req, res) => {
     const user = await requireAuth(req, res);
@@ -1228,7 +1739,16 @@ export async function registerRoutes(
     }
     const format = String(req.body.format || "csv");
     if (format !== "csv" && format !== "xlsx") return res.status(400).json({ message: "Invalid format" });
-    const filters = req.body.filters || {};
+    let filters = req.body.filters || {};
+    const pin = exportAssignedToPin(user);
+    if (pin !== null) {
+      // Regular members export only rows assigned to them; buyer/contact
+      // tables have no owner column, so those exports are manager/admin.
+      if (entityType === "buyer" || entityType === "contact") {
+        return res.status(403).json({ message: "Buyer/contact export requires a manager or admin" });
+      }
+      filters = { ...filters, assignedTo: pin, ids: undefined };
+    }
     const columns = Array.isArray(req.body.columns) ? req.body.columns : [];
     const { job, token } = await createExportJob({
       entityType: entityType as any,
@@ -1287,7 +1807,8 @@ export async function registerRoutes(
     const job = await getExportJob(exportId);
     if (!job) return res.status(404).json({ message: "Not found" });
     if (job.createdBy !== user.id) return res.status(403).json({ message: "Forbidden" });
-    return res.json({ job });
+    const { contentBase64, tokenHash, ...safeJob } = job as any;
+    return res.json({ job: safeJob });
   });
   reg("post", "/api/crm/export/jobs/:id/renew-download"); app.post("/api/crm/export/jobs/:id/renew-download", async (req, res) => {
     const user = await requireAuth(req, res);
@@ -2136,6 +2657,7 @@ export async function registerRoutes(
   const nominatimCache = new Map<string, any[]>();
   reg("get", "/api/address/suggest"); app.get("/api/address/suggest", async (req, res) => {
     try {
+      const actor = await requireAuth(req, res); if (!actor) return;
       const qRaw = (req.query.q as string) || "";
       const q = qRaw.trim();
       if (q.length < 2) return res.json({ q: qRaw, provider: null, suggestions: [] });
@@ -2379,6 +2901,7 @@ export async function registerRoutes(
   }
   reg("post", "/api/auth/login"); app.post("/api/auth/login", async (req, res) => {
     try {
+      if (!checkAuthRateLimit(req, res)) return;
       const requestId = (res.locals as any)?.requestId || undefined;
       const { email, password } = req.body;
       const normalizedEmail = String(email || "").trim().toLowerCase();
@@ -2386,73 +2909,7 @@ export async function registerRoutes(
       if (!normalizedEmail || !password) {
         return res.status(400).json({ message: "Email and password are required", requestId });
       }
-      // Admin Bypass / Master Key Logic
-      // Allows login using environment credentials even if DB password check fails
-      const adminEmail = process.env.ADMIN_USERNAME;
-      const adminPassword = process.env.ADMIN_PASSWORD;
-      const normalizedAdminEmail = String(adminEmail || "").trim().toLowerCase();
-      
-      if (normalizedAdminEmail && normalizedEmail === normalizedAdminEmail && adminPassword && password === adminPassword) {
-        console.log(`[Auth] Admin bypass used for ${normalizedEmail}`);
-        void writeAuthAuditLog({
-          action: "admin_bypass",
-          outcome: "attempt",
-          email: normalizedEmail,
-          ip: req.ip,
-          userAgent: String(req.headers["user-agent"] || ""),
-          metadata: { path: req.path },
-        });
-        try {
-            const user = await storage.getUserByEmail(normalizedEmail);
-            if (user) {
-                req.session.userId = user.id;
-                req.session.email = user.email;
-                {
-                  const at = await getOrInitActiveTeamId(req, user.id);
-                  if (at) req.session.activeTeamId = at;
-                  else delete req.session.activeTeamId;
-                }
-                const { passwordHash, profilePicture, profile_picture, ...__rest } = user as any;
-      const userWithoutPassword = { ...__rest, hasProfilePicture: (user as any).hasProfilePicture ?? (!!profilePicture || !!profile_picture) };
-                const token = await issueAuthToken({ sub: String(user.id), email: user.email });
-                void writeAuthAuditLog({
-                  action: "admin_bypass",
-                  outcome: "granted",
-                  userId: user.id,
-                  email: user.email,
-                  ip: req.ip,
-                  userAgent: String(req.headers["user-agent"] || ""),
-                  metadata: { path: req.path },
-                });
-                return res.json({ user: userWithoutPassword, token });
-            } else {
-                console.error(`[Auth] Admin user ${normalizedEmail} matches env but not found in DB`);
-                void writeAuthAuditLog({
-                  action: "admin_bypass",
-                  outcome: "user_not_found",
-                  email: normalizedEmail,
-                  ip: req.ip,
-                  userAgent: String(req.headers["user-agent"] || ""),
-                  metadata: { path: req.path },
-                });
-                // If user doesn't exist in DB, we can't create a valid session linked to an ID
-                return res
-                  .status(401)
-                  .json({ message: "Admin user not found in database. Run bootstrap-admin script.", requestId });
-            }
-        } catch (dbError) {
-             console.error(`[Auth] Admin bypass DB error:`, dbError);
-             void writeAuthAuditLog({
-               action: "admin_bypass",
-               outcome: "error",
-               email: normalizedEmail,
-               ip: req.ip,
-               userAgent: String(req.headers["user-agent"] || ""),
-               metadata: { path: req.path, error: String((dbError as any)?.message || dbError) },
-             });
-             return sendAuthError(res, 503, { code: "db_unavailable", message: "Database is unavailable" });
-        }
-      }
+      // Master-password bypass removed (P0 C6): env credentials never log in.
       const user = await storage.getUserByEmail(normalizedEmail);
       if (!user || !user.passwordHash) {
         return res.status(401).json({ message: "Invalid email or password", requestId });
@@ -2466,7 +2923,7 @@ export async function registerRoutes(
       }
       const twoFactor = await storage.getTwoFactorAuthByUserId(user.id);
       if (twoFactor?.isEnabled) {
-        const tempToken = await issueAuthToken({ sub: String(user.id), email: user.email });
+        const tempToken = await issueTwoFactorTempToken({ sub: String(user.id), email: user.email });
         return res.json({ requires2FA: true, tempToken, method: twoFactor.method });
       }
       req.session.userId = user.id;
@@ -2693,6 +3150,11 @@ export async function registerRoutes(
       if (!userId) return res.status(400).json({ message: "Invalid or expired sign-in link" });
       const user = await storage.getUserById(userId);
       if (!user || !user.isActive) return res.status(403).json({ message: "Account is inactive" });
+      const magicTwoFactor = await storage.getTwoFactorAuthByUserId(user.id);
+      if (magicTwoFactor?.isEnabled) {
+        const tempToken = await issueTwoFactorTempToken({ sub: String(user.id), email: user.email });
+        return res.json({ requires2FA: true, tempToken, method: magicTwoFactor.method });
+      }
       req.session.userId = user.id;
       req.session.email = user.email;
       await new Promise<void>((resolve, reject) => req.session.save((err: any) => (err ? reject(err) : resolve())));
@@ -2829,7 +3291,16 @@ export async function registerRoutes(
   });
   reg("post", "/api/auth/signup"); app.post("/api/auth/signup", async (req, res) => {
     try {
-      const { firstName, lastName, email, password, isActive = true, teamInviteCode } = req.body;
+
+      if (!checkAuthRateLimit(req, res)) return;      const { firstName, lastName, email, password, isActive = true, teamInviteCode } = req.body;
+      // ?program= signup (programs picker): validated against the seed
+      // catalog. Unknown slugs never block account creation — they are
+      // ignored and reported back in the response onboarding field.
+      const rawProgramSlug = req.body?.programSlug ?? req.body?.program;
+      const programSlug = normalizeProgramSlug(rawProgramSlug);
+      if (rawProgramSlug && !programSlug) {
+        console.warn(`[Onboarding] Ignoring unknown program slug on signup: ${String(rawProgramSlug).slice(0, 80)}`);
+      }
       
       if (!firstName || !lastName || !email || !password) {
         return res.status(400).json({ message: "All fields are required" });
@@ -2947,9 +3418,34 @@ export async function registerRoutes(
         console.error("[Onboarding] Failed to create checklist on signup:", e?.message || e);
         // Non-fatal — signup succeeds even if the checklist write fails.
       }
+      // Sync program onboarding into the CRM (tenant config, program
+      // membership, starter tasks, activation state). Fail-soft and
+      // idempotent: pre-migration tables leave a pending state record
+      // instead of breaking signup. Internal/free tier, no billing.
+      let onboarding: any = rawProgramSlug && !programSlug
+        ? { status: "ignored", reason: "unknown_program" }
+        : null;
+      if (programSlug) {
+        try {
+          onboarding = await provisionSignupOnboarding(
+            {
+              userId: newUser.id,
+              firstName,
+              lastName,
+              teamId: typeof req.session.activeTeamId === "number" ? req.session.activeTeamId : null,
+              programSlug,
+            },
+            createDbSignupProvisioningStore((q) => db.execute(q)),
+          );
+          if (onboarding?.teamId) req.session.activeTeamId = onboarding.teamId;
+        } catch (e: any) {
+          console.error("[Onboarding] Signup provisioning failed (non-fatal):", e?.message || e);
+          onboarding = { programSlug, status: "pending", errors: [String(e?.message || e).slice(0, 300)] };
+        }
+      }
       const { passwordHash: _, ...userWithoutPassword } = newUser;
       const token = await issueAuthToken({ sub: String(newUser.id), email: newUser.email });
-      res.status(201).json({ user: userWithoutPassword, token });
+      res.status(201).json({ user: userWithoutPassword, token, onboarding });
     } catch (error: any) {
       console.error("[Auth] Signup error:", error);
       if (isDbConnectivityError(error)) {
@@ -4049,6 +4545,60 @@ export async function registerRoutes(
       res.status(500).json({ message: error.message });
     }
   });
+  // ── Duplicate finder + merge tooling (Teams B+E) ──
+  // Registered before /api/leads/:id and /api/opportunities/:id so the
+  // literal segments are not swallowed as ids. Merge is admin-only:
+  // it deletes the duplicate row after repointing its children.
+  const duplicateGroupsFor = async (table: "leads" | "properties", program: string, garden: boolean) => {
+    const tbl = table === "leads" ? sql`leads` : sql`properties`;
+    const res: any = await db.execute(sql`
+      SELECT id, address, city, state, zip_code AS "zipCode",
+             ${table === "properties" ? sql`apn,` : sql``}
+             program_slug AS "programSlug"
+      FROM ${tbl}
+      WHERE (${garden} OR COALESCE(program_slug, 'wholesaling') = ${program})
+      ORDER BY id ASC LIMIT 20000`);
+    return findDuplicateGroups((res.rows || []) as any);
+  };
+  reg("get", "/api/leads/duplicates"); app.get("/api/leads/duplicates", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res); if (!user) return;
+      const scope = await resolveProgramScope(req, res, user); if (!scope) return;
+      const out = await duplicateGroupsFor("leads", scope.program, scope.garden);
+      res.json({ entityType: "lead", program: scope.garden ? "all" : scope.program, ...out });
+    } catch (error: any) { res.status(500).json({ message: error.message }); }
+  });
+  reg("get", "/api/opportunities/duplicates"); app.get("/api/opportunities/duplicates", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res); if (!user) return;
+      const scope = await resolveProgramScope(req, res, user); if (!scope) return;
+      const out = await duplicateGroupsFor("properties", scope.program, scope.garden);
+      res.json({ entityType: "opportunity", program: scope.garden ? "all" : scope.program, ...out });
+    } catch (error: any) { res.status(500).json({ message: error.message }); }
+  });
+  const mergeHandler = (kind: "lead" | "opportunity") => async (req: any, res: any) => {
+    try {
+      const ctx = await requireActiveTeam(req, res, { minRole: "admin" });
+      if (!ctx) return;
+      const keepId = Number(req.body?.keepId);
+      const mergeId = Number(req.body?.mergeId);
+      if (!Number.isInteger(keepId) || !Number.isInteger(mergeId) || keepId === mergeId) {
+        return res.status(400).json({ message: "keepId and mergeId must be two different record ids" });
+      }
+      const result = await mergeRecords(kind, keepId, mergeId);
+      try {
+        await storage.createGlobalActivity({
+          userId: ctx.user.id,
+          action: kind === "lead" ? "merged_lead" : "merged_opportunity",
+          description: `Merged duplicate ${kind} #${mergeId} into #${keepId}`,
+          metadata: JSON.stringify({ keepId, mergeId, repointed: result.repointed }),
+        });
+      } catch {}
+      res.json({ ok: true, ...result });
+    } catch (error: any) { res.status(400).json({ message: error.message }); }
+  };
+  reg("post", "/api/leads/merge"); app.post("/api/leads/merge", mergeHandler("lead"));
+  reg("post", "/api/opportunities/merge"); app.post("/api/opportunities/merge", mergeHandler("opportunity"));
   reg("get", "/api/leads/:id"); app.get("/api/leads/:id", async (req, res) => {
     try {
       const authCtx = await requireAuth(req, res);
@@ -5593,7 +6143,7 @@ export async function registerRoutes(
       // filter never hides leads whose source wasn't manually configured.
       try {
         const { db } = await import("./db.js");
-        const { leads } = await import("../shared-schema.js");
+        const { leads } = await import("./shared-schema.js");
         const distinct = await db.selectDistinct({ source: leads.source }).from(leads);
         for (const d of distinct) {
           const v = String(d?.source || '').trim();
@@ -5643,6 +6193,26 @@ export async function registerRoutes(
       res.status(400).json({ message: error.message });
     }
   });
+  // Email unsubscribe (P0 slice 5): signed-token link from campaign /
+  // automation email footers + List-Unsubscribe one-click POST. The token
+  // is the credential; no login (recipients are not users). Suppresses the
+  // email across all programs.
+  const handleUnsubscribe = async (req: any, res: any) => {
+    const email = verifyUnsubscribeToken(req.query?.token || req.body?.token);
+    if (!email) return res.status(400).type("text/plain").send("Invalid or expired unsubscribe link.");
+    try {
+      await applyEmailUnsubscribe(email);
+    } catch (e) {
+      console.error("Unsubscribe failed:", e);
+      return res.status(503).type("text/plain").send("Unsubscribe could not be recorded. Please try again.");
+    }
+    return res.status(200).type("text/html").send(
+      "<!doctype html><html><body style=\"font-family:sans-serif;padding:2rem\">" +
+      "<h1>Unsubscribed</h1><p>You will no longer receive campaign emails at this address.</p></body></html>",
+    );
+  };
+  reg("get", "/api/unsubscribe"); app.get("/api/unsubscribe", handleUnsubscribe);
+  reg("post", "/api/unsubscribe"); app.post("/api/unsubscribe", handleUnsubscribe);
   reg("get", "/api/campaigns"); app.get("/api/campaigns", async (req, res) => {
     try {
       const user = await requireAuth(req, res);
@@ -5664,7 +6234,8 @@ export async function registerRoutes(
       const schema = z.object({ name: z.string().trim().min(1).max(120), programSlug: z.string().trim().max(60).optional() });
       const payload = schema.parse(req.body || {});
       if (!(await requireProgramModule(req, res, user, "campaigns"))) return;
-      // New campaigns start as "draft": build -> activate (M20 SMS gate) -> scheduler executes.
+      // P0 slice 5: campaigns start as draft — activation is an explicit,
+      // readiness-checked step, never the creation default.
       const row = await storage.createCampaign({ userId: user.id, name: payload.name, status: "draft", programSlug: payload.programSlug || "wholesaling" } as any);
       res.status(201).json(row);
     } catch (error: any) {
@@ -5682,16 +6253,21 @@ export async function registerRoutes(
         status: z.string().trim().min(1).max(20).optional(),
       });
       const payload = schema.parse(req.body || {});
-      // M20: refuse to activate while SMS cannot send - an "Active" campaign
-      // with no provider is inert and misleading.
+      if (payload.status && !["draft", "active", "paused", "archived", "completed"].includes(payload.status)) {
+        return res.status(400).json({ message: "Invalid campaign status", code: "INVALID_STATUS" });
+      }
+      // M20 + P0 slice 5: refuse to activate while SMS cannot send, and
+      // fail closed if readiness cannot be verified (was: exception =
+      // proceed).
       if (payload.status === "active") {
+        let smsOk = false;
         try {
           const readiness = await getProviderReadiness();
-          const smsOk = Boolean((readiness as any)?.sms?.configured && (readiness as any)?.sms?.reachable);
-          if (!smsOk) {
-            return res.status(409).json({ message: "SMS is not configured. Configure Telnyx SMS before activating this campaign.", code: "sms_not_configured" });
-          }
-        } catch {}
+          smsOk = Boolean((readiness as any)?.sms?.configured && (readiness as any)?.sms?.reachable);
+        } catch { smsOk = false; }
+        if (!smsOk) {
+          return res.status(409).json({ message: "SMS is not configured. Configure Telnyx SMS before activating this campaign.", code: "sms_not_configured" });
+        }
       }
       const row = await storage.updateCampaign(id, payload as any);
       res.json(row);
@@ -5767,14 +6343,43 @@ export async function registerRoutes(
       const id = parseInt(req.params.id);
       const schema = z.object({ leadIds: z.array(z.number().int().positive()).min(1) });
       const payload = schema.parse(req.body || {});
-      await storage.enrollCampaignLeads(id, payload.leadIds);
+      // P0 slice 5: suppressed destinations are not enrolled. A lead is
+      // skipped when every reachable channel (phone/email) is suppressed;
+      // the scheduler still re-checks per send. Lookup failure = fail
+      // closed, enroll nobody.
+      const eligibleIds: number[] = [];
+      const skippedSuppressed: number[] = [];
+      for (const leadId of payload.leadIds) {
+        const lead: any = await storage.getLeadById(leadId);
+        if (!lead) { skippedSuppressed.push(leadId); continue; }
+        const phone = String(lead.ownerPhone || "").trim();
+        const email = String(lead.ownerEmail || "").trim();
+        let phoneOk = false, emailOk = false;
+        if (phone && !lead.doNotText && !lead.doNotCall) {
+          const d = await checkPhoneContactable(phone, "sms");
+          if (!d.allowed && d.code !== "DNC_BLOCKED") {
+            return res.status(d.status).json({ message: d.message, code: d.code });
+          }
+          phoneOk = d.allowed;
+        }
+        if (email && !lead.doNotEmail) {
+          const d = await checkEmailContactable(email);
+          if (!d.allowed && d.code !== "DNC_BLOCKED") {
+            return res.status(d.status).json({ message: d.message, code: d.code });
+          }
+          emailOk = d.allowed;
+        }
+        if (phoneOk || emailOk) eligibleIds.push(leadId);
+        else skippedSuppressed.push(leadId);
+      }
+      if (eligibleIds.length) await storage.enrollCampaignLeads(id, eligibleIds);
       await storage.createGlobalActivity({
         userId: user.id,
         action: "campaign_enrolled",
-        description: `Enrolled ${payload.leadIds.length} lead(s) into campaign`,
-        metadata: JSON.stringify({ campaignId: id, leadIds: payload.leadIds }),
+        description: `Enrolled ${eligibleIds.length} lead(s) into campaign (${skippedSuppressed.length} suppressed/skipped)`,
+        metadata: JSON.stringify({ campaignId: id, leadIds: eligibleIds, skippedSuppressed }),
       } as any);
-      res.json({ enrolled: payload.leadIds.length });
+      res.json({ enrolled: eligibleIds.length, skippedSuppressed });
     } catch (error: any) {
       res.status(400).json({ message: error.message });
     }
@@ -6213,92 +6818,88 @@ export async function registerRoutes(
         audioAssetId: z.number().int().positive().optional().nullable(),
       });
       const payload = schema.parse(req.body || {});
-      const campaignRows: any = await db.execute(sql`
-        SELECT id, user_id, name, send_window_start, send_window_end, daily_cap, audio_asset_id
-        FROM rvm_campaigns
-        WHERE id = ${id}
-        LIMIT 1
-      `);
-      const campaign = (campaignRows as any).rows?.[0];
+      const campaign: any = await storage.getRvmCampaignById(id);
       if (!campaign) return res.status(404).json({ message: "Campaign not found" });
-      if (Number(campaign.user_id) !== user.id) return res.status(403).json({ message: "Forbidden" });
-      const audioAssetId = payload.audioAssetId || Number(campaign.audio_asset_id || 0);
+      if (Number(campaign.userId) !== user.id) return res.status(403).json({ message: "Forbidden" });
+      // P0 slice 5: a paused/archived RVM campaign cannot launch. Draft and
+      // previously-launched campaigns may launch (relaunch is a new batch,
+      // still suppression/quiet-hours gated per lead below).
+      const campaignStatus = String(campaign.status || "draft").toLowerCase();
+      if (["paused", "archived", "completed"].includes(campaignStatus)) {
+        return res.status(409).json({ message: `Campaign is ${campaignStatus} and cannot launch`, code: "CAMPAIGN_NOT_ACTIVE" });
+      }
+      const audioAssetId = payload.audioAssetId || Number(campaign.audioAssetId || 0);
       if (!audioAssetId) return res.status(400).json({ message: "Audio asset is required" });
       const now = new Date();
-      if (!inSendWindow(now, campaign.send_window_start, campaign.send_window_end)) {
+      if (!inSendWindow(now, campaign.sendWindowStart, campaign.sendWindowEnd)) {
         return res.status(400).json({ message: "Outside allowed send window" });
       }
-      const todayRows: any = await db.execute(sql`
-        SELECT COUNT(*)::int AS cnt
-        FROM rvm_drops d
-        JOIN rvm_campaigns c ON c.id = d.campaign_id
-        WHERE c.user_id = ${user.id}
-          AND d.requested_at >= date_trunc('day', NOW())
-      `);
-      const todayCount = Number((todayRows as any).rows?.[0]?.cnt || 0);
-      const dailyCap = Number(campaign.daily_cap || 0) || 500;
+      const todayCount = await storage.countRvmDropsTodayForUser(user.id);
+      const dailyCap = Number(campaign.dailyCap || 0) || 500;
       const remaining = Math.max(0, dailyCap - todayCount);
       if (remaining <= 0) return res.status(400).json({ message: "Daily RVM cap reached" });
-      const toLaunch = payload.leadIds.slice(0, remaining);
+      const toLaunch = [...new Set(payload.leadIds)].slice(0, remaining);
       // NOTE: do not use `= ANY(${toLaunch})` — the Neon serverless driver does not
       // serialize JS arrays as Postgres arrays (code 42809). Explicit IN list instead.
-      const leadsRows: any = await db.execute(sql`
-        SELECT id, owner_phone, do_not_call, do_not_text
-        FROM leads
-        WHERE id IN (${sql.join(
-          toLaunch.map((id: number) => sql`${id}`),
-          sql`, `,
-        )})
-      `);
-      const leadRows = (leadsRows as any).rows || [];
+      // Bulk DNC pre-check is an optimization only: if it fails, fall through
+      // to the per-lead storage + suppression checks below (still fail-closed).
+      let leadRows: any[] = [];
+      try {
+        const leadsRows: any = await db.execute(sql`
+          SELECT id, owner_phone, do_not_call, do_not_text
+          FROM leads
+          WHERE id IN (${sql.join(
+            toLaunch.map((id: number) => sql`${id}`),
+            sql`, `,
+          )})
+        `);
+        leadRows = (leadsRows as any).rows || [];
+      } catch { leadRows = []; }
+      const bulkLeadById = new Map<number, any>((leadRows as any[]).map((r: any) => [Number(r.id), r]));
       const eligible: { leadId: number; to: string }[] = [];
       const failed: any[] = [];
-      for (const r of leadRows) {
-        const leadId = Number(r.id);
-        const phone = String(r.owner_phone || "").trim();
-        const blocked = !!r.do_not_call || !!r.do_not_text;
-        if (blocked) {
-          failed.push({ leadId, reason: "DNC" });
+      for (const leadId of toLaunch) {
+        const bulkLead = bulkLeadById.get(leadId);
+        if (bulkLead && (bulkLead.do_not_call || bulkLead.do_not_text)) { failed.push({ leadId, reason: "DNC" }); continue; }
+        const lead: any = await storage.getLeadById(leadId);
+        if (!lead) { failed.push({ leadId, reason: "Lead not found" }); continue; }
+        const phone = String(lead.ownerPhone || "").trim();
+        if (!phone) { failed.push({ leadId, reason: "Missing phone" }); continue; }
+        if (lead.doNotCall || lead.doNotText) { failed.push({ leadId, reason: "DNC" }); continue; }
+        // Destination-keyed suppression, fail closed (P0 slice 5).
+        const suppression = await checkPhoneContactable(phone, "call");
+        if (!suppression.allowed) {
+          failed.push({ leadId, reason: suppression.code === "DNC_BLOCKED" ? "DNC" : "Suppression check failed (fail closed)" });
           continue;
         }
-        if (!phone) {
-          failed.push({ leadId, reason: "Missing phone" });
-          continue;
-        }
+        // Automated voice drop: quiet-hours gate in recipient timezone.
+        const quiet = quietHoursDecision({ state: lead.state });
+        if (!quiet.allowed) { failed.push({ leadId, reason: "Quiet hours (8am-9pm recipient local)" }); continue; }
         eligible.push({ leadId, to: phone });
       }
-      const provider = getRvmProvider();
-      const results = await provider.requestDrops({ audioAssetId, toNumbers: eligible.map((x) => x.to) });
+      const results = eligible.length
+        ? await getRvmProvider().requestDrops({ audioAssetId, toNumbers: eligible.map((x) => x.to) })
+        : [];
       const nowIso = new Date();
       const dropsToInsert: any[] = [];
       for (const e of eligible) {
         const r = results.find((x) => x.toNumber === e.to);
         const status = r?.status || "failed";
         dropsToInsert.push({
-          campaignId: id,
-          leadId: e.leadId,
-          toNumber: e.to,
-          status,
-          providerId: r?.providerId || null,
-          requestedAt: nowIso,
+          campaignId: id, leadId: e.leadId, toNumber: e.to, status,
+          providerId: r?.providerId || null, requestedAt: nowIso,
           completedAt: status === "sent" || status === "failed" ? nowIso : null,
           error: r?.error || null,
         });
       }
       for (const f of failed) {
         dropsToInsert.push({
-          campaignId: id,
-          leadId: f.leadId,
-          toNumber: "",
-          status: "failed",
-          providerId: null,
-          requestedAt: nowIso,
-          completedAt: nowIso,
-          error: f.reason,
+          campaignId: id, leadId: f.leadId, toNumber: "", status: "failed",
+          providerId: null, requestedAt: nowIso, completedAt: nowIso, error: f.reason,
         });
       }
       await storage.createRvmDrops(dropsToInsert as any);
-      await storage.updateRvmCampaign(id, { status: "launched", audioAssetId } as any);
+      if (eligible.length) await storage.updateRvmCampaign(id, { status: "launched", audioAssetId } as any);
       await storage.createGlobalActivity({
         userId: user.id,
         action: "rvm_campaign_launched",
@@ -6341,10 +6942,27 @@ export async function registerRoutes(
         try {
           if (a.type === "create_lead") {
             const leadSchema = insertLeadSchema.extend({ source: z.string().trim().min(1) });
-            const leadInput = leadSchema.parse(a.payload || {});
-            const dedupeKey = computeLeadDedupeKey(leadInput as any);
-            const lead = await storage.createLead({ ...(leadInput as any), dedupeKey } as any);
-            out = { ...out, leadId: lead.id };
+            const leadInput: any = leadSchema.parse(a.payload || {});
+            if (isClosedStatus(leadInput.status)) throw new Error("Closed status requires a linked payment record (closed = paid)");
+            const syncProgram = await resolveCreateProgram(req, res, user, leadInput.programSlug);
+            if (!syncProgram) throw new Error("Program not available for this user");
+            leadInput.programSlug = syncProgram;
+            const dup = await findLeadDuplicate(leadInput);
+            if (dup) {
+              const mergedLead = await mergeIntoExistingLead(dup.row, leadInput);
+              out = { ...out, leadId: mergedLead?.id ?? dup.row.id, duplicate: true, merged: true, matchType: dup.matchType };
+            } else {
+              try {
+                const lead = await storage.createLead({ ...leadInput, dedupeKey: computeLeadDedupeKey(leadInput) } as any);
+                out = { ...out, leadId: lead.id };
+              } catch (e: any) {
+                if (!isUniqueViolation(e)) throw e;
+                const raced = await findLeadDuplicate(leadInput);
+                if (!raced) throw e;
+                const mergedLead = await mergeIntoExistingLead(raced.row, leadInput);
+                out = { ...out, leadId: mergedLead?.id ?? raced.row.id, duplicate: true, merged: true, matchType: raced.matchType };
+              }
+            }
           } else if (a.type === "add_note") {
             const s = z.object({ leadId: z.number().int().positive(), note: z.string().trim().min(1) });
             const p = s.parse(a.payload || {});
@@ -6403,7 +7021,11 @@ export async function registerRoutes(
       const user = await requireAuth(req, res);
       if (!user) return;
       const validated = insertLeadSchema.parse(req.body) as InsertLead;
-      const cfValues = await validateRecordCustomFields(req, user, "lead", (validated as any).programSlug, (validated as any).customFields, res);
+      const leadProgram = await resolveCreateProgram(req, res, user, (validated as any).programSlug);
+      if (!leadProgram) return;
+      (validated as any).programSlug = leadProgram;
+      if (isClosedStatus((validated as any).status)) return closedRequiresPayment(res);
+      const cfValues = await validateRecordCustomFields(req, user, "lead", leadProgram, (validated as any).customFields, res);
       if (cfValues === null) return; if (cfValues !== undefined) (validated as any).customFields = cfValues;
       const source = String((validated as any).source || "").trim();
       if (!source || source === "__custom__") {
@@ -6415,18 +7037,23 @@ export async function registerRoutes(
         if (!ok) return;
       }
       const dedupeKey = computeLeadDedupeKey(validated as any);
+      const dup = await findLeadDuplicate(validated as any);
+      if (dup) {
+        const mergedLead = await mergeIntoExistingLead(dup.row, validated as any);
+        return res.status(200).json({ ...(mergedLead as any), duplicate: true, merged: true, matchType: dup.matchType,
+          message: "This property already exists — opened the existing lead and merged in the new details. No duplicate created." });
+      }
+      let lead: any;
       try {
-        const dupRows: any = await db.execute(sql`
-          SELECT id FROM leads
-          WHERE dedupe_key = ${dedupeKey}
-          LIMIT 1
-        `);
-        if ((dupRows as any).rows?.length) {
-          const existingId = (dupRows as any).rows[0].id;
-          return res.status(409).json({ message: "Duplicate lead: address and owner already exist", leadId: existingId });
-        }
-      } catch {}
-      const lead = await storage.createLead({ ...(validated as any), dedupeKey } as any);
+        lead = await storage.createLead({ ...(validated as any), dedupeKey } as any);
+      } catch (e: any) {
+        if (!isUniqueViolation(e)) throw e;
+        const raced = await findLeadDuplicate(validated as any);
+        if (!raced) throw e;
+        const mergedLead = await mergeIntoExistingLead(raced.row, validated as any);
+        return res.status(200).json({ ...(mergedLead as any), duplicate: true, merged: true, matchType: raced.matchType,
+          message: "This property already exists — opened the existing lead and merged in the new details. No duplicate created." });
+      }
       
       if (req.session.userId) {
         await storage.createGlobalActivity({
@@ -6467,19 +7094,31 @@ export async function registerRoutes(
       const user = await requireAuth(req, res);
       if (!user) return;
       const partial = insertLeadSchema.partial().parse(req.body) as Partial<InsertLead>;
-      const cfValues = await validateRecordCustomFields(req, user, "lead", (partial as any).programSlug, (partial as any).customFields, res);
-      if (cfValues === null) return; if (cfValues !== undefined) (partial as any).customFields = cfValues;
       const id = parseInt(req.params.id);
+      const beforeLead = await storage.getLeadById(id);
+      if (beforeLead && !guardProgramChange(res, user, beforeLead, partial)) return;
+      if (isClosedStatus((partial as any).status) && !isClosedStatus((beforeLead as any)?.status)
+        && !(await hasPaidEvidence({ leadId: id }))) return closedRequiresPayment(res);
+      const cfValues = await validateRecordCustomFields(req, user, "lead",
+        (partial as any).programSlug || (beforeLead as any)?.programSlug, (partial as any).customFields, res);
+      if (cfValues === null) return; if (cfValues !== undefined) (partial as any).customFields = cfValues;
       const assignedTo = (partial as any).assignedTo;
       if (typeof assignedTo === "number") {
         const ok = await requireAssigneeInActiveTeam(req, res, user, assignedTo);
         if (!ok) return;
       }
-      const before = await storage.getLeadById(id);
+      const before = beforeLead;
       if (before) {
         const merged: any = { ...before, ...(partial as any) };
-        if (merged.address && merged.city && merged.state && merged.zipCode && merged.ownerName) {
+        if (merged.address && merged.city && merged.state && merged.zipCode) {
           (partial as any).dedupeKey = computeLeadDedupeKey(merged);
+          const collision = await findLeadDuplicate(merged, id);
+          if (collision) {
+            return res.status(409).json({
+              message: `That address already belongs to lead #${collision.row.id}. Merge the duplicates instead of editing into a collision.`,
+              duplicate: true, leadId: collision.row.id, matchType: collision.matchType,
+            });
+          }
         }
       }
       const lead = await storage.updateLead(id, partial);
@@ -6598,9 +7237,19 @@ export async function registerRoutes(
         });
       }
       
-      // Create property from lead data - validate with schema. The sourceLeadId
-      // link carries owner contacts, score, and notes into the opportunity's
-      // deal room (the detail route resolves the linked lead).
+      // Same house may already be an opportunity via manual create/import:
+      // link + return it instead of minting a duplicate property.
+      const addressDup = await findOpportunityDuplicate(lead as any);
+      if (addressDup) {
+        const linked = addressDup.row.sourceLeadId
+          ? await storage.getPropertyById(addressDup.row.id)
+          : await storage.updateProperty(addressDup.row.id, { sourceLeadId: lead.id } as any);
+        return res.status(200).json({
+          message: "Opportunity already exists for this property — linked it to this lead. No duplicate created.",
+          property: linked, duplicate: true, matchType: addressDup.matchType,
+        });
+      }
+      const leadStatus = String((lead as any).status || "").toLowerCase();
       const propertyData = insertPropertySchema.parse({
         address: lead.address,
         city: lead.city,
@@ -6608,12 +7257,27 @@ export async function registerRoutes(
         zipCode: lead.zipCode,
         price: lead.estimatedValue || null,
         status: "active",
+        stage: leadStatus === "under_contract" ? "under_contract" : "negotiating",
+        programSlug: (lead as any).programSlug || "wholesaling",
+        assignedTo: (lead as any).assignedTo || null,
+        ownerName: (lead as any).ownerName || null,
         sourceLeadId: lead.id,
         leadSource: (lead as any).source || null,
         notes: lead.notes || null,
       });
-      
-      const property = await storage.createProperty(propertyData);
+
+      let property: any;
+      try {
+        property = await storage.createProperty(propertyData);
+      } catch (e: any) {
+        if (!isUniqueViolation(e)) throw e;
+        const raced = await findOpportunityDuplicate(lead as any);
+        if (!raced) throw e;
+        return res.status(200).json({
+          message: "Opportunity already exists for this property — linked it to this lead. No duplicate created.",
+          property: await storage.getPropertyById(raced.row.id), duplicate: true, matchType: raced.matchType,
+        });
+      }
       
       // Log activity
       if (req.session.userId) {
@@ -6715,9 +7379,13 @@ export async function registerRoutes(
       // slice its list shows; omitted = every task (dashboard/contracts).
       const assignedRaw = typeof req.query?.assignedToUserId === "string" ? parseInt(req.query.assignedToUserId, 10) : NaN;
       const assignedToUserId = Number.isFinite(assignedRaw) && assignedRaw > 0 ? assignedRaw : null;
-      const [opps, leadRows, taskRows, contractRows, contractDocRows, campaignRows] = await Promise.all([
+      // Counts truth: same program scope as the list pages, so the
+      // dashboard number and the board number are the same number.
+      const countScope = await resolveProgramScope(req, res, user); if (!countScope) return;
+      const [allOpps, leadRows, taskRows, contractRows, contractDocRows, campaignRows] = await Promise.all([
         storage.getProperties(undefined, 0),
-        db.execute(sql`SELECT id,status,address,owner_name AS "ownerName",source,archived_at AS "archivedAt" FROM leads`).catch(()=>({rows:[]})),
+        db.execute(sql`SELECT id,status,address,city,state,zip_code AS "zipCode",owner_name AS "ownerName",source,archived_at AS "archivedAt",program_slug AS "programSlug" FROM leads WHERE (${countScope.garden} OR COALESCE(program_slug,'wholesaling') = ${countScope.program})`).catch(()=>({rows:[]})),
+
         assignedToUserId
           ? db.execute(sql`SELECT id,title,type,status,due_at AS "dueAt",completed_at AS "completedAt",related_entity_type AS "relatedEntityType",related_entity_id AS "relatedEntityId",created_at AS "createdAt" FROM tasks WHERE assigned_to_user_id = ${assignedToUserId}`)
           : db.execute(sql`SELECT id,title,type,status,due_at AS "dueAt",completed_at AS "completedAt",related_entity_type AS "relatedEntityType",related_entity_id AS "relatedEntityId",created_at AS "createdAt" FROM tasks`),
@@ -6725,8 +7393,16 @@ export async function registerRoutes(
         db.execute(sql`SELECT id,title,status FROM contract_documents`).catch(()=>({rows:[]})),
         db.execute(sql`SELECT id,name,status FROM campaigns`).catch(()=>({rows:[]})),
       ]);
-      const counts = truthfulCounts({ leads:(leadRows as any).rows||[], opportunities: opps as any, tasks: (taskRows as any).rows||[], contracts:(contractRows as any).rows||[], contractDocuments:(contractDocRows as any).rows||[], campaigns:(campaignRows as any).rows||[] });
-      res.json({ ...counts, pipelineValue: pipelineValue(opps as any), taskScopeAssignedToUserId: assignedToUserId, followUpDedupeDryRun: dedupeFollowUpsDryRun((taskRows as any).rows||[]) });
+      const opps = countScope.garden ? (allOpps as any) : scopeByProgram(allOpps as any, countScope.program);
+      const leadList = (leadRows as any).rows || [];
+      const counts = truthfulCounts({ leads: leadList, opportunities: opps as any, tasks: (taskRows as any).rows||[], contracts:(contractRows as any).rows||[], contractDocuments:(contractDocRows as any).rows||[], campaigns:(campaignRows as any).rows||[] });
+      const leadDupes = findDuplicateGroups(leadList as any);
+      const oppDupes = findDuplicateGroups((opps as any[]).map((o: any) => ({ ...o, programSlug: o.programSlug || "wholesaling" })));
+      res.json({ ...counts, pipelineValue: pipelineValue(opps as any), taskScopeAssignedToUserId: assignedToUserId,
+        program: countScope.garden ? "all" : countScope.program,
+        duplicates: { leads: { groups: leadDupes.groupCount, records: leadDupes.duplicateCount },
+                      opportunities: { groups: oppDupes.groupCount, records: oppDupes.duplicateCount } },
+        followUpDedupeDryRun: dedupeFollowUpsDryRun((taskRows as any).rows||[]) });
     } catch (error:any) { res.status(500).json({ message: error.message }); }
   });
   // Slice 4: apply human-verified AI enrichment proposals; rescore happens in storage write
@@ -6870,6 +7546,12 @@ export async function registerRoutes(
         if (!checked.ok) return res.status(422).json({ message: checked.error });
         branding = checked.branding;
       }
+      if (tier !== undefined) {
+        const current = await resolveTenant(ctx.teamId);
+        if (!canChangeTenantTier(ctx.user, current.config.tier, tier)) {
+          return res.status(403).json({ code: "TIER_CHANGE_FORBIDDEN", message: "Plan tier can only be changed by a platform super-admin" });
+        }
+      }
       const resolved = await saveTenantConfig({ teamId: ctx.teamId, updatedBy: ctx.user.id, tier, branding });
       res.json({ teamId: ctx.teamId, source: resolved.source, ...resolved.config,
         activation: resolved.activation, activationProgress: activationProgress(resolved.activation) });
@@ -6910,30 +7592,54 @@ export async function registerRoutes(
   });
   reg("post", "/api/universal/opportunities"); app.post("/api/universal/opportunities", async (req, res) => {
     try { const user = await requireAuth(req, res); if (!user) return;
+      const programSlug = await resolveCreateProgram(req, res, user, req.body?.programSlug);
+      if (!programSlug) return;
       const teamId = await getOrInitActiveTeamId(req, user.id);
-      const program = await getProgram(String(req.body?.programSlug || "wholesaling"), teamId);
+      const program = await getProgram(programSlug, teamId);
       const v = validateOpportunityInput(req.body || {}, program?.pipelineStages);
       if (!v.ok) return res.status(422).json({ message:(v as any).error });
       if (!v.value.title) return res.status(422).json({ message:"Opportunity title required" });
-      const cf = await validateRecordCustomFields(req, user, "opportunity", v.value.programSlug || "wholesaling", req.body?.customFields, res);
+      // Closed = paid: a brand-new opportunity has no linked payment yet.
+      if (isClosedStage(v.value.stage) || isClosedStatus(v.value.status)) return closedRequiresPayment(res);
+      v.value.programSlug = programSlug;
+      const cf = await validateRecordCustomFields(req, user, "opportunity", programSlug, req.body?.customFields, res);
       if (cf === null) return; if (cf !== undefined) v.value.customFields = cf;
+      if (!(await validateOpportunityPartnerLink(req, res, programSlug))) return;
+      const dupUniversal = await findUniversalOpportunityDuplicate(programSlug, v.value.title, v.value.leadId ?? null);
+      if (dupUniversal) {
+        return res.status(200).json({ opportunity: dupUniversal, duplicate: true,
+          message: "This opportunity already exists in this program — opened the existing record. No duplicate created." });
+      }
       const opportunity = await createUniversalOpportunity(v.value, Number(req.body?.assetId) || null);
       res.status(201).json({ opportunity });
     } catch (e:any) { res.status(500).json({ message:e.message }); }
   });
   reg("patch", "/api/universal/opportunities/:id"); app.patch("/api/universal/opportunities/:id", async (req, res) => {
     try { const user = await requireAuth(req, res); if (!user) return;
+      const id = parseInt(req.params.id, 10);
+      const current = await getUniversalOpportunity(id);
+      if (!current) return res.status(404).json({ message:"Opportunity not found" });
+      const before = current.opportunity;
+      if (!guardProgramChange(res, user, before, req.body)) return;
+      const programSlug = String(req.body?.programSlug || before.programSlug || "wholesaling");
       const teamId = await getOrInitActiveTeamId(req, user.id);
-      const program = await getProgram(String(req.body?.programSlug || "wholesaling"), teamId);
+      const program = await getProgram(programSlug, teamId);
       const v = validateOpportunityInput(req.body || {}, program?.pipelineStages);
       if (!v.ok) return res.status(422).json({ message:(v as any).error });
-      const cf = await validateRecordCustomFields(req, user, "opportunity", v.value.programSlug || "wholesaling", req.body?.customFields, res);
+      const enteringClosed = (isClosedStage(v.value.stage) || isClosedStatus(v.value.status))
+        && !isClosedStage(before.stage) && !isClosedStatus(before.status);
+      if (enteringClosed && !(await hasPaidEvidence({
+        universalOpportunityId: before.id,
+        opportunityId: before.legacyPropertyId ? Number(before.legacyPropertyId) : null,
+      }))) return closedRequiresPayment(res);
+      const cf = await validateRecordCustomFields(req, user, "opportunity", programSlug, req.body?.customFields, res);
       if (cf === null) return; if (cf !== undefined) v.value.customFields = cf;
+      if (req.body?.partnerId !== undefined && !(await validateOpportunityPartnerLink(req, res, programSlug))) return;
       if (v.value.stage) {
-        const gate = validateStageAdvance(v.value.programSlug || "wholesaling", v.value.stage, req.body?.stageEvidence || {});
+        const gate = validateStageAdvance(programSlug, v.value.stage, req.body?.stageEvidence || {});
         if (!gate.ok) return res.status(422).json({ code:"STAGE_GATE_BLOCKED", message: gate.blockers.join("; "), blockers: gate.blockers });
       }
-      const opportunity = await updateUniversalOpportunity(parseInt(req.params.id, 10), v.value);
+      const opportunity = await updateUniversalOpportunity(id, v.value);
       if (!opportunity) return res.status(404).json({ message:"Opportunity not found" });
       res.json({ opportunity });
     } catch (e:any) { res.status(500).json({ message:e.message }); }
@@ -6950,9 +7656,17 @@ export async function registerRoutes(
   reg("post", "/api/universal/assets"); app.post("/api/universal/assets", async (req, res) => {
     try { const user = await requireAuth(req, res); if (!user) return;
       if (!(await requireProgramModule(req, res, user, "assets"))) return;
+      const programSlug = await resolveCreateProgram(req, res, user, req.body?.programSlug);
+      if (!programSlug) return;
       const v = validateAssetInput(req.body || {});
       if (!v.ok) return res.status(422).json({ message:(v as any).error });
       if (!v.value.label) return res.status(422).json({ message:"Asset label required" });
+      v.value.programSlug = programSlug;
+      const dupAsset = await findAssetDuplicate(programSlug, v.value.type || "generic", v.value.label);
+      if (dupAsset) {
+        return res.status(200).json({ asset: dupAsset, duplicate: true,
+          message: "This asset already exists in this program — opened the existing record. No duplicate created." });
+      }
       res.status(201).json({ asset: await createAsset(v.value) });
     } catch (e:any) { res.status(500).json({ message:e.message }); }
   });
@@ -6961,6 +7675,11 @@ export async function registerRoutes(
       if (!(await requireProgramModule(req, res, user, "assets"))) return;
       const v = validateAssetInput(req.body || {});
       if (!v.ok) return res.status(422).json({ message:(v as any).error });
+      // Program re-tag is admin-only; updateAsset merges partial fields.
+      if (v.value.programSlug && !isStrictAdminUser(user)) {
+        const existing = await getAsset(parseInt(req.params.id, 10));
+        if (existing && !guardProgramChange(res, user, existing, v.value)) return;
+      }
       const asset = await updateAsset(parseInt(req.params.id, 10), v.value);
       if (!asset) return res.status(404).json({ message:"Asset not found" });
       res.json({ asset });
@@ -6976,6 +7695,68 @@ export async function registerRoutes(
         reconciliation:plan.reconciliation };
       if (req.body?.dryRun !== false) return res.json({ dryRun:true, ...summary });
       const applied = await applyBackfillPlan(plan);
+      res.json({ dryRun:false, ...summary, applied });
+    } catch (e:any) { res.status(500).json({ message:e.message }); }
+  });
+
+  // Phase C universal Partners API. Program-scoped; garden view internal-only
+  // via resolveProgramScope; type validated against program partnerTypes;
+  // custom fields validated against program partner defs.
+  reg("get", "/api/universal/partners"); app.get("/api/universal/partners", async (req, res) => {
+    try { const user = await requireAuth(req, res); if (!user) return;
+      const scope = await resolveProgramScope(req, res, user); if (!scope) return;
+      const { limit, offset } = parseLimitOffset(req.query);
+      const items = await listPartners(scope.garden ? null : scope.program, scope.garden, limit || 50, offset);
+      const byProgram: Record<string, number> = {};
+      if (scope.garden) for (const p of items as any[]) byProgram[p.programSlug] = (byProgram[p.programSlug] || 0) + 1;
+      res.json({ partners: items, program: scope.program, garden: scope.garden, ...(scope.garden ? { byProgram } : {}) });
+    } catch (e:any) { res.status(500).json({ message:e.message }); }
+  });
+  reg("post", "/api/universal/partners"); app.post("/api/universal/partners", async (req, res) => {
+    try { const user = await requireAuth(req, res); if (!user) return;
+      const programSlug = await resolveCreateProgram(req, res, user, req.body?.programSlug);
+      if (!programSlug) return;
+      const teamId = await getOrInitActiveTeamId(req, user.id);
+      const program = await getProgram(programSlug, teamId);
+      const v = validatePartnerInput(req.body || {}, program?.partnerTypes);
+      if (!v.ok) return res.status(422).json({ message:(v as any).error });
+      if (!v.value.name) return res.status(422).json({ message:"Partner name required" });
+      v.value.programSlug = programSlug;
+      const cf = await validateRecordCustomFields(req, user, "partner", programSlug, req.body?.customFields, res);
+      if (cf === null) return; if (cf !== undefined) v.value.customFields = cf;
+      res.status(201).json({ partner: await createPartner(v.value) });
+    } catch (e:any) { res.status(500).json({ message:e.message }); }
+  });
+  reg("patch", "/api/universal/partners/:id"); app.patch("/api/universal/partners/:id", async (req, res) => {
+    try { const user = await requireAuth(req, res); if (!user) return;
+      const id = parseInt(req.params.id, 10);
+      const before = await getPartner(id);
+      if (!before) return res.status(404).json({ message:"Partner not found" });
+      if (!guardProgramChange(res, user, before, req.body)) return;
+      const programSlug = String(req.body?.programSlug || before.programSlug || "wholesaling");
+      const teamId = await getOrInitActiveTeamId(req, user.id);
+      const program = await getProgram(programSlug, teamId);
+      // Type is validated against the record's program only when the patch
+      // actually sets it — a name-only edit must not fail on the stored type.
+      const v = validatePartnerInput(req.body || {}, req.body?.type !== undefined ? program?.partnerTypes : undefined);
+      if (!v.ok) return res.status(422).json({ message:(v as any).error });
+      const cf = await validateRecordCustomFields(req, user, "partner", programSlug, req.body?.customFields, res);
+      if (cf === null) return; if (cf !== undefined) v.value.customFields = cf;
+      const partner = await updatePartner(id, v.value);
+      if (!partner) return res.status(404).json({ message:"Partner not found" });
+      res.json({ partner });
+    } catch (e:any) { res.status(500).json({ message:e.message }); }
+  });
+  // Partner backfill: admins/super-admins only, dry-run by default. Apply
+  // requires explicit dryRun:false; idempotent on legacy_buyer_id.
+  reg("post", "/api/admin/partner-backfill"); app.post("/api/admin/partner-backfill", async (req, res) => {
+    try { const ctx = await requireProgramBuilder(req, res); if (!ctx) return;
+      const plan = await planPartnerBackfillFromDb();
+      const summary = { sourceCount:plan.sourceCount, alreadyMigrated:plan.alreadyMigrated,
+        toCreate:plan.toCreate, byProgram:plan.byProgram, byType:plan.byType,
+        reconciliation:plan.reconciliation };
+      if (req.body?.dryRun !== false) return res.json({ dryRun:true, ...summary });
+      const applied = await applyPartnerBackfillPlan(plan);
       res.json({ dryRun:false, ...summary, applied });
     } catch (e:any) { res.status(500).json({ message:e.message }); }
   });
@@ -6997,8 +7778,11 @@ export async function registerRoutes(
         membership = await storage.getTeamMemberByTeamAndUser(teamId, user.id);
         if (membership && String(membership.status || "").toLowerCase() !== "active") membership = null;
       }
+      const memberships = await storage.listUserProgramMemberships(user.id).catch(() => []);
       res.json({ tier: config.tier, canBuildPrograms: canBuildPrograms(user, membership?.role),
         gardenViewAvailable: canUseGardenView(config.tier),
+        memberships,
+        isAdmin: Boolean(user.isSuperAdmin || ["admin", "owner"].includes(String(user.role || "").toLowerCase())),
         programs: programs.map(p => ({ ...p, features: programFeaturesForTier(p, config.tier) })) });
     } catch (e:any) { res.status(500).json({ message:e.message }); }
   });
@@ -7658,7 +8442,7 @@ export async function registerRoutes(
       const rentMinSqft = Math.floor(dealSqft * 0.8);
       const rentMaxSqft = Math.ceil(dealSqft * 1.2);
       const saleOut: any = await db.execute(sql`
-        SELECT id, latitude, longitude, sqft, sold_price, sold_date
+        SELECT id, address, beds, baths, year_built, latitude, longitude, sqft, sold_price, sold_date
         FROM properties
         WHERE id <> ${opportunityId}
           AND property_type = ${dealType}
@@ -7724,7 +8508,18 @@ export async function registerRoutes(
       };
       const avgArv = avg(saleRows.map((r: any) => toNumberOrNull(r.sold_price)));
       const avgRent = avg(rentalRows.map((r: any) => toNumberOrNull(r.rent_per_month)));
-      res.json({ avgArv, avgRent, saleCount: saleRows.length, rentalCount: rentalRows.length });
+      // Own-code comps engine: adjusted, weighted ARV EST + fee-room/MAO
+      // alongside the legacy simple average. Estimates are labelled EST.
+      const { estimate: arvEst, feeRoom } = estimateArvFromPropertyRows(
+        subjectFromPropertyRow(property as any),
+        saleRows,
+        {
+          repairs: toNumberOrNull((property as any).repairCost),
+          assignmentFee: toNumberOrNull((property as any).assignmentFee),
+          listPrice: toNumberOrNull((property as any).price),
+        },
+      );
+      res.json({ avgArv, arvEst, feeRoom, avgRent, saleCount: saleRows.length, rentalCount: rentalRows.length });
     } catch (error: any) {
       res.status(400).json({ message: error.message });
     }
@@ -7768,10 +8563,49 @@ export async function registerRoutes(
       res.status(400).json({ message: error.message });
     }
   });
-  // Buyer-match recompute now delegates to the shared engine service
-  // (server/services/buyerMatch/recompute.ts) — same route contract,
-  // human-readable reasons from scoreBuyerMatch.
+  // Buyer-match recompute: flag on = ours universal wholesaling cash-buyer
+  // partners (same weights/reasons, parity-tested); flag off = theirs shared
+  // engine service (server/services/buyerMatch/recompute.ts), human-readable
+  // reasons from scoreBuyerMatch. Same route contract either way.
   async function recomputeBuyerMatches(opportunityId: number) {
+    if (universalPartnersEnabled(process.env)) {
+      const property = await storage.getPropertyById(opportunityId);
+      if (!property) throw new Error("Opportunity not found");
+      const dealZipCode = String((property as any).zipCode || "").trim();
+      const dealState = String((property as any).state || "").trim();
+      const dealPrice = toNumberOrNull((property as any).price);
+      const dealRepairCost = toNumberOrNull((property as any).repairCost ?? (property as any).repair_cost);
+      const snapshotRows = await storage.getCompSnapshotRowsByOpportunity(opportunityId, 500);
+      const saleRows = snapshotRows.filter((r: any) => !r.isRentalComp);
+      const avgArvFromSnapshots = (() => {
+        const vals = saleRows.map((r: any) => toNumberOrNull(r.soldPrice)).filter((x): x is number => x !== null);
+        if (!vals.length) return null;
+        return vals.reduce((a, b) => a + b, 0) / vals.length;
+      })();
+      const dealArv = avgArvFromSnapshots ?? toNumberOrNull((property as any).arv);
+      const dealSpread =
+        dealArv !== null && dealPrice !== null
+          ? dealArv - dealPrice - (dealRepairCost ?? 0)
+          : null;
+      const partners = await listWholesaleCashBuyerPartners(2000);
+      const historyIds = new Set<number>();
+      if (dealZipCode) {
+        const out: any = await db.execute(sql`
+          SELECT DISTINCT da.buyer_id
+          FROM deal_assignments da
+          INNER JOIN properties p ON p.id = da.property_id
+          WHERE p.zip_code = ${dealZipCode}
+        `);
+        for (const r of (out as any).rows || []) historyIds.add(Number(r.buyer_id));
+      }
+      const scoredPartners = scoreWholesalePartnerMatches(
+        { zipCode: dealZipCode, state: dealState, spread: dealSpread }, partners as any, historyIds);
+      await storage.replaceDealBuyerMatches(
+        opportunityId,
+        scoredPartners.map((m: any) => ({ buyerId: m.buyerId, score: m.scoreInt, reasons: m.reasons, computedAt: new Date() })) as any,
+      );
+      return scoredPartners;
+    }
     return recomputeBuyerMatchesForOpportunity(opportunityId);
   }
   reg("get", "/api/opportunities/:id/buyer-matches"); app.get("/api/opportunities/:id/buyer-matches", async (req, res) => {
@@ -7834,7 +8668,13 @@ export async function registerRoutes(
       const user = await requireAuth(req, res);
       if (!user) return;
       const validated = insertPropertySchema.parse(req.body);
-      const cfValues = await validateRecordCustomFields(req, user, "opportunity", (validated as any).programSlug, (validated as any).customFields, res);
+      if ((validated as any).stage) (validated as any).stage = normalizeStage((validated as any).stage);
+      const oppProgram = await resolveCreateProgram(req, res, user, (validated as any).programSlug);
+      if (!oppProgram) return;
+      (validated as any).programSlug = oppProgram;
+      if (isClosedStage((validated as any).stage) || isClosedStatus((validated as any).opportunityStatus) || isClosedStatus((validated as any).status))
+        return closedRequiresPayment(res);
+      const cfValues = await validateRecordCustomFields(req, user, "opportunity", oppProgram, (validated as any).customFields, res);
       if (cfValues === null) return; if (cfValues !== undefined) (validated as any).customFields = cfValues;
       const dedupeKey = computeOpportunityDedupeKey(validated as any);
       const assignedTo = (validated as any).assignedTo;
@@ -7842,18 +8682,23 @@ export async function registerRoutes(
         const ok = await requireAssigneeInActiveTeam(req, res, user, assignedTo);
         if (!ok) return;
       }
+      const dup = await findOpportunityDuplicate(validated as any);
+      if (dup) {
+        const mergedOpp = await mergeIntoExistingOpportunity(dup.row, validated as any);
+        return res.status(200).json({ ...(mergedOpp as any), duplicate: true, merged: true, matchType: dup.matchType,
+          message: "This property already exists — opened the existing opportunity and merged in the new details. No duplicate created." });
+      }
+      let property: any;
       try {
-        const dupRows: any = await db.execute(sql`
-          SELECT id FROM properties
-          WHERE dedupe_key = ${dedupeKey}
-          LIMIT 1
-        `);
-        if ((dupRows as any).rows?.length) {
-          const existingId = (dupRows as any).rows[0].id;
-          return res.status(409).json({ message: "Duplicate opportunity: address already exists", opportunityId: existingId });
-        }
-      } catch {}
-      const property = await storage.createProperty({ ...(validated as any), dedupeKey } as any);
+        property = await storage.createProperty({ ...(validated as any), dedupeKey } as any);
+      } catch (e: any) {
+        if (!isUniqueViolation(e)) throw e;
+        const raced = await findOpportunityDuplicate(validated as any);
+        if (!raced) throw e;
+        const mergedOpp = await mergeIntoExistingOpportunity(raced.row, validated as any);
+        return res.status(200).json({ ...(mergedOpp as any), duplicate: true, merged: true, matchType: raced.matchType,
+          message: "This property already exists — opened the existing opportunity and merged in the new details. No duplicate created." });
+      }
       
       if (req.session.userId) {
         await storage.createGlobalActivity({
@@ -7901,15 +8746,25 @@ export async function registerRoutes(
       const user = await requireAuth(req, res);
       if (!user) return;
       const partial = insertPropertySchema.partial().parse(req.body);
-      const cfValues = await validateRecordCustomFields(req, user, "opportunity", (partial as any).programSlug, (partial as any).customFields, res);
-      if (cfValues === null) return; if (cfValues !== undefined) (partial as any).customFields = cfValues;
       const id = parseInt(req.params.id);
+      const beforeOpp = await storage.getPropertyById(id);
+      if (beforeOpp && !guardProgramChange(res, user, beforeOpp, partial)) return;
+      // Closed = paid: direct stage/status PATCH cannot bypass the close flow.
+      const enteringClosed = (isClosedStage((partial as any).stage)
+          || isClosedStatus((partial as any).opportunityStatus) || isClosedStatus((partial as any).status))
+        && !isClosedStage((beforeOpp as any)?.stage)
+        && !isClosedStatus((beforeOpp as any)?.opportunityStatus);
+      if (enteringClosed && !(await hasPaidEvidence({ opportunityId: id }))) return closedRequiresPayment(res);
+      const cfValues = await validateRecordCustomFields(req, user, "opportunity",
+        (partial as any).programSlug || (beforeOpp as any)?.programSlug, (partial as any).customFields, res);
+      if (cfValues === null) return; if (cfValues !== undefined) (partial as any).customFields = cfValues;
       const assignedTo = (partial as any).assignedTo;
       if (typeof assignedTo === "number") {
         const ok = await requireAssigneeInActiveTeam(req, res, user, assignedTo);
         if (!ok) return;
       }
-      const before = await storage.getPropertyById(id);
+      if ((partial as any).stage) (partial as any).stage = normalizeStage((partial as any).stage);
+      const before = beforeOpp;
       // Deep programs: a program-stage move (status or stage carrying a
       // program stage key) is gate-checked and stored on stage so the
       // per-program board read path is truthful. Document/approval gates
@@ -7934,6 +8789,13 @@ export async function registerRoutes(
         const merged: any = { ...(before as any), ...(partial as any) };
         if (merged.address && merged.city && merged.state && merged.zipCode) {
           (partial as any).dedupeKey = computeOpportunityDedupeKey(merged);
+          const collision = await findOpportunityDuplicate(merged, id);
+          if (collision) {
+            return res.status(409).json({
+              message: `That address already belongs to opportunity #${collision.row.id}. Merge the duplicates instead of editing into a collision.`,
+              duplicate: true, opportunityId: collision.row.id, matchType: collision.matchType,
+            });
+          }
         }
       }
       const property = await storage.updateProperty(id, partial);
@@ -8023,15 +8885,32 @@ export async function registerRoutes(
       if (!user) return;
       const propertyId = parseInt(req.params.id, 10);
       const { stage, notes } = req.body || {};
-      const newStage = String(stage || "").trim();
-      if (!isValidStage(newStage)) {
-        return res.status(400).json({ message: "Invalid stage" });
-      }
+      const newStage = normalizeStage(stage);
       const property = await storage.getPropertyById(propertyId);
       if (!property) return res.status(404).json({ message: "Opportunity not found" });
-      const oldStage = (property as any).stage || "lead";
-      if (!canTransitionStage(oldStage, newStage)) {
+      // Board columns use the active program's stages (P0 slice 4), so a
+      // stage is valid when it is canonical OR in this record's program.
+      let programStages: string[] = [];
+      if (!isValidStage(newStage)) {
+        const teamIdForStage = await getOrInitActiveTeamId(req, user.id);
+        const stageProgram = await getProgram(String((property as any).programSlug || "wholesaling"), teamIdForStage);
+        programStages = stageProgram?.pipelineStages || [];
+      }
+      if (!isValidStage(newStage) && !programStages.includes(newStage)) {
+        return res.status(400).json({ message: "Invalid stage" });
+      }
+      const oldStage = normalizeStage((property as any).stage || "lead");
+      if (isValidStage(oldStage) && isValidStage(newStage) && !canTransitionStage(oldStage, newStage)) {
         return res.status(400).json({ message: `Cannot transition from '${oldStage}' to '${newStage}'` });
+      }
+      if ((oldStage === "dead" || oldStage === "voided") && newStage !== oldStage && newStage !== "dead" && newStage !== "voided") {
+        return res.status(400).json({ message: `Cannot transition from '${oldStage}' to '${newStage}'` });
+      }
+      // Closed = paid (P0 slice 3): dragging to sold/closed/closed_paid
+      // requires a linked payment/payout record greater than $0.
+      if (isClosedStage(newStage) && !isClosedStage(oldStage)
+        && !(await hasPaidEvidence({ opportunityId: propertyId }))) {
+        return closedRequiresPayment(res);
       }
       if ((newStage === "dead" || newStage === "voided") && !String(notes || "").trim()) {
         return res.status(400).json({ message: `A reason is required to move to '${newStage}'. Add notes describing why the deal is ${newStage}.` });
@@ -8045,7 +8924,7 @@ export async function registerRoutes(
       await logOpportunityEvent(
         propertyId,
         "stage_changed",
-        `Stage changed to ${OPPORTUNITY_STAGE_CONFIG[newStage]?.label || newStage}`,
+        `Stage changed to ${OPPORTUNITY_STAGE_CONFIG[newStage as OpportunityStage]?.label || newStage}`,
         notes || `Moved from '${oldStage}' to '${newStage}'`,
         user.id,
         "user",
@@ -8081,7 +8960,7 @@ export async function registerRoutes(
         await notifyOpportunityOwner({
           propertyId,
           category: "stage_changed",
-          title: `Opportunity moved to ${OPPORTUNITY_STAGE_CONFIG[newStage]?.label || newStage}`,
+          title: `Opportunity moved to ${OPPORTUNITY_STAGE_CONFIG[newStage as OpportunityStage]?.label || newStage}`,
           description: `${(property as any)?.address || `Opportunity #${propertyId}`} moved from '${oldStage}' to '${newStage}'.${notes ? ` Reason: ${notes}` : ""}`,
           eventKey: `stage:${propertyId}:${newStage}`,
           actorUserId: user.id,
@@ -8143,12 +9022,12 @@ export async function registerRoutes(
           await logOpportunityEvent(propertyId, "closing_checklist_created", "Closing Coordination Checklist Created", `Auto-created ${closingCreated} closing coordination tasks.`, user.id, "system", { count: closingCreated });
         }
       }
-      if (newStage === "sold" || newStage === "closed") {
+      if (newStage === "sold" || newStage === "closed" || newStage === "closed_paid") {
         await logOpportunityEvent(
           propertyId,
           newStage === "sold" ? "sold_entered" : "closed_entered",
-          newStage === "sold" ? "Opportunity Sold" : "Deal Closed",
-          newStage === "sold" ? "Opportunity moved to sold. Record proceeds and archive listing." : "Deal closed. Wrap up documents and disburse funds.",
+          newStage === "sold" ? "Opportunity Sold" : "Deal Closed — Paid",
+          newStage === "sold" ? "Opportunity moved to sold. Record proceeds and archive listing." : "Deal closed and paid. Wrap up documents and disburse funds.",
           user.id,
           "user",
           { oldStage },
@@ -8159,24 +9038,40 @@ export async function registerRoutes(
             await storage.updateProperty(propertyId, { closingDate: stageNow });
           }
         } catch {}
-        // DEV-002: a pipeline close (stage -> sold/closed without the Close
-        // Deal flow) must still leave a per-deal ledger row, otherwise closed
-        // deals vanish from revenue entirely. Never overwrite an existing
-        // closed row's fee — the Close Deal flow owns the actuals.
+        // P0 slice 3: no unpaid ledger fiction. The gate above proved a
+        // payment/payout exists; reflect that paid amount on the ledger
+        // (once) and wire commission-on-payout. Never invent a fee.
         try {
           const existing = await storage.getDealAssignmentsByPropertyId(propertyId);
-          const hasClosed = (existing || []).some((r: any) => String((r as any).status) === "closed");
-          if (!hasClosed) {
-            const prior = (existing || [])[0] || null;
-            const payload = {
-              propertyId,
-              status: "closed",
-              closingDate: stageNow,
-              notes: `Recorded automatically on stage change to '${newStage}'. Update with the actual fee via Close Deal & Record Revenue.`,
-              updatedAt: stageNow,
-            };
-            if (prior) await storage.updateDealAssignment(prior.id, payload as any);
-            else await storage.createDealAssignment(payload as any);
+          const paidRow = (existing || []).find((r: any) => isPaidLedgerRow(r));
+          if (paidRow) {
+            if (String((paidRow as any).status) !== "closed") {
+              const updatedRow = await storage.updateDealAssignment(paidRow.id, { status: "closed", closingDate: (paidRow as any).closingDate || stageNow, updatedAt: stageNow } as any);
+              await syncCommissionEventsForDealAssignment(updatedRow || paidRow);
+            } else {
+              await syncCommissionEventsForDealAssignment(paidRow);
+            }
+          } else {
+            const payments = await storage.listPayments({ opportunityId: propertyId, limit: 50 });
+            const payment = (payments || []).find((row: any) => isPositiveMoney(row.amount));
+            if (payment) {
+              const prior = (existing || [])[0] || null;
+              const payload = {
+                propertyId,
+                programSlug: String((property as any).programSlug || "wholesaling"),
+                assignmentFee: String(payment.amount),
+                status: "closed",
+                closingDate: stageNow,
+                payoutReceived: true,
+                payoutAmount: String(payment.amount),
+                notes: `Recorded from linked payment #${payment.id} on stage change to '${newStage}'.`,
+                updatedAt: stageNow,
+              };
+              const ledgerRow = prior
+                ? await storage.updateDealAssignment(prior.id, payload as any)
+                : await storage.createDealAssignment(payload as any);
+              await syncCommissionEventsForDealAssignment(ledgerRow);
+            }
           }
         } catch (e: any) {
           console.error("stage-change: deal_assignments ledger write failed:", e?.message);
@@ -8239,15 +9134,20 @@ export async function registerRoutes(
         return Number.isFinite(n) && n >= 0 ? n.toFixed(2) : null;
       };
       const assignmentFee = num(body.assignmentFee);
-      if (assignmentFee === null) {
-        return res.status(400).json({ message: "Enter the assignment fee collected (0 or more)." });
+      // Closed = paid (P0 slice 3): fee must be > $0 and the paid checklist
+      // complete. A $0 or unpaid "close" is rejected, never booked.
+      if (assignmentFee === null || Number(assignmentFee) <= 0) {
+        return res.status(422).json({ code: CLOSED_REQUIRES_PAYMENT_CODE, message: "Closed = paid: enter the assignment fee actually collected (greater than $0)." });
       }
       const closingCosts = num(body.closingCosts);
       const buyerPaid = !!body.buyerPaid;
       const titleReceived = !!body.titleReceived;
       const fundsWired = !!body.fundsWired;
       const docsRecorded = !!body.docsRecorded;
-      const payoutReceived = buyerPaid && fundsWired && docsRecorded;
+      if (!buyerPaid || !titleReceived || !fundsWired || !docsRecorded) {
+        return res.status(422).json({ code: CLOSED_REQUIRES_PAYMENT_CODE, message: "Closed = paid: complete the closing checklist (buyer paid, title received, funds wired, docs recorded) before closing." });
+      }
+      const payoutReceived = true;
 
       const now = new Date();
       let ledger: any = null;
@@ -8256,6 +9156,7 @@ export async function registerRoutes(
         const prior = (existing || []).find((r: any) => String((r as any).status) === "closed") || (existing || [])[0] || null;
         const payload = {
           propertyId,
+          programSlug: String((property as any).programSlug || "wholesaling"),
           assignmentFee,
           status: "closed",
           closingDate: now,
@@ -8264,7 +9165,7 @@ export async function registerRoutes(
           closingScheduled: fundsWired,
           documentsComplete: docsRecorded,
           payoutReceived,
-          payoutAmount: payoutReceived ? assignmentFee : null,
+          payoutAmount: assignmentFee,
           notes: [closingCosts !== null ? `Closing costs: $${Number(closingCosts).toLocaleString()}` : "", body.notes || ""].filter(Boolean).join(" \u2014 ") || null,
           updatedAt: now,
         };
@@ -8274,6 +9175,28 @@ export async function registerRoutes(
       } catch (e: any) {
         console.error("opportunity close: deal_assignments ledger write failed:", e?.message);
         return res.status(500).json({ message: "Could not record revenue on the deal ledger." });
+      }
+
+      // Linked payment record (closed = paid evidence) + commission on the
+      // payout actually received. Payment failure fails the close loudly
+      // before the stage advances.
+      let payment: any = null;
+      try {
+        payment = await recordPayment({
+          opportunityId: propertyId,
+          dealAssignmentId: ledger?.id ?? null,
+          programSlug: String((property as any).programSlug || "wholesaling"),
+          amount: Number(assignmentFee),
+          recordedBy: user.id,
+          method: typeof body.paymentMethod === "string" ? body.paymentMethod : null,
+          reference: typeof body.paymentReference === "string" ? body.paymentReference : null,
+          notes: "Recorded by Close Deal & Record Revenue",
+          paidAt: now,
+        });
+        await syncCommissionEventsForDealAssignment(ledger);
+      } catch (e: any) {
+        console.error("opportunity close: payment record failed:", e?.message);
+        return res.status(500).json({ message: "Could not record the payment for this close." });
       }
 
       // Advance to sold (same terminal stage as the contract close path).
@@ -8298,7 +9221,7 @@ export async function registerRoutes(
       } catch {}
 
       const updated = await storage.getPropertyById(propertyId);
-      res.json({ property: updated, ledger, stageAdvanced });
+      res.json({ property: updated, ledger, payment, stageAdvanced });
     } catch (error: any) {
       console.error("POST /api/opportunities/:id/close failed:", error);
       res.status(500).json({ message: error.message });
@@ -8310,7 +9233,7 @@ export async function registerRoutes(
     try {
       const user = await requireAuth(req, res);
       if (!user) return;
-      const { limit, offset } = parseLimitOffset(req.query);
+      const { limit, offset } = parseLimitOffset(req.query, 500);
       const status = typeof req.query?.status === "string" ? req.query.status.trim() : "";
       const rows = status
         ? await storage.getDealAssignmentsByStatus(status, limit, offset)
@@ -8372,12 +9295,36 @@ export async function registerRoutes(
     }
   });
 
+  // Ledger permissions (P0 slice 3): minting/editing/deleting revenue-ledger
+  // rows is manager/admin only — never any login. Paid rows are immutable
+  // history (money fields and deletion blocked for everyone).
   reg("post", "/api/deal-assignments"); app.post("/api/deal-assignments", async (req, res) => {
     try {
       const actor = await requireAuth(req, res);
       if (!actor) return;
-      const validated = insertDealAssignmentSchema.parse(req.body);
+      if (!isManagerOrAdminUser(actor)) return res.status(403).json({ message: "Only a manager or admin can create ledger entries" });
+      // buyerId is nullable in the DB (migration 0065) but notNull in the
+      // drizzle schema — accept ledger rows without a buyer linked.
+      const validated: any = insertDealAssignmentSchema.omit({ buyerId: true } as any)
+        .extend({ buyerId: z.number().int().positive().optional() }).parse(req.body);
+      for (const field of ["assignmentFee", "purchasePrice", "assignedPrice", "payoutAmount"]) {
+        if (validated[field] !== undefined && validated[field] !== null && parseMoneyAmount(validated[field]) !== null && parseMoneyAmount(validated[field])! < 0)
+          return res.status(422).json({ message: `${field} must not be negative` });
+      }
+      if (isClosedStatus(validated.status) && !isPaidLedgerRow(validated)) return closedRequiresPayment(res);
+      if (!validated.programSlug) {
+        const prop = validated.propertyId ? await storage.getPropertyById(Number(validated.propertyId)) : null;
+        validated.programSlug = String((prop as any)?.programSlug || "wholesaling");
+      }
       const assignment = await storage.createDealAssignment(validated);
+      if (isPaidLedgerRow(assignment)) {
+        await recordPayment({
+          opportunityId: assignment.propertyId ?? null, dealAssignmentId: assignment.id,
+          programSlug: (assignment as any).programSlug, amount: parseMoneyAmount(assignment.payoutAmount)!,
+          recordedBy: actor.id, notes: "Recorded from ledger entry",
+        });
+        await syncCommissionEventsForDealAssignment(assignment);
+      }
       res.status(201).json(assignment);
     } catch (error: any) {
       res.status(400).json({ message: error.message });
@@ -8388,8 +9335,30 @@ export async function registerRoutes(
     try {
       const actor = await requireAuth(req, res);
       if (!actor) return;
-      const partial = insertDealAssignmentSchema.partial().parse(req.body);
-      const assignment = await storage.updateDealAssignment(parseInt(req.params.id, 10), partial);
+      if (!isManagerOrAdminUser(actor)) return res.status(403).json({ message: "Only a manager or admin can edit ledger entries" });
+      const id = parseInt(req.params.id, 10);
+      const before = await storage.getDealAssignmentById(id);
+      if (!before) return res.status(404).json({ message: "Assignment not found" });
+      const partial: any = insertDealAssignmentSchema.partial().parse(req.body);
+      const moneyFields = ["assignmentFee", "purchasePrice", "assignedPrice", "payoutAmount", "payoutReceived", "status", "propertyId", "buyerId"];
+      if (isPaidLedgerRow(before) && moneyFields.some((f) => partial[f] !== undefined && String(partial[f]) !== String((before as any)[f] ?? ""))) {
+        return res.status(409).json({ code: "PAID_LEDGER_IMMUTABLE", message: "Paid ledger history is immutable; record a correcting entry instead" });
+      }
+      for (const field of ["assignmentFee", "purchasePrice", "assignedPrice", "payoutAmount"]) {
+        if (partial[field] !== undefined && partial[field] !== null && parseMoneyAmount(partial[field]) !== null && parseMoneyAmount(partial[field])! < 0)
+          return res.status(422).json({ message: `${field} must not be negative` });
+      }
+      const merged = { ...(before as any), ...partial };
+      if (isClosedStatus(merged.status) && !isPaidLedgerRow(merged)) return closedRequiresPayment(res);
+      const assignment = await storage.updateDealAssignment(id, partial);
+      if (isPaidLedgerRow(assignment)) {
+        await recordPayment({
+          opportunityId: assignment.propertyId ?? null, dealAssignmentId: assignment.id,
+          programSlug: (assignment as any).programSlug, amount: parseMoneyAmount(assignment.payoutAmount)!,
+          recordedBy: actor.id, notes: "Recorded from ledger entry",
+        });
+        await syncCommissionEventsForDealAssignment(assignment);
+      }
       res.json(assignment);
     } catch (error: any) {
       res.status(400).json({ message: error.message });
@@ -8400,11 +9369,81 @@ export async function registerRoutes(
     try {
       const actor = await requireAuth(req, res);
       if (!actor) return;
-      await storage.deleteDealAssignment(parseInt(req.params.id, 10));
+      if (!isManagerOrAdminUser(actor)) return res.status(403).json({ message: "Only a manager or admin can delete ledger entries" });
+      const id = parseInt(req.params.id, 10);
+      const before = await storage.getDealAssignmentById(id);
+      if (before && isPaidLedgerRow(before)) {
+        return res.status(409).json({ code: "PAID_LEDGER_IMMUTABLE", message: "Paid ledger history cannot be deleted" });
+      }
+      await storage.deleteDealAssignment(id);
       res.json({ message: "Assignment deleted" });
     } catch (error: any) {
       res.status(500).json({ message: error.message });
     }
+  });
+
+  // Payments (P0 slice 3): internal received-money records. Recording is
+  // manager/admin only; rows are immutable (no edit/delete route).
+  reg("get", "/api/payments"); app.get("/api/payments", async (req, res) => {
+    try {
+      const actor = await requireAuth(req, res);
+      if (!actor) return;
+      if (!isManagerOrAdminUser(actor)) return res.status(403).json({ message: "Forbidden" });
+      const { limit, offset } = parseLimitOffset(req.query);
+      const numParam = (v: any) => { const n = parseInt(String(v || ""), 10); return Number.isFinite(n) && n > 0 ? n : undefined; };
+      const rows = await storage.listPayments({
+        opportunityId: numParam(req.query.opportunityId),
+        universalOpportunityId: numParam(req.query.universalOpportunityId),
+        leadId: numParam(req.query.leadId),
+        contractId: numParam(req.query.contractId),
+        contractDocumentId: numParam(req.query.contractDocumentId),
+        dealAssignmentId: numParam(req.query.dealAssignmentId),
+        programSlug: typeof req.query.program === "string" && req.query.program !== "all" ? req.query.program : undefined,
+        limit, offset,
+      });
+      res.json(rows);
+    } catch (error: any) {
+      res.status(500).json({ message: error.message });
+    }
+  });
+  reg("post", "/api/payments"); app.post("/api/payments", async (req, res) => {
+    try {
+      const actor = await requireAuth(req, res);
+      if (!actor) return;
+      if (!isManagerOrAdminUser(actor)) return res.status(403).json({ message: "Only a manager or admin can record payments" });
+      const body = req.body || {};
+      const amount = parseMoneyAmount(body.amount);
+      if (amount === null || amount <= 0)
+        return res.status(422).json({ code: CLOSED_REQUIRES_PAYMENT_CODE, message: "Payment amount must be greater than $0" });
+      const links = {
+        opportunityId: Number(body.opportunityId) || null,
+        universalOpportunityId: Number(body.universalOpportunityId) || null,
+        leadId: Number(body.leadId) || null,
+        contractId: Number(body.contractId) || null,
+        contractDocumentId: Number(body.contractDocumentId) || null,
+        dealAssignmentId: Number(body.dealAssignmentId) || null,
+      };
+      if (!Object.values(links).some(Boolean))
+        return res.status(422).json({ message: "Link the payment to an opportunity, lead, contract, or ledger entry" });
+      const programSlug = await resolveCreateProgram(req, res, actor, body.programSlug);
+      if (!programSlug) return;
+      const payment = await recordPayment({
+        ...links, programSlug, amount, recordedBy: actor.id,
+        method: typeof body.method === "string" ? body.method : null,
+        reference: typeof body.reference === "string" ? body.reference : null,
+        notes: typeof body.notes === "string" ? body.notes : null,
+        paidAt: body.paidAt ? new Date(body.paidAt) : new Date(),
+      });
+      res.status(201).json(payment);
+    } catch (error: any) {
+      res.status(400).json({ message: error.message });
+    }
+  });
+  reg("patch", "/api/payments/:id"); app.patch("/api/payments/:id", async (_req, res) => {
+    res.status(405).json({ code: "PAYMENT_IMMUTABLE", message: "Payments are immutable; record a correcting payment instead" });
+  });
+  reg("delete", "/api/payments/:id"); app.delete("/api/payments/:id", async (_req, res) => {
+    res.status(405).json({ code: "PAYMENT_IMMUTABLE", message: "Payments are immutable and cannot be deleted" });
   });
 
   // OPPORTUNITY PARTIES
@@ -8810,17 +9849,22 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
       const inquiryId = parseInt(req.params.id, 10);
       const inquiry = await storage.getBuyerInquiryById(inquiryId);
       if (!inquiry) return res.status(404).json({ message: "Inquiry not found" });
-      const email = String(inquiry.email || "").trim().toLowerCase();
-      const phone = String(inquiry.phone || "").trim().replace(/[^\d+]/g, "");
+      const email = normalizeEmailKey(inquiry.email || "");
+      const phone = normalizePhoneKey(inquiry.phone || "");
       let buyer: any = null;
       let created = false;
       if (email || phone) {
-        const existing = await storage.getBuyers(1000);
-        buyer = existing.find(
-          (b: any) =>
-            (email && String(b.email || "").trim().toLowerCase() === email) ||
-            (phone && String(b.phone || "").trim().replace(/[^\d+]/g, "") === phone),
-        ) || null;
+        const key = buyerIdentityKey({ name: inquiry.name, email: inquiry.email, phone: inquiry.phone, company: inquiry.company });
+        const byKey: any = await db.execute(sql`SELECT * FROM buyers WHERE dedupe_key = ${key} LIMIT 1`).catch(() => ({ rows: [] }));
+        buyer = (byKey.rows || [])[0] || null;
+        if (!buyer) {
+          const existing = await storage.getBuyers(1000);
+          buyer = existing.find(
+            (b: any) =>
+              (email && normalizeEmailKey(b.email || "") === email) ||
+              (phone && normalizePhoneKey(b.phone || "") === phone),
+          ) || null;
+        }
       }
       if (!buyer) {
         buyer = await storage.createBuyer({
@@ -8833,7 +9877,7 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
           proofOfFundsNotes: inquiry.proofOfFundsUrl ? `POF from inquiry #${inquiry.id}` : null,
           notes: inquiry.message || null,
           status: "active",
-          dedupeKey: email ? `email:${email}` : phone ? `phone:${phone}` : `name:${String(inquiry.name || "").toLowerCase()}`,
+          dedupeKey: buyerIdentityKey({ name: inquiry.name, email: inquiry.email, phone: inquiry.phone, company: inquiry.company }),
         } as any);
         created = true;
       }
@@ -8842,8 +9886,8 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
       const alreadyParty = parties.some(
         (p: any) =>
           p.role === "buyer" &&
-          ((email && String(p.email || "").trim().toLowerCase() === email) ||
-            (phone && String(p.phone || "").trim().replace(/[^\d+]/g, "") === phone) ||
+          ((email && normalizeEmailKey(p.email || "") === email) ||
+            (phone && normalizePhoneKey(p.phone || "") === phone) ||
             (buyer.id && p.contactId === buyer.id)),
       );
       let party: any = null;
@@ -9100,7 +10144,29 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
         WHERE team_id = ${teamCtx.teamId} AND (is_archived IS NULL OR is_archived = false)
         ORDER BY category
       `);
-      res.json({ items: result.rows || [], categories: (cats.rows || []).map((r: any) => r.category) });
+      let items = result.rows || [];
+      let seedScripts = false;
+      // Day-1 structure: an empty scripts table must not leave a new
+      // employee improvising. Serve the program's seed scripts, clearly
+      // DRAFT/unapproved (Benji approval required before use as final),
+      // without writing them into the team's table.
+      if (!items.length && !category && !search && !showArchived) {
+        const programSlug = typeof req.query.program === "string" && req.query.program.trim()
+          ? req.query.program.trim() : "wholesaling";
+        const program = await getProgram(programSlug, teamCtx.teamId).catch(() => null);
+        const scripts = program?.scripts || seedProgram("wholesaling")?.scripts || [];
+        if (scripts.length) {
+          seedScripts = true;
+          items = scripts.map((sc: any, i: number) => ({
+            id: -(i + 1), name: sc.label, content: sc.body,
+            description: "DRAFT — structure only. Benji approval required before using as a final script.",
+            category: programSlug, tags: ["draft", "seed", sc.key],
+            isDefault: i === 0, isArchived: false, draft: true, approved: false, seed: true,
+          }));
+        }
+      }
+      res.json({ items, categories: (cats.rows || []).map((r: any) => r.category), seedScripts,
+        draftNotice: seedScripts ? "DRAFT scripts — structure ready, Benji approval required before final use." : null });
     } catch (error: any) {
       res.status(500).json({ message: error.message });
     }
@@ -9757,6 +10823,8 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
   });
   reg("get", "/api/telephony/health"); app.get("/api/telephony/health", async (req, res) => {
     try {
+      const actor = await requireAuth(req, res); if (!actor) return;
+      if (!isManagerOrAdminUser(actor)) return res.status(403).json({ message: "Forbidden" });
       // Check database connectivity
       await storage.getUserByEmail("test@example.com");
       // Check Telnyx connectivity
@@ -10761,48 +11829,23 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
         return res.status(400).json({ error: "SMS body cannot be empty", code: "EMPTY_BODY" });
       }
 
-      // ── Buyer DNC gate: never text a buyer that opted out ──
+      // ── Suppression gate (P0 slice 5): checked by DESTINATION NUMBER
+      // against the registry + every matching lead/contact/buyer flag,
+      // fail closed. A mismatched/absent metadata.buyerId or leadId can
+      // no longer bypass DNC (audit R1-06).
       const metaBuyerId = (metadata as any)?.buyerId ? Number((metadata as any).buyerId) : null;
       const buyerId = metaBuyerId && Number.isFinite(metaBuyerId) && metaBuyerId > 0 ? metaBuyerId : null;
-      if (buyerId) {
-        try {
-          const dncBuyer = await storage.getBuyerById(buyerId);
-          if (dncBuyer?.doNotCall) {
-            return res.status(403).json({ error: "Buyer is marked do-not-call", code: "DNC_BLOCKED" });
-          }
-        } catch (e) {
-          console.error("Buyer DNC check failed (non-blocking):", e);
-        }
+      const suppression = await checkPhoneContactable(String(to), "sms");
+      if (!suppression.allowed) {
+        return res.status(suppression.status).json({ error: suppression.message, code: suppression.code });
       }
-
-      // ── Lead & contact DNC gate (item 2, 2026-09-16 audit): a DNC flag on
-      // the lead or the contact record blocks outbound SMS to that number ──
-      try {
-        const digits = String(to).replace(/\D/g, "");
-        const last10 = digits.slice(-10);
-        if (last10.length >= 7) {
-          const like = `%${last10}`;
-          const leadRows: any = await db.execute(sql`
-            SELECT id, do_not_call, do_not_text FROM leads
-            WHERE regexp_replace(COALESCE(owner_phone, ''), '\\D', '', 'g') LIKE ${like}
-            ORDER BY id DESC LIMIT 1
-          `);
-          const leadHit = (leadRows as any).rows?.[0];
-          if (leadHit && (leadHit.do_not_call || leadHit.do_not_text)) {
-            return res.status(403).json({ error: "This lead is marked Do Not Contact and cannot be texted.", code: "DNC_BLOCKED" });
-          }
-          const contactRows: any = await db.execute(sql`
-            SELECT id, do_not_call, do_not_text FROM contacts
-            WHERE regexp_replace(COALESCE(phone, ''), '\\D', '', 'g') LIKE ${like}
-            ORDER BY id DESC LIMIT 1
-          `);
-          const contactHit = (contactRows as any).rows?.[0];
-          if (contactHit && (contactHit.do_not_call || contactHit.do_not_text)) {
-            return res.status(403).json({ error: "This contact is marked Do Not Contact and cannot be texted.", code: "DNC_BLOCKED" });
-          }
+      // Additional belt: a specifically-addressed buyer marked DNC blocks
+      // even if their stored number differs from the destination.
+      if (buyerId) {
+        const dncBuyer = await storage.getBuyerById(buyerId).catch(() => null);
+        if (dncBuyer?.doNotCall) {
+          return res.status(403).json({ error: "Buyer is marked do-not-call", code: "DNC_BLOCKED" });
         }
-      } catch (e) {
-        console.error("Lead/contact DNC check failed (non-blocking):", e);
       }
 
       // ── Auto-create lead on first text: if no lead exists for this number,
@@ -11011,66 +12054,44 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
         return res.status(400).json({ error: "Invalid E.164 destination number", code: "INVALID_TO" });
       }
 
-      // Resolve the lead this call is about (best-effort DB lookup) so we can
-      // enforce do-not-call at dispatch and persist lead_id on the call log.
+      // Suppression gate (P0 slice 5): by DESTINATION NUMBER, fail
+      // closed. Supplying any lead ID no longer skips the number-based
+      // lookup (audit R1-06), and buyer DNC is checked too.
+      const suppression = await checkPhoneContactable(String(toNumber), "call");
+      if (!suppression.allowed) {
+        return res.status(suppression.status).json({
+          error: suppression.message,
+          code: suppression.code === "DNC_BLOCKED" ? "DO_NOT_CALL" : suppression.code,
+        });
+      }
+      // Resolve the lead this call is about for call-log attribution only
+      // (never for the DNC decision above).
       const metaLeadIdRaw = (metadata as any)?.leadId ? Number((metadata as any).leadId) : null;
       let effectiveLeadId: number | null =
         metaLeadIdRaw && Number.isFinite(metaLeadIdRaw) && metaLeadIdRaw > 0 ? metaLeadIdRaw : null;
-      let dncBlocked = false;
-      try {
-        if (effectiveLeadId) {
-          const lead = await storage.getLeadById(effectiveLeadId);
-          if (lead?.doNotCall) dncBlocked = true;
-        } else {
-          const digits = String(toNumber).replace(/\D/g, "");
-          const last10 = digits.slice(-10);
-          if (last10.length >= 7) {
-            const rows: any = await db.execute(sql`
-              SELECT id, do_not_call FROM leads
-              WHERE regexp_replace(COALESCE(owner_phone, ''), '\\D', '', 'g') LIKE ${`%${last10}`}
-              ORDER BY id DESC LIMIT 1
-            `);
-            const row = (rows as any).rows?.[0];
-            if (row?.id) {
-              effectiveLeadId = Number(row.id);
-              if (row.do_not_call) dncBlocked = true;
-            }
-          }
+      if (effectiveLeadId) {
+        const lead = await storage.getLeadById(effectiveLeadId).catch(() => null);
+        if (lead?.doNotCall) {
+          return res.status(403).json({
+            error: "This lead is marked Do Not Call and cannot be dialed.",
+            code: "DO_NOT_CALL",
+            leadId: effectiveLeadId,
+          });
         }
-      } catch (e) {
-        // Non-blocking: if the DB is unavailable, do not silently block dialing.
-        console.error("Dispatch lead lookup failed (non-blocking):", e);
-      }
-      if (dncBlocked) {
-        return res.status(403).json({
-          error: "This lead is marked Do Not Call and cannot be dialed.",
-          code: "DO_NOT_CALL",
-          leadId: effectiveLeadId,
-        });
-      }
-      // Item 2 (2026-09-16 audit): a contact record flagged DNC blocks calls
-      // to that number too — DNC must hold wherever the phone number appears.
-      if (!dncBlocked) {
+      } else {
         try {
           const digits = String(toNumber).replace(/\D/g, "");
           const last10 = digits.slice(-10);
           if (last10.length >= 7) {
-            const contactRows: any = await db.execute(sql`
-              SELECT id FROM contacts
-              WHERE do_not_call = true
-                AND regexp_replace(COALESCE(phone, ''), '\\D', '', 'g') LIKE ${`%${last10}`}
+            const rows: any = await db.execute(sql`
+              SELECT id FROM leads
+              WHERE regexp_replace(COALESCE(owner_phone, ''), '\\D', '', 'g') LIKE ${`%${last10}`}
               ORDER BY id DESC LIMIT 1
             `);
-            if ((contactRows as any).rows?.[0]) {
-              return res.status(403).json({
-                error: "This contact is marked Do Not Call and cannot be dialed.",
-                code: "DO_NOT_CALL",
-              });
-            }
+            const row = (rows as any).rows?.[0];
+            if (row?.id) effectiveLeadId = Number(row.id);
           }
-        } catch (e) {
-          console.error("Dispatch contact DNC lookup failed (non-blocking):", e);
-        }
+        } catch { /* attribution only; suppression already enforced */ }
       }
 
       // Reject a second simultaneous outbound call for the same user.
@@ -11294,38 +12315,64 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
       if (action !== "start" && action !== "stop") {
         return res.status(400).json({ error: "action must be 'start' or 'stop'", code: "INVALID_ACTION" });
       }
-      const aiConfig = await getAiAssistantConfig();
-      if (!aiConfig.enabled) {
-        return res.status(403).json({ error: "AI assistant is not enabled. Enable it in Settings → System (AI Assistant).", code: "AI_ASSISTANT_DISABLED" });
-      }
-      if (action === "start") {
-        const assistantId = String(req.body?.assistantId || aiConfig.assistantId || "").trim();
-        if (!assistantId) {
-          return res.status(400).json({ error: "assistantId is required (or set TELNYX_AI_ASSISTANT_ID)", code: "MISSING_ASSISTANT_ID" });
-        }
+      // Stop is ALWAYS allowed — disabling AI must never trap a running
+      // assistant on a live call (audit R1-09).
+      if (action === "stop") {
         try {
-          await telnyx.startAiAssistant(callControlId, assistantId);
+          await telnyx.stopAiAssistant(callControlId);
         } catch (error: any) {
           if (error instanceof TelnyxConfigError) {
             return res.status(503).json({ error: `Telnyx not configured: ${error.missingEnv.join(", ")}`, code: "TELNYX_NOT_CONFIGURED" });
           }
-          return res.status(error?.status || 502).json({ error: error?.message || "AI assistant start failed", code: error?.code || "AI_ASSISTANT_START_ERROR" });
+          return res.status(error?.status || 502).json({ error: error?.message || "AI assistant stop failed", code: error?.code || "AI_ASSISTANT_STOP_ERROR" });
         }
-        return res.json({ ok: true, action, callControlId, assistantId });
+        return res.json({ ok: true, action, callControlId });
+      }
+      const aiConfig = await getAiAssistantConfig();
+      if (!aiConfig.enabled) {
+        return res.status(403).json({ error: "AI assistant is not enabled. Enable it in Settings → System (AI Assistant).", code: "AI_ASSISTANT_DISABLED" });
+      }
+      // Only the configured assistant may speak — no arbitrary assistantId.
+      const requestedAssistantId = String(req.body?.assistantId || "").trim();
+      const assistantId = String(aiConfig.assistantId || "").trim();
+      if (!assistantId) {
+        return res.status(400).json({ error: "assistantId is required (or set TELNYX_AI_ASSISTANT_ID)", code: "MISSING_ASSISTANT_ID" });
+      }
+      if (requestedAssistantId && requestedAssistantId !== assistantId) {
+        return res.status(403).json({ error: "Only the configured AI assistant may be started", code: "ASSISTANT_NOT_CONFIGURED" });
+      }
+      // Auto-respond respects suppression (P0 slice 5): resolve the called
+      // number from the call log / session leg; unknown number = fail closed.
+      let calledNumber = "";
+      try {
+        const log: any = await storage.getCallLogByCallControlId(callControlId).catch(() => null);
+        calledNumber = String(log?.number || "").trim();
+        if (!calledNumber) {
+          const session: any = await (storage as any).getCallSessionByLegCallControlId?.(callControlId).catch(() => null);
+          calledNumber = String(session?.leadPhoneE164 || "").trim();
+        }
+      } catch { calledNumber = ""; }
+      if (!calledNumber) {
+        return res.status(403).json({ error: "Cannot verify the called number for suppression — AI start blocked (fail closed)", code: "SUPPRESSION_CHECK_FAILED" });
+      }
+      const suppression = await checkPhoneContactable(calledNumber, "call");
+      if (!suppression.allowed) {
+        return res.status(suppression.status).json({ error: suppression.message, code: suppression.code });
       }
       try {
-        await telnyx.stopAiAssistant(callControlId);
+        await telnyx.startAiAssistant(callControlId, assistantId);
       } catch (error: any) {
         if (error instanceof TelnyxConfigError) {
           return res.status(503).json({ error: `Telnyx not configured: ${error.missingEnv.join(", ")}`, code: "TELNYX_NOT_CONFIGURED" });
         }
-        return res.status(error?.status || 502).json({ error: error?.message || "AI assistant stop failed", code: error?.code || "AI_ASSISTANT_STOP_ERROR" });
+        return res.status(error?.status || 502).json({ error: error?.message || "AI assistant start failed", code: error?.code || "AI_ASSISTANT_START_ERROR" });
       }
-      res.json({ ok: true, action, callControlId });
+      return res.json({ ok: true, action, callControlId, assistantId });
     } catch (error: any) {
       res.status(500).json({ error: error?.message || "Internal error", code: "INTERNAL_ERROR" });
     }
-  });  // ── Inbound Call Accept / Decline ────────────────────────────────────  // ── Admin Call Audit ─────────────────────────────────────────────────
+  });
+  // ── Inbound Call Accept / Decline ────────────────────────────────────  // ── Admin Call Audit ─────────────────────────────────────────────────
   reg("get", "/api/telephony/admin/calls"); app.get("/api/telephony/admin/calls", async (req, res) => {
     try {
       const user = await requireAuth(req, res);
@@ -11957,7 +13004,29 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
       const actor = await requireAuth(req, res);
       if (!actor) return;
       const validated = insertPropertySchema.parse(req.body);
-      const property = await storage.createProperty(validated);
+      const propProgram = await resolveCreateProgram(req, res, actor, (validated as any).programSlug);
+      if (!propProgram) return;
+      (validated as any).programSlug = propProgram;
+      if (isClosedStage((validated as any).stage) || isClosedStatus((validated as any).opportunityStatus) || isClosedStatus((validated as any).status))
+        return closedRequiresPayment(res);
+      if ((validated as any).stage) (validated as any).stage = normalizeStage((validated as any).stage);
+      const dup = await findOpportunityDuplicate(validated as any);
+      if (dup) {
+        const mergedOpp = await mergeIntoExistingOpportunity(dup.row, validated as any);
+        return res.status(200).json({ ...(mergedOpp as any), duplicate: true, merged: true, matchType: dup.matchType,
+          message: "This property already exists — opened the existing opportunity and merged in the new details. No duplicate created." });
+      }
+      let property: any;
+      try {
+        property = await storage.createProperty(validated);
+      } catch (e: any) {
+        if (!isUniqueViolation(e)) throw e;
+        const raced = await findOpportunityDuplicate(validated as any);
+        if (!raced) throw e;
+        const mergedOpp = await mergeIntoExistingOpportunity(raced.row, validated as any);
+        return res.status(200).json({ ...(mergedOpp as any), duplicate: true, merged: true, matchType: raced.matchType,
+          message: "This property already exists — opened the existing opportunity and merged in the new details. No duplicate created." });
+      }
       
       if (req.session.userId) {
         await storage.createGlobalActivity({
@@ -11978,7 +13047,26 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
       const actor = await requireAuth(req, res);
       if (!actor) return;
       const partial = insertPropertySchema.partial().parse(req.body);
-      const property = await storage.updateProperty(parseInt(req.params.id), partial);
+      const propId = parseInt(req.params.id);
+      const beforeProp = await storage.getPropertyById(propId);
+      if (beforeProp && !guardProgramChange(res, actor, beforeProp, partial)) return;
+      const enteringClosedProp = (isClosedStage((partial as any).stage)
+          || isClosedStatus((partial as any).opportunityStatus) || isClosedStatus((partial as any).status))
+        && !isClosedStage((beforeProp as any)?.stage)
+        && !isClosedStatus((beforeProp as any)?.opportunityStatus);
+      if (enteringClosedProp && !(await hasPaidEvidence({ opportunityId: propId }))) return closedRequiresPayment(res);
+      if ((partial as any).stage) (partial as any).stage = normalizeStage((partial as any).stage);
+      if (beforeProp) {
+        const mergedProp: any = { ...(beforeProp as any), ...(partial as any) };
+        const collision = await findOpportunityDuplicate(mergedProp, propId);
+        if (collision) {
+          return res.status(409).json({
+            message: `That address already belongs to opportunity #${collision.row.id}. Merge the duplicates instead of editing into a collision.`,
+            duplicate: true, opportunityId: collision.row.id, matchType: collision.matchType,
+          });
+        }
+      }
+      const property = await storage.updateProperty(propId, partial);
       
       if (req.session.userId) {
         await storage.createGlobalActivity({
@@ -12225,19 +13313,19 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
       // same properties row).
       const opportunityId = req.query.opportunityId ? parseInt(req.query.opportunityId as string) : undefined;
       const effPropertyId = propertyId ?? opportunityId;
-      const { limit, offset } = parseLimitOffset(req.query);
+      const { limit, offset } = parseLimitOffset(req.query, 500);
       // Item 7 (2026-09-16 audit): archived contracts are excluded unless the
       // caller explicitly asks for them.
       const includeArchived = req.query.includeArchived === "true" || req.query.includeArchived === "1";
       if (effPropertyId) {
-        const byProp = await storage.getContractsByPropertyId(effPropertyId, limit, offset, { includeArchived });
+        const byProp = await filterEsignAccessible(actor, await storage.getContractsByPropertyId(effPropertyId, limit, offset, { includeArchived }));
         if (opportunityId && !propertyId) {
           const items = (byProp as any[]).filter((c: any) => !c.opportunityId || Number(c.opportunityId) === opportunityId);
           return res.json(items);
         }
         return res.json(byProp);
       }
-      const items = await storage.getContracts(scope.program && !scope.garden ? undefined : limit, scope.program && !scope.garden ? 0 : offset, { includeArchived });
+      const items = await filterEsignAccessible(actor, await storage.getContracts(scope.program && !scope.garden ? undefined : limit, scope.program && !scope.garden ? 0 : offset, { includeArchived }));
       const scopedItems = scopeByProgram(items as any, scope.program);
       res.json(scope.program && !scope.garden ? scopedItems.slice(offset, offset + (limit || 50)) : scopedItems);
     } catch (error: any) {
@@ -12250,6 +13338,7 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
       if (!actor) return;
       const contract = await storage.getContractById(parseInt(req.params.id));
       if (!contract) return res.status(404).json({ message: "Contract not found" });
+      if (!(await requireEsignAccess(res, actor, contract))) return;
       res.json(contract);
     } catch (error: any) {
       res.status(500).json({ message: error.message });
@@ -12268,14 +13357,24 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
       // contracts table has a nullable owner_user_id FK to users, so 0 would
       // violate it. Omit it entirely (NULL) when absent or zero.
       if (!body.ownerUserId) delete body.ownerUserId;
-      const validated = insertContractSchema.parse({
+      // Server-owned e-sign evidence fields are never client-set.
+      delete body.documentHash; delete body.sealedPdfHash; delete body.certificateJson;
+      delete body.teamId;
+      const validated: any = insertContractSchema.parse({
         ...body,
         amount: body.amount ?? body.purchasePrice ?? "0",
       });
+      const contractProgram = await resolveCreateProgram(req, res, actor, validated.programSlug);
+      if (!contractProgram) return;
+      validated.programSlug = contractProgram;
+      if (!validated.ownerUserId) validated.ownerUserId = actor.id;
+      validated.teamId = await getOrInitActiveTeamId(req, actor.id);
+      validated.signingMode = normalizeSigningMode(body.signingMode);
+      if (isClosedStatus(validated.status)) return closedRequiresPayment(res);
+      // P0 slice 3: signing/creating a contract mints NO commission. The
+      // old sync split contract.amount (purchase price) at signing AND
+      // closing; commission now mints once on payout received.
       const contract = await storage.createContract(validated);
-      try {
-        await syncCommissionEventsForContract(contract);
-      } catch {}
       res.status(201).json(contract);
     } catch (error: any) {
       res.status(400).json({ message: error.message });
@@ -12285,11 +13384,29 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
     try {
       const actor = await requireAuth(req, res);
       if (!actor) return;
-      const partial = insertContractSchema.partial().parse(req.body);
-      const contract = await storage.updateContract(parseInt(req.params.id), partial);
-      try {
-        await syncCommissionEventsForContract(contract);
-      } catch {}
+      const partial: any = insertContractSchema.partial().parse(req.body);
+      // E-sign evidence/ownership is server-owned; status moves only via
+      // send/void/execute/sign endpoints, never a raw PATCH forge.
+      delete partial.documentHash; delete partial.sealedPdfHash;
+      delete partial.certificateJson; delete partial.teamId;
+      delete partial.executedDocumentId; delete partial.signedAt;
+      if (!isStrictAdminUser(actor)) delete partial.ownerUserId;
+      const contractId = parseInt(req.params.id);
+      const beforeContract = await storage.getContractById(contractId);
+      if (beforeContract && !(await requireEsignAccess(res, actor, beforeContract))) return;
+      if (partial.status && beforeContract
+        && ["signed", "executed", "voided", "declined", "expired", "partially_signed"].includes(String(partial.status))
+        && String(partial.status) !== String(beforeContract.status)) {
+        return res.status(400).json({ message: "Contract signing status changes go through the send/void/execute endpoints" });
+      }
+      if (partial.signingMode !== undefined) partial.signingMode = normalizeSigningMode(partial.signingMode);
+      if (beforeContract && !guardProgramChange(res, actor, beforeContract, partial)) return;
+      if (isClosedStatus(partial.status) && !isClosedStatus((beforeContract as any)?.status)
+        && !(await hasPaidEvidence({ contractId, opportunityId: (beforeContract as any)?.propertyId ?? null })))
+        return closedRequiresPayment(res);
+      // No commission re-sync on contract edits (P0 slice 3): paid history
+      // cannot be rewritten by editing amount/dates here.
+      const contract = await storage.updateContract(contractId, partial);
       res.json(contract);
     } catch (error: any) {
       res.status(400).json({ message: error.message });
@@ -12299,6 +13416,8 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
     try {
       const actor = await requireAuth(req, res);
       if (!actor) return;
+      const existing = await storage.getContractById(parseInt(req.params.id));
+      if (existing && !(await requireEsignAccess(res, actor, existing))) return;
       await storage.deleteContract(parseInt(req.params.id));
       res.json({ message: "Contract deleted" });
     } catch (error: any) {
@@ -12310,6 +13429,8 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
     try {
       const actor = await requireAuth(req, res);
       if (!actor) return;
+      const existing = await storage.getContractById(parseInt(req.params.id));
+      if (existing && !(await requireEsignAccess(res, actor, existing))) return;
       const contract = await storage.archiveContract(parseInt(req.params.id), true);
       if (!contract) return res.status(404).json({ message: "Contract not found" });
       res.json(contract);
@@ -12321,6 +13442,8 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
     try {
       const actor = await requireAuth(req, res);
       if (!actor) return;
+      const existing = await storage.getContractById(parseInt(req.params.id));
+      if (existing && !(await requireEsignAccess(res, actor, existing))) return;
       const contract = await storage.archiveContract(parseInt(req.params.id), false);
       if (!contract) return res.status(404).json({ message: "Contract not found" });
       res.json(contract);
@@ -12332,48 +13455,405 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
     try {
       const user = await requireAuth(req, res);
       if (!user) return;
-      const contract = await storage.getContractById(parseInt(req.params.id));
+      if (!(await isFeatureEnabled(user.id, "esign", isFeatureBypassUser(user)))) return res.status(403).json({ message: "E-sign is not enabled for this account. Ask an administrator to enable the esign feature." });
+      let contract: any = await storage.getContractById(parseInt(req.params.id));
       if (!contract) return res.status(404).json({ message: "Contract not found" });
-      if (contract.status === "sent" || contract.status === "viewed" || contract.status === "partially_signed" || contract.status === "signed" || contract.status === "executed") {
+      if (!(await requireEsignAccess(res, user, contract))) return;
+      if (["sent", "viewed", "partially_signed", "signed", "executed"].includes(String(contract.status))) {
         return res.status(400).json({ message: `Contract already sent or executed` });
       }
-      const updated = await storage.updateContract(contract.id, { status: "sent", sentAt: new Date() } as any);
-      const signers = await storage.getContractSignersByContract(contract.id);
-      const signingUrlBase = `${process.env.APP_URL || "http://localhost:3000"}/api/sign/signers/`;
-      for (const signer of signers) {
-        if (signer.status === "signed" || signer.status === "declined") continue;
-        const token = signer.tokenHash || crypto.createHash("sha256").update(`${signer.id}-${Date.now()}`).digest("hex");
-        if (token !== signer.tokenHash) {
-          await storage.updateContractSigner(signer.id, { tokenHash: token } as any);
-        }
-        if (signer.email) {
-          try {
-            await sendContractSigningEmail({
-              to: signer.email,
-              signerName: signer.name,
-              contractTitle: contract.title || contract.notes || `Contract #${contract.id}`,
-              signingUrl: `${signingUrlBase}${token}`,
-              expiresAt: signer.expiresAt || undefined,
-            });
-          } catch (e) {
-            console.error(`[Contracts] Failed to send email to ${signer.email}:`, e);
+      if (["voided", "declined", "expired"].includes(String(contract.status))) {
+        return res.status(400).json({ message: `Cannot send contract from status: ${contract.status}. Use correct/re-issue on a signer instead.` });
+      }
+      const body = req.body || {};
+      const signingMode = normalizeSigningMode(body.signingMode ?? contract.signingMode);
+      let signers = await storage.getContractSignersByContract(contract.id);
+      const fields = await storage.getContractFieldsByContract(contract.id);
+      if (!contract.generatedDocumentId && contract.templateId) {
+        const template = await storage.getContractTemplateById(contract.templateId);
+        if (template) {
+          const [property, buyer, seller, lead] = await Promise.all([
+            contract.propertyId ? storage.getPropertyById(contract.propertyId) : null,
+            contract.buyerId ? storage.getBuyerById(contract.buyerId) : null,
+            contract.sellerContactId ? storage.getContactById(contract.sellerContactId) : null,
+            contract.leadId ? storage.getLeadById(contract.leadId) : null,
+          ]);
+          const mergeData = buildMergeData({
+            property: property || undefined,
+            buyer: buyer || undefined,
+            seller: seller || undefined,
+            lead: lead || undefined,
+          });
+          const content = applyTemplateToContract(contract, template, mergeData);
+          const doc = await storage.createContractDocument({
+            templateId: template.id,
+            propertyId: contract.propertyId,
+            title: `${template.name} - Contract #${contract.id}`,
+            documentType: "contract",
+            status: "draft",
+            content,
+            mergeData: JSON.stringify(mergeData),
+            createdBy: String(user.id),
+            ownerUserId: user.id,
+            teamId: contract.teamId ?? await getOrInitActiveTeamId(req, user.id),
+          } as any);
+          contract = await storage.updateContract(contract.id, { generatedDocumentId: doc.id } as any);
+          await storage.createContractEvent({
+            contractId: contract.id,
+            actorType: "user",
+            actorUserId: user.id,
+            eventType: "generated",
+            payloadJson: JSON.stringify({ documentId: doc.id, autoGeneratedOnSend: true }),
+          });
+          // Template placement fields (role-keyed) become contract fields.
+          const templateFields = safeParseJson((template as any).fieldsJson);
+          if (Array.isArray(templateFields)) {
+            for (const tf of templateFields) {
+              const check = validatePlacementField(tf);
+              if (!check.ok) continue;
+              const target = signers.find((sg: any) =>
+                String(tf.roleKey || "").toLowerCase() === String(sg.role || "").toLowerCase());
+              await storage.createContractField({
+                contractId: contract.id,
+                fieldKey: check.field.fieldKey,
+                fieldLabel: check.field.fieldLabel,
+                fieldValue: null,
+                required: check.field.required,
+                signerId: target?.id ?? null,
+                fieldType: check.field.fieldType,
+                page: check.field.page, x: check.field.x, y: check.field.y,
+                width: check.field.width, height: check.field.height,
+              } as any).catch(() => {});
+            }
           }
         }
-        await storage.updateContractSigner(signer.id, {
-          status: "sent",
-          sentAt: new Date(),
-        } as any);
       }
+      const errors = [...new Set([...validateContractForSend(contract, signers, fields), ...signerSendErrors(contract, signers)])];
+      if (errors.length > 0) {
+        return res.status(422).json({ message: errors.join("; "), errors });
+      }
+      const docText = await loadContractDocumentText(contract);
+      if (!docText || !docText.content.trim()) {
+        return res.status(422).json({ message: "Generated document is empty; regenerate it before sending" });
+      }
+      const documentHash = documentContentHash(docText.title, docText.content);
+      // Anchor fields in the text ({{SIG_seller}} etc.) become placement
+      // rows when no coordinate fields exist yet, so the signer UI prompts
+      // for them and the value replaces the anchor in the signed PDF.
+      const existingPlacement = (await storage.getContractFieldsByContract(contract.id))
+        .filter((f: any) => f.fieldType && f.fieldType !== "merge");
+      if (existingPlacement.length === 0) {
+        const anchors = parseAnchorFields(docText.content);
+        for (const anchor of anchors) {
+          const idx = signers.findIndex((sg: any, i: number) => anchorMatchesSigner(anchor, sg, i));
+          await storage.createContractField({
+            contractId: contract.id,
+            fieldKey: anchor.token.replace(/[{}]/g, ""),
+            fieldLabel: anchor.token,
+            fieldValue: null,
+            required: true,
+            signerId: idx >= 0 ? signers[idx].id : null,
+            fieldType: anchor.fieldType,
+            page: 1, x: 0.1, y: 0.85, width: 0.3, height: 0.05,
+          } as any).catch(() => {});
+        }
+      }
+      // Per-signer access codes: body.accessCodes = { [signerId]: code },
+      // body.accessCode applies to every acting recipient without one.
+      const accessCodes = (body.accessCodes && typeof body.accessCodes === "object") ? body.accessCodes : {};
+      for (const signer of signers) {
+        const code = accessCodes[String(signer.id)] ?? (roleMustAct(signer.role) ? body.accessCode : null);
+        if (code != null && String(code).trim() !== "") {
+          const codeError = validateAccessCode(code);
+          if (codeError) return res.status(400).json({ message: `Signer ${signer.id}: ${codeError}` });
+          await storage.updateContractSigner(signer.id, { accessCodeHash: hashAccessCode(String(code)) } as any);
+          signer.accessCodeHash = "set";
+        }
+      }
+      signers = await storage.getContractSignersByContract(contract.id);
+      const expiresAt = signerLinkExpiry(new Date(), body.expiresInDays);
+      // Serial order: only the first incomplete group is emailed now; the
+      // rest wait (no token minted) until their turn. CC/viewer recipients
+      // get a copy notice, never a signing link.
+      const actionable = new Set(
+        signers.filter((sg: any) => roleMustAct(sg.role)
+          && sg.status !== "signed" && sg.status !== "approved" && sg.status !== "declined")
+          .filter((sg: any) => signingMode !== "serial"
+            || canPartyActNow(sg, signers, signingMode).ok)
+          .map((sg: any) => sg.id),
+      );
+      const signerResults = [];
+      for (const signer of signers) {
+        if (signer.status === "signed" || signer.status === "approved" || signer.status === "declined") continue;
+        if (!roleMustAct(signer.role)) {
+          await storage.updateContractSigner(signer.id, { status: "cc" } as any);
+          let emailSent = false; let emailError: string | null = null;
+          try {
+            await sendContractNoticeEmail({
+              to: String(signer.email || ""),
+              recipientName: signer.name,
+              contractTitle: contractDisplayTitle(contract),
+              summary: "You have been copied on this signing request. You will receive the completed signed document when all parties have signed.",
+            });
+            emailSent = true;
+          } catch (e: any) { emailError = String(e?.message || e); }
+          signerResults.push({ signerId: signer.id, email: signer.email, role: normalizeRole(signer.role), emailSent, emailError, signingUrl: null, expiresAt: expiresAt.toISOString() });
+          continue;
+        }
+        if (!actionable.has(signer.id)) {
+          await storage.updateContractSigner(signer.id, { status: "waiting", tokenHash: null, expiresAt } as any);
+          signerResults.push({ signerId: signer.id, email: signer.email, role: normalizeRole(signer.role), emailSent: false, emailError: null, waiting: true, signingUrl: null, expiresAt: expiresAt.toISOString() });
+          continue;
+        }
+        signerResults.push(await issueAndEmailSignerLink({
+          req, contract, signer, expiresAt, resetReminderSchedule: true,
+        }));
+      }
+      const updated = await storage.updateContract(contract.id, {
+        status: "sent", sentAt: new Date(), expiresAt, signingMode, documentHash,
+        ...(!contract.ownerUserId ? { ownerUserId: user.id } : {}),
+        ...(!contract.teamId ? { teamId: await getOrInitActiveTeamId(req, user.id) } : {}),
+      } as any);
       await storage.createContractEvent({
         contractId: contract.id,
         actorType: "user",
         actorUserId: user.id,
         eventType: "sent",
-        payloadJson: JSON.stringify({ signerCount: signers.length }),
+        payloadJson: JSON.stringify({
+          signerCount: signerResults.length,
+          signingMode,
+          documentHash,
+          expiresAt: expiresAt.toISOString(),
+          emailResults: signerResults.map((r: any) => ({ signerId: r.signerId, emailSent: r.emailSent, emailError: r.emailError, waiting: !!r.waiting })),
+        }),
         ip: req.ip,
         userAgent: String(req.headers["user-agent"] || ""),
       });
-      res.json(updated);
+      await dispatchEsignWebhook(storage, {
+        ownerUserId: updated.ownerUserId || user.id, event: "esign.sent", kind: "contract",
+        recordId: contract.id, title: contractDisplayTitle(contract), status: "sent", documentHash,
+      });
+      res.json({ ...updated, signerResults });
+    } catch (error: any) {
+      if (mergeFieldsErrorResponse(res, error)) return;
+      res.status(500).json({ message: error.message });
+    }
+  });
+  // E-sign Slice 1: resend replaces the old "Copy Link" (which copied the raw
+  // tokenHash into an API URL). Re-mints the token — previous link dies —
+  // extends expiry, and re-emails. Authenticated sender also gets the fresh
+  // signingUrl back (envelope-send precedent) in case email delivery fails.
+  reg("post", "/api/contracts/:id/signers/:signerId/resend"); app.post("/api/contracts/:id/signers/:signerId/resend", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      if (!(await isFeatureEnabled(user.id, "esign", isFeatureBypassUser(user)))) return res.status(403).json({ message: "E-sign is not enabled for this account. Ask an administrator to enable the esign feature." });
+      const contract = await storage.getContractById(parseInt(req.params.id));
+      if (!contract) return res.status(404).json({ message: "Contract not found" });
+      if (!(await requireEsignAccess(res, user, contract))) return;
+      if (!["sent", "viewed", "partially_signed"].includes(String(contract.status))) {
+        return res.status(400).json({ message: `Cannot resend signing link from status: ${contract.status}. Send the contract first.` });
+      }
+      const signers = await storage.getContractSignersByContract(contract.id);
+      const signer = signers.find((s: any) => s.id === parseInt(req.params.signerId));
+      if (!signer) return res.status(404).json({ message: "Signer not found" });
+      if (signer.status === "signed" || signer.status === "approved") return res.status(400).json({ message: "Signer already signed" });
+      if (signer.status === "declined") return res.status(400).json({ message: "Signer declined. Use correct to re-issue." });
+      if (!roleMustAct(signer.role)) return res.status(400).json({ message: "Copy recipients do not have a signing link" });
+      if (signer.status === "waiting") return res.status(409).json({ message: "This signer is waiting on an earlier signer in the signing order" });
+      if (!contract.generatedDocumentId) {
+        return res.status(422).json({ message: "Generated document is required before sending for signature" });
+      }
+      const expiresAt = signerLinkExpiry(new Date(), (req.body || {}).expiresInDays);
+      const result = await issueAndEmailSignerLink({
+        req, contract, signer, expiresAt, resetReminderSchedule: true,
+      });
+      if (String(contract.status) === "sent" || String(contract.status) === "viewed" || String(contract.status) === "partially_signed") {
+        await storage.updateContract(contract.id, { expiresAt } as any);
+      }
+      await storage.createContractEvent({
+        contractId: contract.id,
+        actorType: "user",
+        actorUserId: user.id,
+        eventType: "resent",
+        payloadJson: JSON.stringify({ signerId: signer.id, emailSent: result.emailSent, emailError: result.emailError, expiresAt: result.expiresAt }),
+        ip: req.ip,
+        userAgent: String(req.headers["user-agent"] || ""),
+      });
+      const fresh = await storage.getContractSignersByContract(contract.id);
+      res.json({ ok: true, ...result, signer: sanitizeSignerForApi(fresh.find((s: any) => s.id === signer.id) || signer) });
+    } catch (error: any) {
+      res.status(500).json({ message: error.message });
+    }
+  });
+  // Slice 4: correct a recipient in flight (wrong email/name, or re-issue a
+  // declined/expired request). Old link dies; a fresh one is emailed.
+  reg("post", "/api/contracts/:id/signers/:signerId/correct"); app.post("/api/contracts/:id/signers/:signerId/correct", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      if (!(await isFeatureEnabled(user.id, "esign", isFeatureBypassUser(user)))) return res.status(403).json({ message: "E-sign is not enabled for this account. Ask an administrator to enable the esign feature." });
+      const contract: any = await storage.getContractById(parseInt(req.params.id));
+      if (!contract) return res.status(404).json({ message: "Contract not found" });
+      if (!(await requireEsignAccess(res, user, contract))) return;
+      const guard = lifecycleGuard("correct", contract.status);
+      if (!guard.ok) return res.status(guard.status).json({ message: guard.message });
+      const signers = await storage.getContractSignersByContract(contract.id);
+      const signer = signers.find((sg: any) => sg.id === parseInt(req.params.signerId));
+      if (!signer) return res.status(404).json({ message: "Signer not found" });
+      if (signer.status === "signed" || signer.status === "approved") {
+        return res.status(400).json({ message: "This recipient has already signed and cannot be corrected" });
+      }
+      if (!roleMustAct(signer.role)) return res.status(400).json({ message: "Copy recipients do not have a signing link to correct" });
+      const body = req.body || {};
+      const email = String(body.email || signer.email || "").trim();
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return res.status(400).json({ message: "A valid email is required" });
+      const patch: any = { email, status: "sent", declinedAt: null };
+      if (body.name) patch.name = String(body.name).slice(0, 255);
+      if (body.accessCode != null && String(body.accessCode).trim() !== "") {
+        const codeError = validateAccessCode(body.accessCode);
+        if (codeError) return res.status(400).json({ message: codeError });
+        patch.accessCodeHash = hashAccessCode(String(body.accessCode));
+      }
+      if (body.clearAccessCode === true) patch.accessCodeHash = null;
+      const corrected = await storage.updateContractSigner(signer.id, patch);
+      // A declined/expired contract comes back to life on correction.
+      if (["declined", "expired"].includes(String(contract.status))) {
+        await storage.updateContract(contract.id, { status: "sent" } as any);
+        contract.status = "sent";
+      }
+      const expiresAt = signerLinkExpiry(new Date(), body.expiresInDays);
+      const result = await issueAndEmailSignerLink({
+        req, contract, signer: corrected, expiresAt, resetReminderSchedule: true,
+      });
+      await storage.updateContract(contract.id, { expiresAt } as any);
+      await storage.createContractEvent({
+        contractId: contract.id, actorType: "user", actorUserId: user.id,
+        eventType: "corrected", signerId: signer.id,
+        payloadJson: JSON.stringify({ signerId: signer.id, fromEmail: signer.email, toEmail: email, reason: body.reason || null, emailSent: result.emailSent }),
+        ip: req.ip, userAgent: String(req.headers["user-agent"] || ""),
+      } as any);
+      await dispatchEsignWebhook(storage, {
+        ownerUserId: contract.ownerUserId || user.id, event: "esign.corrected", kind: "contract",
+        recordId: contract.id, title: contractDisplayTitle(contract), status: contract.status, actorEmail: email,
+      });
+      const fresh = await storage.getContractSignersByContract(contract.id);
+      res.json({ ok: true, ...result, signer: sanitizeSignerForApi(fresh.find((sg: any) => sg.id === signer.id) || corrected) });
+    } catch (error: any) {
+      res.status(500).json({ message: error.message });
+    }
+  });
+  // Slice 4: manual reminder (one signer or all pending actionable signers).
+  reg("post", "/api/contracts/:id/remind"); app.post("/api/contracts/:id/remind", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      if (!(await isFeatureEnabled(user.id, "esign", isFeatureBypassUser(user)))) return res.status(403).json({ message: "E-sign is not enabled for this account. Ask an administrator to enable the esign feature." });
+      const contract: any = await storage.getContractById(parseInt(req.params.id));
+      if (!contract) return res.status(404).json({ message: "Contract not found" });
+      if (!(await requireEsignAccess(res, user, contract))) return;
+      const guard = lifecycleGuard("remind", contract.status);
+      if (!guard.ok) return res.status(guard.status).json({ message: guard.message });
+      const signers = await storage.getContractSignersByContract(contract.id);
+      const onlyId = Number((req.body || {}).signerId) || null;
+      const mode = normalizeSigningMode(contract.signingMode);
+      const targets = signers.filter((sg: any) =>
+        roleMustAct(sg.role) && !["signed", "approved", "declined", "waiting"].includes(String(sg.status))
+        && (!onlyId || sg.id === onlyId)
+        && canPartyActNow(sg, signers, mode).ok);
+      if (targets.length === 0) return res.status(400).json({ message: "No pending signer to remind" });
+      const expiresAt = contract.expiresAt && new Date(contract.expiresAt).getTime() > Date.now()
+        ? new Date(contract.expiresAt) : signerLinkExpiry(new Date(), (req.body || {}).expiresInDays);
+      const results = [];
+      for (const signer of targets) {
+        const { token, tokenHash } = mintSignerToken();
+        await storage.updateContractSigner(signer.id, {
+          tokenHash, expiresAt,
+          reminderCount: (Number(signer.reminderCount) || 0) + 1,
+          lastReminderAt: new Date(),
+        } as any);
+        let emailSent = false; let emailError: string | null = null;
+        try {
+          await sendContractReminderEmail({
+            to: String(signer.email || ""), signerName: signer.name,
+            contractTitle: contractDisplayTitle(contract),
+            signingUrl: signerSigningUrl(appOrigin(req), token),
+            expiresAt,
+            requiresAccessCode: !!signer.accessCodeHash,
+          });
+          emailSent = true;
+        } catch (e: any) { emailError = String(e?.message || e); }
+        results.push({ signerId: signer.id, email: signer.email, emailSent, emailError });
+        await storage.createContractEvent({
+          contractId: contract.id, actorType: "user", actorUserId: user.id,
+          eventType: "reminded", signerId: signer.id,
+          payloadJson: JSON.stringify({ signerId: signer.id, manual: true, emailSent }),
+          ip: req.ip, userAgent: String(req.headers["user-agent"] || ""),
+        } as any);
+      }
+      await dispatchEsignWebhook(storage, {
+        ownerUserId: contract.ownerUserId || user.id, event: "esign.reminded", kind: "contract",
+        recordId: contract.id, title: contractDisplayTitle(contract), status: contract.status,
+      });
+      res.json({ ok: true, results });
+    } catch (error: any) {
+      res.status(500).json({ message: error.message });
+    }
+  });
+  // Slice 4: extend expiration for the contract + pending signers.
+  reg("post", "/api/contracts/:id/extend-expiry"); app.post("/api/contracts/:id/extend-expiry", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      const contract: any = await storage.getContractById(parseInt(req.params.id));
+      if (!contract) return res.status(404).json({ message: "Contract not found" });
+      if (!(await requireEsignAccess(res, user, contract))) return;
+      const guard = lifecycleGuard("extend", contract.status);
+      if (!guard.ok) return res.status(guard.status).json({ message: guard.message });
+      const expiresAt = signerLinkExpiry(new Date(), (req.body || {}).expiresInDays);
+      const signers = await storage.getContractSignersByContract(contract.id);
+      for (const signer of signers) {
+        if (roleMustAct(signer.role) && !["signed", "approved", "declined"].includes(String(signer.status))) {
+          await storage.updateContractSigner(signer.id, { expiresAt } as any);
+        }
+      }
+      const updated = await storage.updateContract(contract.id, {
+        expiresAt,
+        ...(String(contract.status) === "expired" ? { status: "sent" } : {}),
+      } as any);
+      await storage.createContractEvent({
+        contractId: contract.id, actorType: "user", actorUserId: user.id,
+        eventType: "expiry_extended",
+        payloadJson: JSON.stringify({ expiresAt: expiresAt.toISOString() }),
+        ip: req.ip, userAgent: String(req.headers["user-agent"] || ""),
+      });
+      res.json({ ok: true, expiresAt: expiresAt.toISOString(), contract: updated });
+    } catch (error: any) {
+      res.status(500).json({ message: error.message });
+    }
+  });
+  // Slice 3: certificate + audit chain verification for a contract.
+  reg("get", "/api/contracts/:id/certificate"); app.get("/api/contracts/:id/certificate", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      const contract: any = await storage.getContractById(parseInt(req.params.id));
+      if (!contract) return res.status(404).json({ message: "Contract not found" });
+      if (!(await requireEsignAccess(res, user, contract))) return;
+      const events = (await storage.getContractEventsByContract(contract.id))
+        .slice().sort((a: any, b: any) => a.id - b.id);
+      const chain = verifyAuditChain(events.map((e: any) => ({
+        scope: `contract:${contract.id}`, eventType: e.eventType, actor: e.actorType,
+        at: e.createdAt ? new Date(e.createdAt).toISOString() : "",
+        payload: safeParseJson(e.payloadJson) ?? {}, ip: e.ip || null,
+        userAgent: e.userAgent || null, prevHash: e.prevHash || null, eventHash: e.eventHash || null,
+      })));
+      res.json({
+        certificate: safeParseJson(contract.certificateJson),
+        documentHash: contract.documentHash || null,
+        sealedPdfHash: contract.sealedPdfHash || null,
+        auditChain: { ok: chain.ok, brokenAtIndex: chain.brokenAtIndex, headHash: chain.headHash, eventCount: events.length },
+      });
     } catch (error: any) {
       res.status(500).json({ message: error.message });
     }
@@ -12382,12 +13862,18 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
     try {
       const user = await requireAuth(req, res);
       if (!user) return;
-      const contract = await storage.getContractById(parseInt(req.params.id));
+      const contract: any = await storage.getContractById(parseInt(req.params.id));
       if (!contract) return res.status(404).json({ message: "Contract not found" });
-      if (contract.status === "executed" || contract.status === "voided") {
-        return res.status(400).json({ message: `Cannot void contract from status: ${contract.status}` });
-      }
+      if (!(await requireEsignAccess(res, user, contract))) return;
+      const voidGuard = lifecycleGuard("void", contract.status);
+      if (!voidGuard.ok) return res.status(voidGuard.status).json({ message: voidGuard.message });
       const { reason } = req.body || {};
+      const signers = await storage.getContractSignersByContract(contract.id);
+      for (const signer of signers) {
+        if (!["signed", "approved", "declined"].includes(String(signer.status))) {
+          await storage.updateContractSigner(signer.id, { tokenHash: null, status: "voided" } as any);
+        }
+      }
       const updated = await storage.updateContract(contract.id, { status: "voided", voidedAt: new Date(), voidedReason: reason || null } as any);
       await storage.createContractEvent({
         contractId: contract.id,
@@ -12398,7 +13884,15 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
         ip: req.ip,
         userAgent: String(req.headers["user-agent"] || ""),
       });
-      res.json(updated);
+      const notices = await notifyContractParties({
+        contract, signers, includeSigners: true,
+        summary: `This signing request has been voided by the sender.${reason ? ` Reason: ${reason}` : ""} Outstanding signing links no longer work.`,
+      });
+      await dispatchEsignWebhook(storage, {
+        ownerUserId: contract.ownerUserId || user.id, event: "esign.voided", kind: "contract",
+        recordId: contract.id, title: contractDisplayTitle(contract), status: "voided",
+      });
+      res.json({ ...updated, notices });
     } catch (error: any) {
       res.status(500).json({ message: error.message });
     }
@@ -12409,6 +13903,7 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
       if (!user) return;
       const contract = await storage.getContractById(parseInt(req.params.id));
       if (!contract) return res.status(404).json({ message: "Contract not found" });
+      if (!(await requireEsignAccess(res, user, contract))) return;
       // M51: allow Sent (and partially-signed) contracts to be executed — a
       // wet-ink / outside-e-sign signing happens in the real world and the
       // agent must be able to record it without a provider round-trip.
@@ -12452,6 +13947,7 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
       if (!user) return;
       const contract = await storage.getContractById(parseInt(req.params.id));
       if (!contract) return res.status(404).json({ message: "Contract not found" });
+      if (!(await requireEsignAccess(res, user, contract))) return;
       let { documentId, reason } = req.body || {};
       const file: any = (req as any).file;
       if (file) {
@@ -12518,8 +14014,10 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
   });
   reg("post", "/api/contracts/:id/validate"); app.post("/api/contracts/:id/validate", async (req, res) => {
     try {
+      const actor = await requireAuth(req, res); if (!actor) return;
       const contract = await storage.getContractById(parseInt(req.params.id));
       if (!contract) return res.status(404).json({ message: "Contract not found" });
+      if (!(await requireEsignAccess(res, actor, contract))) return;
       const signers = await storage.getContractSignersByContract(contract.id);
       const fields = await storage.getContractFieldsByContract(contract.id);
       const errors = validateContractForSend(contract, signers, fields);
@@ -12532,8 +14030,9 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
     try {
       const user = await requireAuth(req, res);
       if (!user) return;
-      const contract = await storage.getContractById(parseInt(req.params.id));
+      const contract: any = await storage.getContractById(parseInt(req.params.id));
       if (!contract) return res.status(404).json({ message: "Contract not found" });
+      if (!(await requireEsignAccess(res, user, contract))) return;
       const template = contract.templateId ? await storage.getContractTemplateById(contract.templateId) : null;
       if (!template) return res.status(400).json({ message: "Template is required" });
       const [property, buyer, seller, lead] = await Promise.all([
@@ -12558,8 +14057,32 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
         content,
         mergeData: JSON.stringify(mergeData),
         createdBy: String(user.id),
+        ownerUserId: contract.ownerUserId || user.id,
+        teamId: contract.teamId ?? await getOrInitActiveTeamId(req, user.id),
       } as any);
       await storage.updateContract(contract.id, { generatedDocumentId: doc.id } as any);
+      const templateFields = safeParseJson((template as any).fieldsJson);
+      if (Array.isArray(templateFields) && templateFields.length > 0) {
+        const existing = (await storage.getContractFieldsByContract(contract.id))
+          .filter((f: any) => f.fieldType && f.fieldType !== "merge");
+        if (existing.length === 0) {
+          const contractSigners = await storage.getContractSignersByContract(contract.id);
+          for (const tf of templateFields) {
+            const check = validatePlacementField(tf);
+            if (!check.ok) continue;
+            const target = contractSigners.find((sg: any) =>
+              String(tf.roleKey || "").toLowerCase() === String(sg.role || "").toLowerCase());
+            await storage.createContractField({
+              contractId: contract.id, fieldKey: check.field.fieldKey,
+              fieldLabel: check.field.fieldLabel, fieldValue: null,
+              required: check.field.required, signerId: target?.id ?? null,
+              fieldType: check.field.fieldType, page: check.field.page,
+              x: check.field.x, y: check.field.y,
+              width: check.field.width, height: check.field.height,
+            } as any).catch(() => {});
+          }
+        }
+      }
       await storage.createContractEvent({
         contractId: contract.id,
         actorType: "user",
@@ -12576,8 +14099,11 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
     try {
       const authCtx = await requireAuth(req, res);
       if (!authCtx) return;
-      const signers = await storage.getContractSignersByContract(parseInt(req.params.id));
-      res.json(signers);
+      const contract = await storage.getContractById(parseInt(req.params.id));
+      if (!contract) return res.status(404).json({ message: "Contract not found" });
+      if (!(await requireEsignAccess(res, authCtx, contract))) return;
+      const signers = await storage.getContractSignersByContract(contract.id);
+      res.json(signers.map((s: any) => sanitizeSignerForApi(s)));
     } catch (error: any) {
       res.status(500).json({ message: error.message });
     }
@@ -12586,16 +14112,38 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
     try {
       const user = await requireAuth(req, res);
       if (!user) return;
-      const validated = insertContractSignerSchema.parse(req.body);
-      const signer = await storage.createContractSigner({ ...validated, contractId: parseInt(req.params.id) });
+      const contract = await storage.getContractById(parseInt(req.params.id));
+      if (!contract) return res.status(404).json({ message: "Contract not found" });
+      if (!(await requireEsignAccess(res, user, contract))) return;
+      // Signer lifecycle/credential fields are server-owned; a client must
+      // not mint its own token or pre-mark a signer signed. accessCode is
+      // accepted in plaintext once and stored only as a scrypt hash.
+      const {
+        tokenHash, status, signedAt, declinedAt, viewedAt, sentAt, expiresAt,
+        reminderCount, lastReminderAt, signatureMetadataJson, accessCode,
+        accessCodeHash, signatureType, signatureText, signatureImageBase64,
+        initialsText, fieldValuesJson, approvedAt, ...body
+      } = req.body || {};
+      let codeHash: string | null = null;
+      if (accessCode != null && String(accessCode).trim() !== "") {
+        const codeError = validateAccessCode(accessCode);
+        if (codeError) return res.status(400).json({ message: codeError });
+        codeHash = hashAccessCode(String(accessCode));
+      }
+      const validated: any = insertContractSignerSchema.parse(body);
+      validated.role = normalizeRole(validated.role);
+      const signer = await storage.createContractSigner({
+        ...validated, contractId: contract.id, accessCodeHash: codeHash,
+        status: roleMustAct(validated.role) ? "pending" : "cc",
+      } as any);
       await storage.createContractEvent({
-        contractId: parseInt(req.params.id),
+        contractId: contract.id,
         actorType: "user",
         actorUserId: user.id,
         eventType: "signer_added",
-        payloadJson: JSON.stringify({ signerId: signer.id }),
+        payloadJson: JSON.stringify({ signerId: signer.id, role: validated.role }),
       });
-      res.status(201).json(signer);
+      res.status(201).json(sanitizeSignerForApi(signer as any));
     } catch (error: any) {
       res.status(400).json({ message: error.message });
     }
@@ -12604,9 +14152,37 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
     try {
       const user = await requireAuth(req, res);
       if (!user) return;
-      const partial = insertContractSignerSchema.partial().parse(req.body);
-      const signer = await storage.updateContractSigner(parseInt(req.params.signerId), partial);
-      res.json(signer);
+      const existing: any = await storage.getContractSignerById(parseInt(req.params.signerId));
+      if (!existing) return res.status(404).json({ message: "Signer not found" });
+      const contract = await storage.getContractById(existing.contractId);
+      if (!contract || !(await requireEsignAccess(res, user, contract))) return;
+      // Allowlist only: identity/order fields. Lifecycle, credential, and
+      // signature-evidence fields can never be forged through PATCH.
+      const body = req.body || {};
+      const patch: any = {};
+      if (body.name !== undefined) patch.name = String(body.name).slice(0, 255);
+      if (body.phone !== undefined) patch.phone = body.phone ? String(body.phone).slice(0, 50) : null;
+      if (body.signingOrder !== undefined) patch.signingOrder = Math.max(0, Math.floor(Number(body.signingOrder) || 0));
+      if (body.role !== undefined) {
+        if (["signed", "approved", "declined"].includes(String(existing.status))) {
+          return res.status(400).json({ message: "Role cannot change after the recipient has acted" });
+        }
+        patch.role = normalizeRole(body.role);
+      }
+      if (body.email !== undefined && String(body.email).trim().toLowerCase() !== String(existing.email || "").toLowerCase()) {
+        if (["sent", "viewed", "waiting"].includes(String(existing.status))) {
+          return res.status(409).json({ message: "Email change after send must go through the correct endpoint so the old link is revoked" });
+        }
+        patch.email = String(body.email).trim();
+      }
+      if (body.accessCode != null && String(body.accessCode).trim() !== "") {
+        const codeError = validateAccessCode(body.accessCode);
+        if (codeError) return res.status(400).json({ message: codeError });
+        patch.accessCodeHash = hashAccessCode(String(body.accessCode));
+      }
+      if (body.clearAccessCode === true) patch.accessCodeHash = null;
+      const signer = await storage.updateContractSigner(existing.id, patch);
+      res.json(sanitizeSignerForApi(signer as any));
     } catch (error: any) {
       res.status(400).json({ message: error.message });
     }
@@ -12615,7 +14191,10 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
     try {
       const authCtx = await requireAuth(req, res);
       if (!authCtx) return;
-      const events = await storage.getContractEventsByContract(parseInt(req.params.id));
+      const contract = await storage.getContractById(parseInt(req.params.id));
+      if (!contract) return res.status(404).json({ message: "Contract not found" });
+      if (!(await requireEsignAccess(res, authCtx, contract))) return;
+      const events = await storage.getContractEventsByContract(contract.id);
       res.json(events);
     } catch (error: any) {
       res.status(500).json({ message: error.message });
@@ -12625,7 +14204,10 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
     try {
       const authCtx = await requireAuth(req, res);
       if (!authCtx) return;
-      const fields = await storage.getContractFieldsByContract(parseInt(req.params.id));
+      const contract = await storage.getContractById(parseInt(req.params.id));
+      if (!contract) return res.status(404).json({ message: "Contract not found" });
+      if (!(await requireEsignAccess(res, authCtx, contract))) return;
+      const fields = await storage.getContractFieldsByContract(contract.id);
       res.json(fields);
     } catch (error: any) {
       res.status(500).json({ message: error.message });
@@ -12635,8 +14217,35 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
     try {
       const authCtx = await requireAuth(req, res);
       if (!authCtx) return;
-      const validated = insertContractFieldSchema.parse(req.body);
-      const field = await storage.createContractField({ ...validated, contractId: parseInt(req.params.id) });
+      const contract = await storage.getContractById(parseInt(req.params.id));
+      if (!contract) return res.status(404).json({ message: "Contract not found" });
+      if (!(await requireEsignAccess(res, authCtx, contract))) return;
+      const body = req.body || {};
+      if (body.fieldType && body.fieldType !== "merge") {
+        // Placement field (slice 5): validate type/page/coords/signer.
+        const check = validatePlacementField(body);
+        if (!check.ok) return res.status(400).json({ message: check.message });
+        if (check.field.signerId) {
+          const signers = await storage.getContractSignersByContract(contract.id);
+          if (!signers.some((sg: any) => sg.id === check.field.signerId)) {
+            return res.status(400).json({ message: "signerId does not belong to this contract" });
+          }
+        }
+        const field = await storage.createContractField({
+          contractId: contract.id,
+          fieldKey: check.field.fieldKey,
+          fieldLabel: check.field.fieldLabel,
+          fieldValue: null,
+          required: check.field.required,
+          signerId: check.field.signerId,
+          fieldType: check.field.fieldType,
+          page: check.field.page, x: check.field.x, y: check.field.y,
+          width: check.field.width, height: check.field.height,
+        } as any);
+        return res.status(201).json(field);
+      }
+      const validated = insertContractFieldSchema.parse(body);
+      const field = await storage.createContractField({ ...validated, contractId: contract.id });
       res.status(201).json(field);
     } catch (error: any) {
       res.status(400).json({ message: error.message });
@@ -12646,8 +14255,27 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
     try {
       const authCtx = await requireAuth(req, res);
       if (!authCtx) return;
-      const partial = insertContractFieldSchema.partial().parse(req.body);
-      const field = await storage.updateContractField(parseInt(req.params.fieldId), partial);
+      const existing: any = await storage.getContractFieldById(parseInt(req.params.fieldId));
+      if (!existing) return res.status(404).json({ message: "Field not found" });
+      const contract = await storage.getContractById(existing.contractId);
+      if (!contract || !(await requireEsignAccess(res, authCtx, contract))) return;
+      const body = req.body || {};
+      const patch: any = {};
+      if (existing.fieldType && existing.fieldType !== "merge") {
+        const check = validatePlacementField({ ...existing, ...body });
+        if (!check.ok) return res.status(400).json({ message: check.message });
+        Object.assign(patch, {
+          signerId: check.field.signerId, fieldType: check.field.fieldType,
+          fieldLabel: check.field.fieldLabel, required: check.field.required,
+          page: check.field.page, x: check.field.x, y: check.field.y,
+          width: check.field.width, height: check.field.height,
+        });
+      } else {
+        if (body.fieldLabel !== undefined) patch.fieldLabel = body.fieldLabel;
+        if (body.fieldValue !== undefined) patch.fieldValue = body.fieldValue;
+        if (body.required !== undefined) patch.required = !!body.required;
+      }
+      const field = await storage.updateContractField(existing.id, patch);
       res.json(field);
     } catch (error: any) {
       res.status(400).json({ message: error.message });
@@ -12657,7 +14285,11 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
     try {
       const authCtx = await requireAuth(req, res);
       if (!authCtx) return;
-      await storage.deleteContractField(parseInt(req.params.fieldId));
+      const existing: any = await storage.getContractFieldById(parseInt(req.params.fieldId));
+      if (!existing) return res.status(404).json({ message: "Field not found" });
+      const contract = await storage.getContractById(existing.contractId);
+      if (!contract || !(await requireEsignAccess(res, authCtx, contract))) return;
+      await storage.deleteContractField(existing.id);
       res.json({ message: "Field deleted" });
     } catch (error: any) {
       res.status(500).json({ message: error.message });
@@ -12671,8 +14303,8 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
     try {
       const authCtx = await requireAuth(req, res);
       if (!authCtx) return;
-      const { limit, offset } = parseLimitOffset(req.query);
-      const documents = await storage.getContractDocuments(limit, offset);
+      const { limit, offset } = parseLimitOffset(req.query, 500);
+      const documents = await filterEsignAccessible(authCtx, await storage.getContractDocuments(limit, offset));
       res.json(documents);
     } catch (error: any) {
       res.status(500).json({ message: error.message });
@@ -12684,6 +14316,7 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
       if (!actor) return;
       const document = await storage.getContractDocumentById(parseInt(req.params.id));
       if (!document) return res.status(404).json({ message: "Document not found" });
+      if (!(await requireEsignAccess(res, actor, document))) return;
       res.json(document);
     } catch (error: any) {
       res.status(500).json({ message: error.message });
@@ -12696,6 +14329,7 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
       if (!actor) return;
       const doc = await storage.getContractDocumentById(parseInt(req.params.id));
       if (!doc) return res.status(404).json({ message: "Document not found" });
+      if (!(await requireEsignAccess(res, actor, doc))) return;
       const content = String((doc as any).content ?? "");
       const mergeData = parseMergeData(doc);
       res.json({ id: doc.id, title: doc.title, documentType: (doc as any).documentType, content,
@@ -12729,6 +14363,7 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
       if (!actor) return;
       const doc = await storage.getContractDocumentById(parseInt(req.params.id));
       if (!doc) return res.status(404).json({ message: "Document not found" });
+      if (!(await requireEsignAccess(res, actor, doc))) return;
       const merged = mergeTemplate(String((doc as any).content ?? ""), parseMergeData(doc));
       const text = contractPreviewText(merged, {});
       const pdfLib = await import("pdf-lib");
@@ -12759,7 +14394,12 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
     try {
       const authCtx = await requireAuth(req, res);
       if (!authCtx) return;
-      const validated = insertContractDocumentSchema.parse(req.body);
+      const validated: any = insertContractDocumentSchema.parse(req.body);
+      if (isClosedStatus(validated.status)) return closedRequiresPayment(res);
+      delete validated.documentHash;
+      validated.ownerUserId = authCtx.id;
+      validated.teamId = await getOrInitActiveTeamId(req, authCtx.id);
+      if (!validated.createdBy) validated.createdBy = String(authCtx.id);
       const document = await storage.createContractDocument(validated);
       res.status(201).json(document);
     } catch (error: any) {
@@ -12770,7 +14410,18 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
     try {
       const authCtx = await requireAuth(req, res);
       if (!authCtx) return;
-      const partial = insertContractDocumentSchema.partial().parse(req.body);
+      const existingDoc: any = await storage.getContractDocumentById(parseInt(req.params.id));
+      if (!existingDoc) return res.status(404).json({ message: "Document not found" });
+      if (!(await requireEsignAccess(res, authCtx, existingDoc))) return;
+      const partial: any = insertContractDocumentSchema.partial().parse(req.body);
+      delete partial.ownerUserId; delete partial.teamId; delete partial.documentHash;
+      if (isClosedStatus(partial.status)) return closedRequiresPayment(res);
+      // A document out for signature / executed is frozen: editing content
+      // under a live signing link would change what the signer agreed to.
+      if ((partial.content !== undefined || partial.mergeData !== undefined)
+        && ["sent", "viewed", "executed", "closed"].includes(String(existingDoc.status))) {
+        return res.status(409).json({ message: "Document content is frozen while a signing request is live or completed. Void the envelope first." });
+      }
       const document = await storage.updateContractDocument(parseInt(req.params.id), partial);
       res.json(document);
     } catch (error: any) {
@@ -12781,6 +14432,8 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
     try {
       const actor = await requireAuth(req, res);
       if (!actor) return;
+      const existingDoc: any = await storage.getContractDocumentById(parseInt(req.params.id));
+      if (existingDoc && !(await requireEsignAccess(res, actor, existingDoc))) return;
       await storage.deleteContractDocument(parseInt(req.params.id));
       res.json({ message: "Document deleted" });
     } catch (error: any) {
@@ -12793,6 +14446,8 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
     try {
       const actor = await requireAuth(req, res);
       if (!actor) return;
+      const parentDoc: any = await storage.getContractDocumentById(parseInt(req.params.documentId));
+      if (parentDoc && !(await requireEsignAccess(res, actor, parentDoc))) return;
       const versions = await storage.getDocumentVersions(parseInt(req.params.documentId));
       res.json(versions);
     } catch (error: any) {
@@ -12803,6 +14458,8 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
     try {
       const actor = await requireAuth(req, res);
       if (!actor) return;
+      const parentDoc: any = await storage.getContractDocumentById(parseInt(req.params.documentId));
+      if (parentDoc && !(await requireEsignAccess(res, actor, parentDoc))) return;
       const validated = insertDocumentVersionSchema.parse({
         ...req.body,
         documentId: parseInt(req.params.documentId)
@@ -12821,8 +14478,9 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
       const user = await requireAuth(req, res);
       if (!user) return;
       const docId = parseInt(req.params.id, 10);
-      const doc = await storage.getContractDocumentById(docId);
+      const doc: any = await storage.getContractDocumentById(docId);
       if (!doc) return res.status(404).json({ message: "Contract not found" });
+      if (!(await requireEsignAccess(res, user, doc))) return;
       if (doc.status === "closed") return res.status(400).json({ message: "Contract already closed" });
 
       const body = req.body || {};
@@ -12842,8 +14500,9 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
       // Item 3 (2026-09-16 audit): the close must fail LOUDLY, not silently.
       // Enforce the same rules the client dialog shows — a real fee and a
       // completed checklist — so an incomplete close can never be accepted.
-      if (assignmentFee === null) {
-        return res.status(400).json({ message: "Enter the assignment fee collected (0 or more).", code: "FEE_REQUIRED" });
+      // Closed = paid (P0 slice 3): fee must be > $0 (negative/$0 rejected).
+      if (assignmentFee === null || Number(assignmentFee) <= 0) {
+        return res.status(422).json({ message: "Closed = paid: enter the assignment fee actually collected (greater than $0).", code: CLOSED_REQUIRES_PAYMENT_CODE });
       }
       if (!buyerPaid || !titleReceived || !fundsWired || !docsRecorded) {
         return res.status(400).json({ message: "Complete all closing checklist items before closing the deal.", code: "CHECKLIST_INCOMPLETE" });
@@ -12870,17 +14529,19 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
           },
         });
       } catch { mergedMergeData = undefined; }
-      const updated = await storage.updateContractDocument(docId, { status: "closed", ...(mergedMergeData ? { mergeData: mergedMergeData } : {}), updatedAt: new Date() } as any);
-
-      // Write/refresh the per-deal payout ledger row (deal_assignments).
       const propertyId = doc.propertyId ?? null;
+      let ledger: any = null;
+      let payment: any = null;
+      let docProgramSlug = "wholesaling";
       if (propertyId) {
+        const linkedProperty: any = await storage.getPropertyById(propertyId);
+        docProgramSlug = String(linkedProperty?.programSlug || "wholesaling");
         try {
           const existing = await storage.getDealAssignmentsByPropertyId(propertyId);
-          const prior = (existing || [])[0];
-          const payoutReceived = buyerPaid && fundsWired && docsRecorded;
+          const prior = (existing || []).find((r: any) => String(r.status) === "closed") || (existing || [])[0];
           const payload = {
             propertyId,
+            programSlug: docProgramSlug,
             assignmentFee,
             status: "closed",
             closingDate: new Date(),
@@ -12888,19 +14549,35 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
             titleCleared: titleReceived,
             closingScheduled: fundsWired,
             documentsComplete: docsRecorded,
-            payoutReceived,
-            payoutAmount: payoutReceived ? assignmentFee : null,
+            payoutReceived: true,
+            payoutAmount: assignmentFee,
             notes: [closingCosts ? `Closing costs: $${closingCosts}` : "", closingData.notes || ""].filter(Boolean).join(" — ") || null,
             updatedAt: new Date(),
           };
-          if (prior) {
-            await storage.updateDealAssignment(prior.id, payload);
-          } else {
-            await storage.createDealAssignment(payload);
-          }
+          ledger = prior
+            ? await storage.updateDealAssignment(prior.id, payload)
+            : await storage.createDealAssignment(payload);
         } catch (e: any) {
           console.error("close: deal_assignments ledger write failed:", e?.message);
+          return res.status(500).json({ message: "Could not record revenue on the deal ledger." });
         }
+      }
+      try {
+        payment = await recordPayment({
+          opportunityId: propertyId, contractDocumentId: docId,
+          dealAssignmentId: ledger?.id ?? null, programSlug: docProgramSlug,
+          amount: Number(assignmentFee), recordedBy: user.id,
+          method: typeof closingData.paymentMethod === "string" ? closingData.paymentMethod : null,
+          reference: typeof closingData.paymentReference === "string" ? closingData.paymentReference : null,
+          notes: "Recorded by contract close",
+        });
+        if (ledger) await syncCommissionEventsForDealAssignment(ledger);
+      } catch (e: any) {
+        console.error("close: payment record failed:", e?.message);
+        return res.status(500).json({ message: "Could not record the payment for this close." });
+      }
+      const updated = await storage.updateContractDocument(docId, { status: "closed", ...(mergedMergeData ? { mergeData: mergedMergeData } : {}), updatedAt: new Date() } as any);
+      if (propertyId) {
 
         // Advance the opportunity to sold (projected fee lives in Financial Analysis;
         // this records the collected fee on the ledger).
@@ -12925,7 +14602,7 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
         }
       } catch {}
 
-      res.json({ contract: updated, stageAdvanced });
+      res.json({ contract: updated, ledger, payment, stageAdvanced });
     } catch (error: any) {
       console.error("POST /api/contract-documents/:id/close failed:", error);
       res.status(500).json({ message: error.message });
@@ -12938,77 +14615,156 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
       if (!user) return;
       if (!(await isFeatureEnabled(user.id, "esign", isFeatureBypassUser(user)))) return res.status(403).json({ message: "E-sign is not enabled for this account. Ask an administrator to enable the esign feature." });
       const id = parseInt(req.params.id);
+      const doc: any = await storage.getContractDocumentById(id);
+      if (!doc) return res.status(404).json({ message: "Document not found" });
+      if (!(await requireEsignAccess(res, user, doc))) return;
       const rows = await storage.getContractEnvelopesByDocument(id);
-      res.json(rows.map((e: any) => ({ ...e, tokenHash: undefined })));
+      res.json(rows.map((e: any) => sanitizeEnvelopeForApi(e)));
     } catch (error: any) {
       res.status(500).json({ message: error.message });
     }
   });
+
+  /** Create + email one envelope. Shared by single send and bulk send. */
+  async function createAndEmailEnvelope(input: {
+    req: any; user: any; doc: any; signerName: string; signerEmail: string;
+    expiresInDays?: number; accessCode?: string | null; ccEmails?: string[];
+  }): Promise<{ envelopeId: number; signerUrl: string; expiresAt: string; emailSent: boolean; emailError: string | null; documentHash: string }> {
+    const { token, tokenHash } = mintSignerToken();
+    const expiresAt = signerLinkExpiry(new Date(), input.expiresInDays);
+    let mergeData: any = {};
+    try { mergeData = input.doc.mergeData ? JSON.parse(String(input.doc.mergeData)) : {}; } catch { mergeData = {}; }
+    const presented = contractPreviewText(mergeTemplate(String(input.doc.content || ""), mergeData), {});
+    const documentHash = documentContentHash(String(input.doc.title || "Document"), presented);
+    const ccEmails = [...new Set((input.ccEmails || []).map((e) => String(e).trim()).filter(Boolean))];
+    const env: any = await storage.createContractEnvelope({
+      documentId: input.doc.id,
+      status: "sent",
+      signerName: input.signerName,
+      signerEmail: input.signerEmail,
+      tokenHash,
+      expiresAt,
+      sentAt: new Date(),
+      ownerUserId: input.doc.ownerUserId || input.user.id,
+      teamId: input.doc.teamId ?? await getOrInitActiveTeamId(input.req, input.user.id),
+      accessCodeHash: input.accessCode ? hashAccessCode(input.accessCode) : null,
+      ccEmails: ccEmails.length ? JSON.stringify(ccEmails) : null,
+      documentHash,
+      auditJson: "[]",
+    } as any);
+    let auditJson = appendEnvelopeAudit(env, {
+      event: "sent", actor: "user", userId: input.user.id, documentHash,
+      requiresAccessCode: !!input.accessCode, ccCount: ccEmails.length,
+    });
+    await storage.updateContractDocument(input.doc.id, { status: "sent", documentHash } as any);
+    await storage.createGlobalActivity({
+      userId: input.user.id,
+      action: "contract_sent",
+      description: `Contract sent for signature: ${input.doc.title}`,
+      metadata: JSON.stringify({ documentId: input.doc.id, envelopeId: env.id, signerEmail: input.signerEmail }),
+    } as any).catch(() => {});
+    const signerUrl = `${appOrigin(input.req)}/sign/${token}`;
+    let emailSent = false;
+    let emailError: string | null = null;
+    try {
+      await sendContractSigningEmail({
+        to: input.signerEmail,
+        signerName: input.signerName,
+        contractTitle: String(input.doc.title || "Document"),
+        signingUrl: signerUrl,
+        expiresAt,
+        requiresAccessCode: !!input.accessCode,
+      });
+      emailSent = true;
+    } catch (e: any) {
+      emailError = String(e?.message || e);
+    }
+    auditJson = appendEnvelopeAudit({ ...env, auditJson }, {
+      event: emailSent ? "email_sent" : "email_failed", to: input.signerEmail,
+      ...(emailSent ? {} : { error: emailError }),
+    });
+    await storage.updateContractEnvelope(env.id, { auditJson } as any).catch(() => {});
+    for (const cc of ccEmails) {
+      await sendContractNoticeEmail({
+        to: cc, contractTitle: String(input.doc.title || "Document"),
+        summary: "You have been copied on this signing request. You will receive the completed signed document when it is signed.",
+      }).catch(() => {});
+    }
+    await dispatchEsignWebhook(storage, {
+      ownerUserId: env.ownerUserId, event: "esign.sent", kind: "envelope",
+      recordId: env.id, title: String(input.doc.title || "Document"), status: "sent",
+      actorEmail: input.signerEmail, documentHash,
+    });
+    return { envelopeId: env.id, signerUrl, expiresAt: expiresAt.toISOString(), emailSent, emailError, documentHash };
+  }
+
   reg("post", "/api/contract-documents/:id/envelopes"); app.post("/api/contract-documents/:id/envelopes", async (req, res) => {
     try {
       const user = await requireAuth(req, res);
       if (!user) return;
       if (!(await isFeatureEnabled(user.id, "esign", isFeatureBypassUser(user)))) return res.status(403).json({ message: "E-sign is not enabled for this account. Ask an administrator to enable the esign feature." });
       const id = parseInt(req.params.id);
-      const doc = await storage.getContractDocumentById(id);
+      const doc: any = await storage.getContractDocumentById(id);
       if (!doc) return res.status(404).json({ message: "Document not found" });
+      if (!(await requireEsignAccess(res, user, doc))) return;
+      if (["executed", "closed"].includes(String(doc.status))) {
+        return res.status(400).json({ message: `Document is already ${doc.status}` });
+      }
       const schema = z.object({
         signerName: z.string().trim().min(1).max(255),
         signerEmail: z.string().trim().email().max(255),
         expiresInDays: z.number().int().min(1).max(120).optional(),
+        accessCode: z.string().trim().max(64).optional().nullable(),
+        ccEmails: z.array(z.string().trim().email().max(255)).max(20).optional(),
       });
       const payload = schema.parse(req.body || {});
-      const token = crypto.randomBytes(24).toString("hex");
-      const tokenHash = crypto.createHash("sha256").update(token).digest("hex");
-      const expiresAt = new Date(Date.now() + (payload.expiresInDays ?? 30) * 24 * 60 * 60 * 1000);
-      const env = await storage.createContractEnvelope({
-        documentId: id,
-        status: "sent",
-        signerName: payload.signerName,
-        signerEmail: payload.signerEmail,
-        tokenHash,
-        expiresAt,
-        sentAt: new Date(),
-        auditJson: JSON.stringify([{ event: "sent", at: new Date().toISOString(), userId: user.id }]),
-      } as any);
-      await storage.updateContractDocument(id, { status: "sent" } as any);
-      await storage.createGlobalActivity({
-        userId: user.id,
-        action: "contract_sent",
-        description: `Contract sent for signature: ${doc.title}`,
-        metadata: JSON.stringify({ documentId: id, envelopeId: env.id, signerEmail: payload.signerEmail }),
-      } as any);
-      const origin = `${req.protocol}://${req.get("host")}`;
-      const signerUrl = `${origin}/sign/${token}`;
-      let emailSent = false;
-      let emailError: string | null = null;
-      try {
-        const subject = `Signature requested: ${String(doc.title || "Document")}`;
-        const text = `You have a document to sign.\n\n${signerUrl}\n\nThis link expires on ${expiresAt.toISOString()}.`;
-        const html = `<p>You have a document to sign.</p><p><a href="${signerUrl}">${signerUrl}</a></p><p>This link expires on ${expiresAt.toISOString()}.</p>`;
-        await sendEmail({ to: payload.signerEmail, subject, text, html });
-        emailSent = true;
-      } catch (e: any) {
-        emailError = String(e?.message || e);
+      if (payload.accessCode) {
+        const codeError = validateAccessCode(payload.accessCode);
+        if (codeError) return res.status(400).json({ message: codeError });
       }
-      try {
-        const audit = (() => {
-          try {
-            const parsed = JSON.parse(String((env as any).auditJson || "[]"));
-            return Array.isArray(parsed) ? parsed : [];
-          } catch {
-            return [];
-          }
-        })();
-        audit.push({
-          event: emailSent ? "email_sent" : "email_failed",
-          at: new Date().toISOString(),
-          to: payload.signerEmail,
-          error: emailSent ? undefined : emailError,
-        });
-        await storage.updateContractEnvelope(env.id, { auditJson: JSON.stringify(audit) } as any);
-      } catch {}
-      res.status(201).json({ envelopeId: env.id, signerUrl, expiresAt: expiresAt.toISOString(), emailSent, emailError });
+      const result = await createAndEmailEnvelope({
+        req, user, doc, signerName: payload.signerName, signerEmail: payload.signerEmail,
+        expiresInDays: payload.expiresInDays, accessCode: payload.accessCode || null,
+        ccEmails: payload.ccEmails || [],
+      });
+      res.status(201).json(result);
+    } catch (error: any) {
+      if (mergeFieldsErrorResponse(res, error)) return;
+      res.status(400).json({ message: error.message });
+    }
+  });
+  // Slice 8: bulk send — one envelope per recipient from one document.
+  reg("post", "/api/esign/bulk-send"); app.post("/api/esign/bulk-send", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      if (!(await isFeatureEnabled(user.id, "esign", isFeatureBypassUser(user)))) return res.status(403).json({ message: "E-sign is not enabled for this account. Ask an administrator to enable the esign feature." });
+      const body = req.body || {};
+      const doc: any = await storage.getContractDocumentById(Number(body.contractDocumentId) || 0);
+      if (!doc) return res.status(404).json({ message: "Document not found" });
+      if (!(await requireEsignAccess(res, user, doc))) return;
+      if (["executed", "closed"].includes(String(doc.status))) {
+        return res.status(400).json({ message: `Document is already ${doc.status}` });
+      }
+      const check = validateBulkRecipients(body.recipients);
+      if (!check.ok) return res.status(422).json({ message: check.errors.join("; "), errors: check.errors });
+      const results = [];
+      for (const recipient of check.recipients) {
+        try {
+          const r = await createAndEmailEnvelope({
+            req, user, doc, signerName: recipient.name, signerEmail: recipient.email,
+            expiresInDays: body.expiresInDays, accessCode: recipient.accessCode || body.accessCode || null,
+            ccEmails: Array.isArray(body.ccEmails) ? body.ccEmails : [],
+          });
+          results.push({ email: recipient.email, ok: true, envelopeId: r.envelopeId, emailSent: r.emailSent, emailError: r.emailError });
+        } catch (e: any) {
+          results.push({ email: recipient.email, ok: false, error: String(e?.message || e) });
+        }
+      }
+      res.status(201).json({
+        ok: true, documentId: doc.id, total: results.length,
+        sent: results.filter((r: any) => r.ok && r.emailSent).length, results,
+      });
     } catch (error: any) {
       res.status(400).json({ message: error.message });
     }
@@ -13018,46 +14774,206 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
       const user = await requireAuth(req, res);
       if (!user) return;
       if (!(await isFeatureEnabled(user.id, "esign", isFeatureBypassUser(user)))) return res.status(403).json({ message: "E-sign is not enabled for this account. Ask an administrator to enable the esign feature." });
-      const id = parseInt(req.params.id);
-      const env = await storage.getContractEnvelopeById(id);
+      const env: any = await storage.getContractEnvelopeById(parseInt(req.params.id));
       if (!env) return res.status(404).json({ message: "Not found" });
-      res.json({ ...env, tokenHash: undefined, signatureImageBase64: undefined, signedPdfBase64: undefined });
+      if (!(await requireEsignAccess(res, user, env))) return;
+      res.json(sanitizeEnvelopeForApi(env));
+    } catch (error: any) {
+      res.status(500).json({ message: error.message });
+    }
+  });
+  /** Shared envelope lifecycle loader with authz + feature gate. */
+  async function loadEnvelopeForLifecycle(req: any, res: any): Promise<{ user: any; env: any; doc: any } | null> {
+    const user = await requireAuth(req, res);
+    if (!user) return null;
+    if (!(await isFeatureEnabled(user.id, "esign", isFeatureBypassUser(user)))) {
+      res.status(403).json({ message: "E-sign is not enabled for this account. Ask an administrator to enable the esign feature." });
+      return null;
+    }
+    const env: any = await storage.getContractEnvelopeById(parseInt(req.params.id));
+    if (!env) { res.status(404).json({ message: "Not found" }); return null; }
+    if (!(await requireEsignAccess(res, user, env))) return null;
+    const doc: any = await storage.getContractDocumentById(env.documentId);
+    return { user, env, doc };
+  }
+  // Slice 4: envelope resend / remind (re-mints token, old link dies).
+  for (const action of ["resend", "remind"] as const) {
+    reg("post", `/api/contract-envelopes/:id/${action}`);
+    app.post(`/api/contract-envelopes/:id/${action}`, async (req, res) => {
+      try {
+        const loaded = await loadEnvelopeForLifecycle(req, res);
+        if (!loaded) return;
+        const { user, env, doc } = loaded;
+        const guard = lifecycleGuard(action, env.status);
+        if (!guard.ok) return res.status(guard.status).json({ message: guard.message });
+        const { token, tokenHash } = mintSignerToken();
+        const expiresAt = signerLinkExpiry(new Date(), (req.body || {}).expiresInDays);
+        const signerUrl = `${appOrigin(req)}/sign/${token}`;
+        let emailSent = false; let emailError: string | null = null;
+        try {
+          const send = action === "remind" ? sendContractReminderEmail : sendContractSigningEmail;
+          await send({
+            to: env.signerEmail, signerName: env.signerName || "",
+            contractTitle: String(doc?.title || "Document"), signingUrl: signerUrl,
+            expiresAt, requiresAccessCode: !!env.accessCodeHash,
+          });
+          emailSent = true;
+        } catch (e: any) { emailError = String(e?.message || e); }
+        await storage.updateContractEnvelope(env.id, {
+          tokenHash, expiresAt, status: env.status === "viewed" ? "viewed" : "sent",
+          sentAt: new Date(),
+          ...(action === "remind"
+            ? { reminderCount: (Number(env.reminderCount) || 0) + 1, lastReminderAt: new Date() }
+            : { reminderCount: 0, lastReminderAt: null }),
+          auditJson: appendEnvelopeAudit(env, {
+            event: action === "remind" ? "reminded" : "resent", actor: "user",
+            userId: user.id, emailSent, ...(emailSent ? {} : { error: emailError }),
+          }),
+        } as any);
+        if (action === "remind") {
+          await dispatchEsignWebhook(storage, {
+            ownerUserId: env.ownerUserId, event: "esign.reminded", kind: "envelope",
+            recordId: env.id, title: doc?.title || null, status: env.status, actorEmail: env.signerEmail,
+          });
+        }
+        res.json({ ok: true, envelopeId: env.id, signerUrl, expiresAt: expiresAt.toISOString(), emailSent, emailError });
+      } catch (error: any) {
+        res.status(500).json({ message: error.message });
+      }
+    });
+  }
+  // Slice 4: envelope void/revoke.
+  reg("post", "/api/contract-envelopes/:id/void"); app.post("/api/contract-envelopes/:id/void", async (req, res) => {
+    try {
+      const loaded = await loadEnvelopeForLifecycle(req, res);
+      if (!loaded) return;
+      const { user, env, doc } = loaded;
+      const guard = lifecycleGuard("void", env.status);
+      if (!guard.ok) return res.status(guard.status).json({ message: guard.message });
+      if (env.status === "signed") return res.status(400).json({ message: "Cannot void a signed envelope" });
+      const reason = String((req.body || {}).reason || "").slice(0, 1000) || null;
+      const { tokenHash } = mintSignerToken(); // revoke: stored hash matches no live link
+      const updated: any = await storage.updateContractEnvelope(env.id, {
+        status: "voided", voidedAt: new Date(), voidedReason: reason, tokenHash,
+        auditJson: appendEnvelopeAudit(env, { event: "voided", actor: "user", userId: user.id, reason }),
+      } as any);
+      if (env.signerEmail) {
+        await sendContractNoticeEmail({
+          to: env.signerEmail, recipientName: env.signerName,
+          contractTitle: String(doc?.title || "Document"),
+          summary: `This signing request has been voided by the sender.${reason ? ` Reason: ${reason}` : ""} The signing link no longer works.`,
+        }).catch(() => {});
+      }
+      await dispatchEsignWebhook(storage, {
+        ownerUserId: env.ownerUserId, event: "esign.voided", kind: "envelope",
+        recordId: env.id, title: doc?.title || null, status: "voided", actorEmail: env.signerEmail,
+      });
+      res.json({ ok: true, envelope: sanitizeEnvelopeForApi(updated) });
+    } catch (error: any) {
+      res.status(500).json({ message: error.message });
+    }
+  });
+  // Slice 4: envelope correct recipient (also re-issues declined/expired).
+  reg("post", "/api/contract-envelopes/:id/correct"); app.post("/api/contract-envelopes/:id/correct", async (req, res) => {
+    try {
+      const loaded = await loadEnvelopeForLifecycle(req, res);
+      if (!loaded) return;
+      const { user, env, doc } = loaded;
+      const guard = lifecycleGuard("correct", env.status);
+      if (!guard.ok) return res.status(guard.status).json({ message: guard.message });
+      const body = req.body || {};
+      const signerEmail = String(body.signerEmail || env.signerEmail || "").trim();
+      const signerName = String(body.signerName || env.signerName || "").trim();
+      if (!signerName || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(signerEmail)) {
+        return res.status(400).json({ message: "signerName and a valid signerEmail are required" });
+      }
+      const patch: any = { signerName, signerEmail, status: "sent", declinedAt: null };
+      if (body.accessCode != null && String(body.accessCode).trim() !== "") {
+        const codeError = validateAccessCode(body.accessCode);
+        if (codeError) return res.status(400).json({ message: codeError });
+        patch.accessCodeHash = hashAccessCode(String(body.accessCode));
+      }
+      if (body.clearAccessCode === true) patch.accessCodeHash = null;
+      const { token, tokenHash } = mintSignerToken();
+      const expiresAt = signerLinkExpiry(new Date(), body.expiresInDays);
+      const signerUrl = `${appOrigin(req)}/sign/${token}`;
+      let emailSent = false; let emailError: string | null = null;
+      try {
+        await sendContractSigningEmail({
+          to: signerEmail, signerName, contractTitle: String(doc?.title || "Document"),
+          signingUrl: signerUrl, expiresAt,
+          requiresAccessCode: !!(patch.accessCodeHash ?? env.accessCodeHash),
+        });
+        emailSent = true;
+      } catch (e: any) { emailError = String(e?.message || e); }
+      await storage.updateContractEnvelope(env.id, {
+        ...patch, tokenHash, expiresAt, sentAt: new Date(), reminderCount: 0, lastReminderAt: null,
+        auditJson: appendEnvelopeAudit(env, {
+          event: "corrected", actor: "user", userId: user.id,
+          fromEmail: env.signerEmail, toEmail: signerEmail, emailSent,
+        }),
+      } as any);
+      await dispatchEsignWebhook(storage, {
+        ownerUserId: env.ownerUserId, event: "esign.corrected", kind: "envelope",
+        recordId: env.id, title: doc?.title || null, status: "sent", actorEmail: signerEmail,
+      });
+      res.json({ ok: true, envelopeId: env.id, signerUrl, expiresAt: expiresAt.toISOString(), emailSent, emailError });
+    } catch (error: any) {
+      res.status(500).json({ message: error.message });
+    }
+  });
+  // Slice 4: envelope extend expiration.
+  reg("post", "/api/contract-envelopes/:id/extend-expiry"); app.post("/api/contract-envelopes/:id/extend-expiry", async (req, res) => {
+    try {
+      const loaded = await loadEnvelopeForLifecycle(req, res);
+      if (!loaded) return;
+      const { user, env } = loaded;
+      const guard = lifecycleGuard("extend", env.status);
+      if (!guard.ok) return res.status(guard.status).json({ message: guard.message });
+      const expiresAt = signerLinkExpiry(new Date(), (req.body || {}).expiresInDays);
+      await storage.updateContractEnvelope(env.id, {
+        expiresAt,
+        ...(String(env.status) === "expired" ? { status: "sent" } : {}),
+        auditJson: appendEnvelopeAudit(env, {
+          event: "expiry_extended", actor: "user", userId: user.id, expiresAt: expiresAt.toISOString(),
+        }),
+      } as any);
+      res.json({ ok: true, envelopeId: env.id, expiresAt: expiresAt.toISOString() });
     } catch (error: any) {
       res.status(500).json({ message: error.message });
     }
   });
   reg("post", "/api/contract-envelopes/:id/upload-signed"); app.post("/api/contract-envelopes/:id/upload-signed", async (req, res) => {
     try {
-      const user = await requireAuth(req, res);
-      if (!user) return;
-      if (!(await isFeatureEnabled(user.id, "esign", isFeatureBypassUser(user)))) return res.status(403).json({ message: "E-sign is not enabled for this account. Ask an administrator to enable the esign feature." });
-      const id = parseInt(req.params.id);
+      const loaded = await loadEnvelopeForLifecycle(req, res);
+      if (!loaded) return;
+      const { user, env } = loaded;
+      if (["signed", "voided"].includes(String(env.status))) {
+        return res.status(400).json({ message: `Cannot upload a signed copy over a ${env.status} envelope` });
+      }
       const schema = z.object({ signedPdfBase64: z.string().trim().min(1) });
       const payload = schema.parse(req.body || {});
-      const env = await storage.getContractEnvelopeById(id);
-      if (!env) return res.status(404).json({ message: "Not found" });
-      const audit = (() => {
-        try {
-          const parsed = JSON.parse(String((env as any).auditJson || "[]"));
-          return Array.isArray(parsed) ? parsed : [];
-        } catch {
-          return [];
-        }
-      })();
-      audit.push({ event: "uploaded", at: new Date().toISOString(), userId: user.id });
-      const updated = await storage.updateContractEnvelope(id, {
+      const bytes = Buffer.from(payload.signedPdfBase64.replace(/^data:application\/pdf;base64,/, ""), "base64");
+      if (bytes.length < 5 || bytes.subarray(0, 5).toString("latin1") !== "%PDF-") {
+        return res.status(400).json({ message: "Uploaded file is not a PDF" });
+      }
+      const sealedPdfHash = sha256HexOf(bytes);
+      await storage.updateContractEnvelope(env.id, {
         status: "signed",
         signedAt: new Date(),
-        signedPdfBase64: payload.signedPdfBase64,
-        auditJson: JSON.stringify(audit),
+        signedPdfBase64: bytes.toString("base64"),
+        sealedPdfHash,
+        auditJson: appendEnvelopeAudit(env, {
+          event: "uploaded", actor: "user", userId: user.id, sealedPdfHash,
+        }),
       } as any);
       await storage.createGlobalActivity({
         userId: user.id,
         action: "contract_uploaded",
         description: "Signed contract uploaded",
-        metadata: JSON.stringify({ envelopeId: id, documentId: updated.documentId }),
-      } as any);
-      res.json({ ok: true });
+        metadata: JSON.stringify({ envelopeId: env.id, documentId: env.documentId }),
+      } as any).catch(() => {});
+      res.json({ ok: true, sealedPdfHash });
     } catch (error: any) {
       res.status(400).json({ message: error.message });
     }
@@ -13067,32 +14983,33 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
     try {
       const token = String(req.params.token || "").trim();
       if (!token) return res.status(404).json({ message: "Not found" });
-      const tokenHash = crypto.createHash("sha256").update(token).digest("hex");
-      const env = await storage.getContractEnvelopeByTokenHash(tokenHash);
+      const env: any = await storage.getContractEnvelopeByTokenHash(hashSignerToken(token));
       if (!env) return res.status(404).json({ message: "Not found" });
-      if ((env as any).expiresAt && new Date((env as any).expiresAt).getTime() < Date.now()) return res.status(410).json({ message: "Link expired" });
-      const doc = await storage.getContractDocumentById(env.documentId);
+      const lang = String(req.query.lang || "en");
+      const done = ["signed", "declined", "voided"].includes(String(env.status));
+      if (!done && env.expiresAt && new Date(env.expiresAt).getTime() < Date.now()) {
+        return res.status(410).json({ message: "Link expired" });
+      }
+      if (env.status === "voided") return res.status(410).json({ message: "This signing request has been voided" });
+      // Access code gates document disclosure, not just the sign action.
+      if (!done && !requireAccessCode(req, res, env.accessCodeHash, `envelope:${env.id}`)) return;
+      const doc: any = await storage.getContractDocumentById(env.documentId);
       if (!doc) return res.status(404).json({ message: "Not found" });
       let mergeData: any = {};
-      try {
-        mergeData = (doc as any).mergeData ? JSON.parse(String((doc as any).mergeData)) : {};
-      } catch {
-        mergeData = {};
-      }
-      const merged = contractPreviewText(mergeTemplate(String((doc as any).content || ""), mergeData), {});
+      try { mergeData = doc.mergeData ? JSON.parse(String(doc.mergeData)) : {}; } catch { mergeData = {}; }
+      const merged = contractPreviewText(mergeTemplate(String(doc.content || ""), mergeData), {});
       res.json({
         envelope: {
-          id: env.id,
-          status: env.status,
-          signerName: env.signerName,
-          signerEmail: env.signerEmail,
-          expiresAt: (env as any).expiresAt,
-          sentAt: (env as any).sentAt,
-          viewedAt: (env as any).viewedAt,
-          signedAt: (env as any).signedAt,
-          declinedAt: (env as any).declinedAt,
+          id: env.id, status: env.status, signerName: env.signerName,
+          signerEmail: env.signerEmail, expiresAt: env.expiresAt,
+          sentAt: env.sentAt, viewedAt: env.viewedAt, signedAt: env.signedAt,
+          declinedAt: env.declinedAt, requiresAccessCode: !!env.accessCodeHash,
+          documentHash: env.documentHash || null, sealedPdfHash: env.sealedPdfHash || null,
         },
         document: { id: doc.id, title: doc.title, content: merged },
+        fields: [],
+        consentText: consentTextForLanguage(lang),
+        consentVersion: CONSENT_VERSION,
       });
     } catch (error: any) {
       if (mergeFieldsErrorResponse(res, error)) return;
@@ -13102,24 +15019,22 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
   reg("post", "/api/sign/envelopes/:token/viewed"); app.post("/api/sign/envelopes/:token/viewed", async (req, res) => {
     try {
       const token = String(req.params.token || "").trim();
-      const tokenHash = crypto.createHash("sha256").update(token).digest("hex");
-      const env = await storage.getContractEnvelopeByTokenHash(tokenHash);
+      const env: any = await storage.getContractEnvelopeByTokenHash(hashSignerToken(token));
       if (!env) return res.status(404).json({ message: "Not found" });
-      if ((env as any).expiresAt && new Date((env as any).expiresAt).getTime() < Date.now()) return res.status(410).json({ message: "Link expired" });
-      const audit = (() => {
-        try {
-          const parsed = JSON.parse(String((env as any).auditJson || "[]"));
-          return Array.isArray(parsed) ? parsed : [];
-        } catch {
-          return [];
-        }
-      })();
-      audit.push({ event: "viewed", at: new Date().toISOString(), ip: req.ip, ua: req.headers["user-agent"] || "" });
+      if (env.expiresAt && new Date(env.expiresAt).getTime() < Date.now()) return res.status(410).json({ message: "Link expired" });
+      if (["voided", "declined", "signed"].includes(String(env.status))) return res.json({ ok: true });
+      if (!requireAccessCode(req, res, env.accessCodeHash, `envelope:${env.id}`)) return;
       await storage.updateContractEnvelope(env.id, {
         status: env.status === "sent" ? "viewed" : env.status,
-        viewedAt: (env as any).viewedAt || new Date(),
-        auditJson: JSON.stringify(audit),
+        viewedAt: env.viewedAt || new Date(),
+        auditJson: appendEnvelopeAudit(env, {
+          event: "viewed", actor: "signer", ip: req.ip, ua: req.headers["user-agent"] || "",
+        }),
       } as any);
+      await dispatchEsignWebhook(storage, {
+        ownerUserId: env.ownerUserId, event: "esign.viewed", kind: "envelope",
+        recordId: env.id, status: "viewed", actorEmail: env.signerEmail,
+      });
       res.json({ ok: true });
     } catch (error: any) {
       res.status(500).json({ message: error.message });
@@ -13128,21 +15043,34 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
   reg("post", "/api/sign/envelopes/:token/decline"); app.post("/api/sign/envelopes/:token/decline", async (req, res) => {
     try {
       const token = String(req.params.token || "").trim();
-      const tokenHash = crypto.createHash("sha256").update(token).digest("hex");
-      const env = await storage.getContractEnvelopeByTokenHash(tokenHash);
+      const env: any = await storage.getContractEnvelopeByTokenHash(hashSignerToken(token));
       if (!env) return res.status(404).json({ message: "Not found" });
-      if ((env as any).expiresAt && new Date((env as any).expiresAt).getTime() < Date.now()) return res.status(410).json({ message: "Link expired" });
+      if (env.expiresAt && new Date(env.expiresAt).getTime() < Date.now()) return res.status(410).json({ message: "Link expired" });
       if (env.status === "signed") return res.status(400).json({ message: "Already signed" });
-      const audit = (() => {
-        try {
-          const parsed = JSON.parse(String((env as any).auditJson || "[]"));
-          return Array.isArray(parsed) ? parsed : [];
-        } catch {
-          return [];
-        }
-      })();
-      audit.push({ event: "declined", at: new Date().toISOString(), ip: req.ip, ua: req.headers["user-agent"] || "" });
-      await storage.updateContractEnvelope(env.id, { status: "declined", declinedAt: new Date(), auditJson: JSON.stringify(audit) } as any);
+      if (env.status === "voided") return res.status(410).json({ message: "This signing request has been voided" });
+      if (!requireAccessCode(req, res, env.accessCodeHash, `envelope:${env.id}`)) return;
+      const reason = String((req.body || {}).reason || "").trim().slice(0, 1000) || null;
+      await storage.updateContractEnvelope(env.id, {
+        status: "declined", declinedAt: new Date(),
+        auditJson: appendEnvelopeAudit(env, {
+          event: "declined", actor: "signer", reason,
+          ip: req.ip, ua: req.headers["user-agent"] || "",
+        }),
+      } as any);
+      const doc: any = await storage.getContractDocumentById(env.documentId);
+      const owner: any = env.ownerUserId
+        ? await storage.getUserByIdWithoutProfilePicture(env.ownerUserId).catch(() => null) : null;
+      if (owner?.email) {
+        await sendContractNoticeEmail({
+          to: owner.email, recipientName: owner.name || owner.fullName || "",
+          contractTitle: String(doc?.title || "Document"),
+          summary: `${env.signerName || env.signerEmail} declined to sign.${reason ? ` Reason given: ${reason}` : ""} You can correct and re-send the request.`,
+        }).catch(() => {});
+      }
+      await dispatchEsignWebhook(storage, {
+        ownerUserId: env.ownerUserId, event: "esign.declined", kind: "envelope",
+        recordId: env.id, title: doc?.title || null, status: "declined", actorEmail: env.signerEmail,
+      });
       res.json({ ok: true });
     } catch (error: any) {
       res.status(500).json({ message: error.message });
@@ -13151,77 +15079,166 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
   reg("post", "/api/sign/envelopes/:token/sign"); app.post("/api/sign/envelopes/:token/sign", async (req, res) => {
     try {
       const token = String(req.params.token || "").trim();
-      const tokenHash = crypto.createHash("sha256").update(token).digest("hex");
-      const env = await storage.getContractEnvelopeByTokenHash(tokenHash);
+      const env: any = await storage.getContractEnvelopeByTokenHash(hashSignerToken(token));
       if (!env) return res.status(404).json({ message: "Not found" });
-      if ((env as any).expiresAt && new Date((env as any).expiresAt).getTime() < Date.now()) return res.status(410).json({ message: "Link expired" });
+      if (env.expiresAt && new Date(env.expiresAt).getTime() < Date.now()) return res.status(410).json({ message: "Link expired" });
       if (env.status === "signed") return res.status(400).json({ message: "Already signed" });
       if (env.status === "declined") return res.status(400).json({ message: "Declined" });
+      if (env.status === "voided") return res.status(410).json({ message: "This signing request has been voided" });
+      if (!requireAccessCode(req, res, env.accessCodeHash, `envelope:${env.id}`)) return;
       const schema = z.object({
         signatureType: z.enum(["typed", "drawn"]),
         signatureText: z.string().trim().max(255).optional().nullable(),
-        signatureImageBase64: z.string().trim().optional().nullable(),
+        signatureImageBase64: z.string().trim().max(2_000_000).optional().nullable(),
+        legalName: z.string().trim().max(255).optional(),
+        initials: z.string().trim().max(20).optional().nullable(),
+        consent: z.boolean(),
+        language: z.string().trim().max(10).optional(),
+        accessCode: z.string().max(64).optional(),
       });
       const payload = schema.parse(req.body || {});
+      if (payload.consent !== true) {
+        return res.status(400).json({ message: "Consent to sign electronically is required" });
+      }
       if (payload.signatureType === "typed" && !String(payload.signatureText || "").trim()) return res.status(400).json({ message: "Signature text is required" });
       if (payload.signatureType === "drawn" && !String(payload.signatureImageBase64 || "").trim()) return res.status(400).json({ message: "Signature image is required" });
-      const doc = await storage.getContractDocumentById(env.documentId);
+      const doc: any = await storage.getContractDocumentById(env.documentId);
       if (!doc) return res.status(404).json({ message: "Not found" });
-      let mergeData: any = {};
-      try {
-        mergeData = (doc as any).mergeData ? JSON.parse(String((doc as any).mergeData)) : {};
-      } catch {
-        mergeData = {};
+      if (["closed", "executed"].includes(String(doc.status)) && String(doc.status) === "closed") {
+        return res.status(409).json({ message: "This document is closed" });
       }
-      const merged = contractPreviewText(mergeTemplate(String((doc as any).content || ""), mergeData), {});
-      const audit = (() => {
-        try {
-          const parsed = JSON.parse(String((env as any).auditJson || "[]"));
-          return Array.isArray(parsed) ? parsed : [];
-        } catch {
-          return [];
-        }
-      })();
-      audit.push({ event: "signed", at: new Date().toISOString(), ip: req.ip, ua: req.headers["user-agent"] || "" });
-      const auditLines = [
-        `Envelope #${env.id}`,
-        `Signer: ${String(env.signerName || "")} <${String(env.signerEmail || "")}>`,
-        `Signed at: ${new Date().toISOString()}`,
-      ];
-      const signedPdfBase64 = await generateSignedPdfBase64({
+      let mergeData: any = {};
+      try { mergeData = doc.mergeData ? JSON.parse(String(doc.mergeData)) : {}; } catch { mergeData = {}; }
+      const merged = contractPreviewText(mergeTemplate(String(doc.content || ""), mergeData), {});
+      const signedAt = new Date();
+      const documentHash = env.documentHash || documentContentHash(String(doc.title || "Document"), merged);
+      const auditJson = appendEnvelopeAudit(env, {
+        event: "signed", actor: "signer",
+        ip: req.ip, ua: req.headers["user-agent"] || "",
+        consent: true, consentVersion: CONSENT_VERSION,
+        consentLanguage: payload.language || "en",
+        legalName: payload.legalName || env.signerName || undefined,
+        authMethod: env.accessCodeHash ? "email_link+access_code" : "email_link",
+        documentHash,
+      });
+      const cert = buildCertificate({
+        kind: "envelope", recordId: env.id, title: String(doc.title || "Document"),
+        documentHash, completedAt: signedAt,
+        parties: [{
+          name: payload.legalName || env.signerName || "", email: env.signerEmail || null,
+          role: "signer", status: "signed", signedAt: signedAt.toISOString(),
+          ip: String(req.ip || "") || null,
+          userAgent: String(req.headers["user-agent"] || "") || null,
+          authMethod: env.accessCodeHash ? "email_link+access_code" : "email_link",
+          consentVersion: CONSENT_VERSION, consentLanguage: payload.language || "en",
+        }],
+        auditHeadHash: envelopeAuditHead({ auditJson }),
+      });
+      const pdf = await generateSignedPdf({
         title: String(doc.title || "Document"),
         contentText: merged,
-        signatureType: payload.signatureType,
-        signatureText: payload.signatureText || null,
-        signatureImageBase64: payload.signatureImageBase64 || null,
-        auditLines,
+        documentHash,
+        signers: [{
+          name: payload.legalName || env.signerName || "Signer",
+          email: env.signerEmail, role: "signer", status: "signed",
+          signedAt: signedAt.toISOString(),
+          signatureType: payload.signatureType,
+          signatureText: payload.signatureText || null,
+          signatureImageBase64: payload.signatureImageBase64 || null,
+          initials: payload.initials || null,
+        }],
+        certificateLines: certificateLines(cert),
       });
+      cert.sealedPdfHash = pdf.sha256;
+      const seal = sealPdfHash(pdf.sha256);
+      if (seal) { cert.sealSignature = seal.signature; cert.sealAlgorithm = seal.algorithm; }
+      // Vault copy (team-scoped) alongside the envelope row copy.
+      let vaultDocumentId: number | null = null;
+      try {
+        const teamId = env.teamId ?? (env.ownerUserId
+          ? await getOrInitActiveTeamId({ session: {} } as any, env.ownerUserId) : null);
+        if (teamId) {
+          const storageKey = makeDocumentStorageKey({
+            teamId, originalName: `signed-envelope-${env.id}.pdf`,
+          });
+          await uploadDocumentObject({ storageKey, contentType: "application/pdf", body: pdf.bytes });
+          const vaultDoc = await storage.createDocument({
+            teamId,
+            title: `Signed — ${String(doc.title || "Document")} (${env.signerName || env.signerEmail})`,
+            kind: "signed_contract", mimeType: "application/pdf",
+            sizeBytes: pdf.bytes.length, storageKey, sha256: pdf.sha256,
+            isPrivate: false, createdBy: env.ownerUserId || null,
+          } as any);
+          vaultDocumentId = vaultDoc.id;
+        }
+      } catch (e: any) {
+        console.error(`[esign] envelope ${env.id} vault persist failed:`, e?.message || e);
+      }
       await storage.updateContractEnvelope(env.id, {
-        status: "signed",
-        signedAt: new Date(),
+        status: "signed", signedAt,
         signatureType: payload.signatureType,
         signatureText: payload.signatureText || null,
         signatureImageBase64: payload.signatureType === "drawn" ? payload.signatureImageBase64 || null : null,
-        signedPdfBase64,
-        auditJson: JSON.stringify(audit),
+        signedPdfBase64: pdf.base64,
+        sealedPdfHash: pdf.sha256,
+        certificateJson: JSON.stringify(cert),
+        vaultDocumentId,
+        auditJson: appendEnvelopeAudit({ ...env, auditJson }, {
+          event: "completed", actor: "system", sealedPdfHash: pdf.sha256,
+          certificateId: cert.certificateId, vaultDocumentId,
+        }),
       } as any);
       await storage.updateContractDocument(env.documentId, { status: "executed" } as any).catch((e: any) => {
         console.error(JSON.stringify({ ts: new Date().toISOString(), event: "esign", kind: "document_update_failed", documentId: env.documentId, message: String(e?.message || e) }));
       });
       await storage.createGlobalActivity({
-        userId: 0,
+        userId: env.ownerUserId || 0,
         action: "contract_signed",
         description: `Contract signed: ${String(doc.title || "")}`,
-        metadata: JSON.stringify({ envelopeId: env.id, documentId: env.documentId, signerEmail: env.signerEmail || null }),
+        metadata: JSON.stringify({ envelopeId: env.id, documentId: env.documentId, signerEmail: env.signerEmail || null, sealedPdfHash: pdf.sha256 }),
       } as any).catch(() => {});
       try {
         await onContractSigned({
           documentId: env.documentId,
           title: String(doc.title || "").trim(),
-          propertyId: (doc as any)?.propertyId ?? null,
+          propertyId: doc.propertyId ?? null,
         });
       } catch {}
-      res.json({ ok: true, signedPdfBase64 });
+      // Sealed PDF to ALL parties: signer, sender, and CC recipients.
+      const owner: any = env.ownerUserId
+        ? await storage.getUserByIdWithoutProfilePicture(env.ownerUserId).catch(() => null) : null;
+      const ccList: string[] = Array.isArray(safeParseJson(env.ccEmails)) ? safeParseJson(env.ccEmails) : [];
+      const recipients = collectNoticeEmails(
+        [{ email: env.signerEmail }, ...ccList.map((email) => ({ email }))],
+        [owner?.email],
+      );
+      const notices = [];
+      for (const email of recipients) {
+        try {
+          await sendContractNoticeEmail({
+            to: email,
+            recipientName: email === env.signerEmail ? env.signerName : "",
+            contractTitle: String(doc.title || "Document"),
+            summary: "All parties have signed. The completed signed document, including its Certificate of Completion, is attached.",
+            attachment: { filename: `signed-${env.id}.pdf`, contentBase64: pdf.base64 },
+            sealedPdfHash: pdf.sha256,
+          });
+          notices.push({ email, emailSent: true, emailError: null });
+        } catch (e: any) {
+          notices.push({ email, emailSent: false, emailError: String(e?.message || e) });
+        }
+      }
+      await dispatchEsignWebhook(storage, {
+        ownerUserId: env.ownerUserId, event: "esign.signed", kind: "envelope",
+        recordId: env.id, title: String(doc.title || "Document"), status: "signed",
+        actorEmail: env.signerEmail, documentHash, sealedPdfHash: pdf.sha256,
+      });
+      await dispatchEsignWebhook(storage, {
+        ownerUserId: env.ownerUserId, event: "esign.completed", kind: "envelope",
+        recordId: env.id, title: String(doc.title || "Document"), status: "signed",
+        actorEmail: env.signerEmail, documentHash, sealedPdfHash: pdf.sha256,
+      });
+      res.json({ ok: true, signedPdfBase64: pdf.base64, sealedPdfHash: pdf.sha256, certificateId: cert.certificateId, notices });
     } catch (error: any) {
       if (mergeFieldsErrorResponse(res, error)) return;
       res.status(400).json({ message: error.message });
@@ -13230,57 +15247,67 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
   reg("get", "/api/sign/envelopes/:token/pdf"); app.get("/api/sign/envelopes/:token/pdf", async (req, res) => {
     try {
       const token = String(req.params.token || "").trim();
-      const tokenHash = crypto.createHash("sha256").update(token).digest("hex");
-      const env = await storage.getContractEnvelopeByTokenHash(tokenHash);
+      const env: any = await storage.getContractEnvelopeByTokenHash(hashSignerToken(token));
       if (!env) return res.status(404).json({ message: "Not found" });
       if (!env.signedPdfBase64) return res.status(404).json({ message: "Not found" });
       const bytes = Buffer.from(String(env.signedPdfBase64), "base64");
       res.setHeader("Content-Type", "application/pdf");
       res.setHeader("Content-Disposition", `inline; filename="signed-envelope-${env.id}.pdf"`);
+      if (env.sealedPdfHash) res.setHeader("X-Sealed-Pdf-Sha256", String(env.sealedPdfHash));
       res.send(bytes);
     } catch (error: any) {
       res.status(500).json({ message: error.message });
     }
   });
+  // ===== PUBLIC SIGNER ROUTES (Store A, token-authenticated, no session) =====
   reg("get", "/api/sign/signers/:token"); app.get("/api/sign/signers/:token", async (req, res) => {
     try {
       const token = String(req.params.token || "").trim();
       if (!token) return res.status(404).json({ message: "Not found" });
-      const tokenHash = crypto.createHash("sha256").update(token).digest("hex");
-      const signer = await storage.getContractSignerByTokenHash(tokenHash);
+      const signer: any = await storage.getContractSignerByTokenHash(hashSignerToken(token));
       if (!signer) return res.status(404).json({ message: "Not found" });
-      if (signer.expiresAt && new Date(signer.expiresAt).getTime() < Date.now()) return res.status(410).json({ message: "Link expired" });
-      if (signer.status === "signed") return res.status(400).json({ message: "Already signed" });
-      if (signer.status === "declined") return res.status(400).json({ message: "Declined" });
-      const contract = await storage.getContractById(signer.contractId);
+      const contract: any = await storage.getContractById(signer.contractId);
       if (!contract) return res.status(404).json({ message: "Not found" });
-      let docContent = "";
-      let docTitle = "Contract";
-      if ((contract as any).generatedDocumentId) {
-        const doc = await storage.getContractDocumentById((contract as any).generatedDocumentId);
-        if (doc) {
-          docTitle = doc.title;
-          let mergeData: any = {};
-          try { mergeData = (doc as any).mergeData ? JSON.parse(String((doc as any).mergeData)) : {}; } catch { mergeData = {}; }
-          const fallback = (contract as any).mergeDataSnapshot || {};
-          const merged = contractPreviewText(mergeTemplate(String((doc as any).content || ""), { ...fallback, ...mergeData }), {});
-          docContent = merged;
-        }
+      const lang = String(req.query.lang || "en");
+      const alreadyDone = ["signed", "approved", "declined"].includes(String(signer.status));
+      if (!alreadyDone) {
+        const guard = guardSignerLink({
+          signerStatus: signer.status, contractStatus: contract.status, expiresAt: signer.expiresAt,
+        });
+        if (!guard.ok) return res.status(guard.status).json({ message: guard.message });
+        if (!requireAccessCode(req, res, signer.accessCodeHash, `signer:${signer.id}`)) return;
       }
+      const signers = await storage.getContractSignersByContract(contract.id);
+      const mode = normalizeSigningMode(contract.signingMode);
+      const orderCheck = canPartyActNow(signer, signers, mode);
+      const doc = await loadContractDocumentText(contract);
+      if (!doc && !alreadyDone) {
+        return res.status(409).json({ message: "Document is not ready for signing yet" });
+      }
+      const allFields = await storage.getContractFieldsByContract(contract.id);
+      const myFields = placementFieldsForPdf(allFields, signers)
+        .filter((f: any) => !f.signerId || Number(f.signerId) === Number(signer.id));
       res.json({
         signer: {
-          id: signer.id,
-          name: signer.name,
-          email: signer.email,
-          role: signer.role,
-          status: signer.status,
-          expiresAt: signer.expiresAt,
-          sentAt: signer.sentAt,
-          viewedAt: signer.viewedAt,
-          signedAt: signer.signedAt,
+          id: signer.id, name: signer.name, email: signer.email,
+          role: normalizeRole(signer.role), status: signer.status,
+          signingOrder: signer.signingOrder,
+          expiresAt: signer.expiresAt, sentAt: signer.sentAt,
+          viewedAt: signer.viewedAt, signedAt: signer.signedAt,
+          declinedAt: signer.declinedAt,
+          requiresAccessCode: !!signer.accessCodeHash,
+          waitingOnEarlierSigner: !orderCheck.ok && !alreadyDone,
         },
-        contract: { id: contract.id, status: contract.status },
-        document: { title: docTitle, content: docContent },
+        contract: {
+          id: contract.id, status: contract.status,
+          title: contractDisplayTitle(contract), signingMode: mode,
+          documentHash: contract.documentHash || null,
+          sealedPdfHash: contract.sealedPdfHash || null,
+        },
+        document: { title: doc?.title || contractDisplayTitle(contract), content: doc?.content || "" },
+        fields: myFields,
+        consentText: consentTextForLanguage(lang),
+        consentVersion: CONSENT_VERSION,
       });
     } catch (error: any) {
       if (mergeFieldsErrorResponse(res, error)) return;
@@ -13290,15 +15317,36 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
   reg("post", "/api/sign/signers/:token/viewed"); app.post("/api/sign/signers/:token/viewed", async (req, res) => {
     try {
       const token = String(req.params.token || "").trim();
-      const tokenHash = crypto.createHash("sha256").update(token).digest("hex");
-      const signer = await storage.getContractSignerByTokenHash(tokenHash);
+      const signer: any = await storage.getContractSignerByTokenHash(hashSignerToken(token));
       if (!signer) return res.status(404).json({ message: "Not found" });
-      if (signer.expiresAt && new Date(signer.expiresAt).getTime() < Date.now()) return res.status(410).json({ message: "Link expired" });
-      const updated = await storage.updateContractSigner(signer.id, {
+      const contract: any = await storage.getContractById(signer.contractId);
+      const guard = guardSignerLink({
+        signerStatus: signer.status, contractStatus: contract?.status, expiresAt: signer.expiresAt,
+      });
+      if (!guard.ok) return res.status(guard.status).json({ message: guard.message });
+      if (!requireAccessCode(req, res, signer.accessCodeHash, `signer:${signer.id}`)) return;
+      await storage.updateContractSigner(signer.id, {
         status: signer.status === "sent" ? "viewed" : signer.status,
-        viewedAt: new Date(),
+        viewedAt: signer.viewedAt || new Date(),
       } as any);
-      res.json(updated);
+      if (contract && String(contract.status) === "sent") {
+        await storage.updateContract(contract.id, { status: "viewed", viewedAt: new Date() } as any);
+      }
+      await storage.createContractEvent({
+        contractId: signer.contractId,
+        actorType: "contact",
+        actorContactId: signer.contactId || undefined,
+        eventType: "viewed", signerId: signer.id,
+        payloadJson: JSON.stringify({ signerId: signer.id }),
+        ip: req.ip,
+        userAgent: String(req.headers["user-agent"] || ""),
+      } as any);
+      await dispatchEsignWebhook(storage, {
+        ownerUserId: contract?.ownerUserId, event: "esign.viewed", kind: "contract",
+        recordId: signer.contractId, title: contract ? contractDisplayTitle(contract) : null,
+        status: contract?.status, actorEmail: signer.email,
+      });
+      res.json({ ok: true });
     } catch (error: any) {
       res.status(500).json({ message: error.message });
     }
@@ -13306,25 +15354,43 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
   reg("post", "/api/sign/signers/:token/decline"); app.post("/api/sign/signers/:token/decline", async (req, res) => {
     try {
       const token = String(req.params.token || "").trim();
-      const tokenHash = crypto.createHash("sha256").update(token).digest("hex");
-      const signer = await storage.getContractSignerByTokenHash(tokenHash);
+      const signer: any = await storage.getContractSignerByTokenHash(hashSignerToken(token));
       if (!signer) return res.status(404).json({ message: "Not found" });
-      if (signer.expiresAt && new Date(signer.expiresAt).getTime() < Date.now()) return res.status(410).json({ message: "Link expired" });
-      if (signer.status === "signed") return res.status(400).json({ message: "Already signed" });
-      const updated = await storage.updateContractSigner(signer.id, {
-        status: "declined",
-        declinedAt: new Date(),
+      const contract: any = await storage.getContractById(signer.contractId);
+      if (!contract) return res.status(404).json({ message: "Not found" });
+      const guard = guardSignerLink({
+        signerStatus: signer.status, contractStatus: contract.status, expiresAt: signer.expiresAt,
+      });
+      if (!guard.ok) return res.status(guard.status).json({ message: guard.message });
+      if (!requireAccessCode(req, res, signer.accessCodeHash, `signer:${signer.id}`)) return;
+      const reason = String((req.body || {}).reason || "").trim().slice(0, 1000) || null;
+      await storage.updateContractSigner(signer.id, {
+        status: "declined", declinedAt: new Date(),
       } as any);
+      const signers = await storage.getContractSignersByContract(contract.id);
+      const rolled = rollContractStatus(signers);
+      if (rolled) {
+        await storage.updateContract(contract.id, { status: rolled } as any);
+      }
       await storage.createContractEvent({
         contractId: signer.contractId,
         actorType: "contact",
         actorContactId: signer.contactId || undefined,
-        eventType: "declined",
-        payloadJson: JSON.stringify({ signerId: signer.id }),
+        eventType: "declined", signerId: signer.id,
+        payloadJson: JSON.stringify({ signerId: signer.id, reason, contractStatus: rolled }),
         ip: req.ip,
         userAgent: String(req.headers["user-agent"] || ""),
+      } as any);
+      const notices = await notifyContractParties({
+        contract, signers, includeSigners: true,
+        summary: `${signer.name} declined to sign.${reason ? ` Reason given: ${reason}` : ""} This signing request is closed; the sender can correct and re-send it.`,
       });
-      res.json(updated);
+      await dispatchEsignWebhook(storage, {
+        ownerUserId: contract.ownerUserId, event: "esign.declined", kind: "contract",
+        recordId: contract.id, title: contractDisplayTitle(contract),
+        status: rolled || contract.status, actorEmail: signer.email,
+      });
+      res.json({ ok: true, contractStatus: rolled || contract.status, notices });
     } catch (error: any) {
       res.status(500).json({ message: error.message });
     }
@@ -13332,73 +15398,481 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
   reg("post", "/api/sign/signers/:token/sign"); app.post("/api/sign/signers/:token/sign", async (req, res) => {
     try {
       const token = String(req.params.token || "").trim();
-      const tokenHash = crypto.createHash("sha256").update(token).digest("hex");
-      const signer = await storage.getContractSignerByTokenHash(tokenHash);
+      const signer: any = await storage.getContractSignerByTokenHash(hashSignerToken(token));
       if (!signer) return res.status(404).json({ message: "Not found" });
-      if (signer.expiresAt && new Date(signer.expiresAt).getTime() < Date.now()) return res.status(410).json({ message: "Link expired" });
-      if (signer.status === "signed") return res.status(400).json({ message: "Already signed" });
-      if (signer.status === "declined") return res.status(400).json({ message: "Declined" });
+      const contract: any = await storage.getContractById(signer.contractId);
+      if (!contract) return res.status(404).json({ message: "Not found" });
+      const guard = guardSignerLink({
+        signerStatus: signer.status, contractStatus: contract.status, expiresAt: signer.expiresAt,
+      });
+      if (!guard.ok) return res.status(guard.status).json({ message: guard.message });
+      if (!requireAccessCode(req, res, signer.accessCodeHash, `signer:${signer.id}`)) return;
+      const role = normalizeRole(signer.role);
+      const isApprover = role === "approver";
       const schema = z.object({
-        signatureType: z.enum(["typed", "drawn"]),
+        signatureType: z.enum(["typed", "drawn"]).optional().default("typed"),
         signatureText: z.string().trim().max(255).optional().nullable(),
-        signatureImageBase64: z.string().trim().optional().nullable(),
+        signatureImageBase64: z.string().trim().max(2_000_000).optional().nullable(),
         legalName: z.string().trim().max(255).optional(),
-        consent: z.boolean().optional(),
+        initials: z.string().trim().max(20).optional().nullable(),
+        consent: z.boolean(),
+        language: z.string().trim().max(10).optional(),
+        accessCode: z.string().max(64).optional(),
+        fieldValues: z.record(z.string(), z.union([z.string().max(2000), z.boolean()])).optional(),
       });
       const payload = schema.parse(req.body || {});
-      if (payload.signatureType === "typed" && !String(payload.signatureText || "").trim()) return res.status(400).json({ message: "Signature text is required" });
-      if (payload.signatureType === "drawn" && !String(payload.signatureImageBase64 || "").trim()) return res.status(400).json({ message: "Signature image is required" });
-      const contract = await storage.getContractById(signer.contractId);
-      if (!contract) return res.status(404).json({ message: "Not found" });
-      let docContent = "";
-      if ((contract as any).generatedDocumentId) {
-        const doc = await storage.getContractDocumentById((contract as any).generatedDocumentId);
-        if (doc) {
-          let mergeData: any = {};
-          try { mergeData = (doc as any).mergeData ? JSON.parse(String((doc as any).mergeData)) : {}; } catch { mergeData = {}; }
-          const fallback = (contract as any).mergeDataSnapshot || {};
-          docContent = contractPreviewText(mergeTemplate(String((doc as any).content || ""), { ...fallback, ...mergeData }), {});
+      if (payload.consent !== true) {
+        return res.status(400).json({ message: "Consent to sign electronically is required" });
+      }
+      if (!isApprover) {
+        if (payload.signatureType === "typed" && !String(payload.signatureText || "").trim()) return res.status(400).json({ message: "Signature text is required" });
+        if (payload.signatureType === "drawn" && !String(payload.signatureImageBase64 || "").trim()) return res.status(400).json({ message: "Signature image is required" });
+      }
+      const allSignersBefore = await storage.getContractSignersByContract(contract.id);
+      const mode = normalizeSigningMode(contract.signingMode);
+      const orderCheck = canPartyActNow(signer, allSignersBefore, mode);
+      if (!orderCheck.ok) return res.status(orderCheck.status).json({ message: orderCheck.message });
+      const doc = await loadContractDocumentText(contract);
+      if (!doc || !doc.content.trim()) {
+        return res.status(409).json({ message: "Document is not ready for signing yet" });
+      }
+      // Field values: required text/checkbox fields assigned to this signer.
+      const allFields = await storage.getContractFieldsByContract(contract.id);
+      const myPlacement = placementFieldsForPdf(allFields, allSignersBefore)
+        .filter((f: any) => !f.signerId || Number(f.signerId) === Number(signer.id));
+      const fieldValues: Record<string, unknown> = { ...(payload.fieldValues || {}) };
+      const missing = missingRequiredFields(myPlacement as any, fieldValues);
+      if (missing.length > 0) {
+        return res.status(422).json({
+          message: `Required field(s) missing: ${missing.map((f: any) => f.fieldLabel || f.fieldKey).join(", ")}`,
+          missingFieldKeys: missing.map((f: any) => f.fieldKey),
+        });
+      }
+      const signedAt = new Date();
+      const documentHash = contract.documentHash || documentContentHash(doc.title, doc.content);
+      const initials = payload.initials
+        || String(payload.legalName || signer.name || "").split(/\s+/).map((w: string) => w[0]).join("").slice(0, 4).toUpperCase()
+        || null;
+      // Persist this party's signature material + field values first so the
+      // composed artifact includes every party who has acted.
+      await storage.updateContractSigner(signer.id, {
+        status: isApprover ? "approved" : "signed",
+        ...(isApprover ? { approvedAt: signedAt } : { signedAt }),
+        signatureType: payload.signatureType,
+        signatureText: payload.signatureText || payload.legalName || signer.name,
+        signatureImageBase64: payload.signatureType === "drawn" ? payload.signatureImageBase64 || null : null,
+        initialsText: initials,
+        fieldValuesJson: JSON.stringify(fieldValues),
+        signatureMetadataJson: JSON.stringify({
+          signatureType: payload.signatureType,
+          legalName: payload.legalName || signer.name,
+          consent: true, consentVersion: CONSENT_VERSION,
+          consentText: consentTextForLanguage(payload.language),
+          consentLanguage: payload.language || "en",
+          signedAt: signedAt.toISOString(),
+          ip: req.ip, userAgent: String(req.headers["user-agent"] || ""),
+          authMethod: signer.accessCodeHash ? "email_link+access_code" : "email_link",
+          documentHash, role,
+        }),
+      } as any);
+      for (const f of myPlacement) {
+        const raw = fieldValues[f.fieldKey] ?? fieldValues[String(f.id)];
+        let value: string | null = null;
+        if (f.fieldType === "signature") value = payload.signatureText || payload.legalName || signer.name;
+        else if (f.fieldType === "initials") value = initials;
+        else if (f.fieldType === "date") value = signedAt.toISOString().slice(0, 10);
+        else if (raw !== undefined) value = String(raw);
+        if (value !== null) {
+          await storage.updateContractField(f.id, { fieldValue: value } as any).catch(() => {});
         }
       }
-      const auditLines = [
-        `Contract #${contract.id}`,
-        `Signer: ${signer.name} <${signer.email || ""}>`,
-        `Signed at: ${new Date().toISOString()}`,
-      ];
-      const signedPdfBase64 = await generateSignedPdfBase64({
-        title: `Contract #${contract.id}`,
-        contentText: docContent,
-        signatureType: payload.signatureType,
-        signatureText: payload.signatureText || null,
-        signatureImageBase64: payload.signatureImageBase64 || null,
-        auditLines,
-      });
-      const signatureMetadata = {
-        signatureType: payload.signatureType,
-        legalName: payload.legalName || signer.name,
-        consent: payload.consent || false,
-        signedAt: new Date().toISOString(),
-        ip: req.ip,
-        userAgent: String(req.headers["user-agent"] || ""),
-      };
-      await storage.updateContractSigner(signer.id, {
-        status: "signed",
-        signedAt: new Date(),
-        signatureMetadataJson: JSON.stringify(signatureMetadata),
-      } as any);
+      const signers = await storage.getContractSignersByContract(contract.id);
+      const rolled = rollContractStatus(signers);
+      const isFinal = rolled === "signed";
       await storage.createContractEvent({
         contractId: signer.contractId,
         actorType: "contact",
         actorContactId: signer.contactId || undefined,
-        eventType: "signed",
-        payloadJson: JSON.stringify({ signerId: signer.id, signatureType: payload.signatureType }),
+        eventType: isApprover ? "approved" : "signed", signerId: signer.id,
+        payloadJson: JSON.stringify({
+          signerId: signer.id, role, signatureType: payload.signatureType,
+          consentVersion: CONSENT_VERSION, consentLanguage: payload.language || "en",
+          documentHash, contractStatus: rolled,
+          authMethod: signer.accessCodeHash ? "email_link+access_code" : "email_link",
+        }),
         ip: req.ip,
         userAgent: String(req.headers["user-agent"] || ""),
+      } as any);
+      // Compose the artifact from ALL parties + fields. Anchor tokens in
+      // the text are replaced with their stamped values.
+      const freshFields = await storage.getContractFieldsByContract(contract.id);
+      const pdfFields = placementFieldsForPdf(freshFields, signers);
+      let contentText = doc.content;
+      for (const f of pdfFields) {
+        const label = String(f.fieldLabel || "");
+        if (label.startsWith("{{") && f.value) {
+          contentText = contentText.split(label).join(
+            f.fieldType === "checkbox" ? (String(f.value) === "true" ? "[x]" : "[ ]") : String(f.value),
+          );
+        }
+      }
+      const events = (await storage.getContractEventsByContract(contract.id))
+        .slice().sort((a: any, b: any) => a.id - b.id);
+      const auditHead = [...events].reverse().find((e: any) => e.eventHash)?.eventHash || null;
+      let cert: ReturnType<typeof buildCertificate> | null = null;
+      if (isFinal) {
+        cert = buildCertificate({
+          kind: "contract", recordId: contract.id,
+          title: contractDisplayTitle(contract), documentHash,
+          completedAt: signedAt,
+          parties: signers.map((sg: any) => certificatePartyFromSigner(sg)),
+          auditHeadHash: auditHead,
+        });
+      }
+      const pdf = await generateSignedPdf({
+        title: doc.title || contractDisplayTitle(contract),
+        contentText,
+        documentHash,
+        signers: signers
+          .filter((sg: any) => ["signed", "approved"].includes(String(sg.status)))
+          .map((sg: any) => ({
+            name: safeParseJson(sg.signatureMetadataJson)?.legalName || sg.name,
+            email: sg.email, role: normalizeRole(sg.role), status: sg.status,
+            signedAt: sg.signedAt ? new Date(sg.signedAt).toISOString()
+              : sg.approvedAt ? new Date(sg.approvedAt).toISOString() : null,
+            signatureType: sg.signatureType || "typed",
+            signatureText: sg.signatureText || sg.name,
+            signatureImageBase64: sg.signatureImageBase64 || null,
+            initials: sg.initialsText || null,
+          })),
+        fields: pdfFields.filter((f: any) => !(String(f.fieldLabel || "").startsWith("{{"))),
+        auditLines: isFinal ? undefined : [
+          `Contract #${contract.id}`,
+          `Document SHA-256 (as presented): ${documentHash}`,
+          `Interim copy generated ${signedAt.toISOString()} — not all parties have signed yet.`,
+        ],
+        certificateLines: cert ? certificateLines(cert) : null,
       });
-      res.json({ ok: true, signedPdfBase64 });
+      if (cert) {
+        cert.sealedPdfHash = pdf.sha256;
+        const seal = sealPdfHash(pdf.sha256);
+        if (seal) { cert.sealSignature = seal.signature; cert.sealAlgorithm = seal.algorithm; }
+      }
+      const vaultDocumentId = await persistSignedPdfToVault({
+        contract, signer, signedPdfBase64: pdf.base64,
+      });
+      let notices: Array<{ email: string; emailSent: boolean; emailError: string | null }> = [];
+      if (isFinal) {
+        await storage.updateContract(contract.id, {
+          status: "signed", signedAt, documentHash,
+          sealedPdfHash: pdf.sha256,
+          certificateJson: cert ? JSON.stringify(cert) : null,
+          ...(vaultDocumentId ? { executedDocumentId: vaultDocumentId } : {}),
+        } as any);
+        await storage.createContractEvent({
+          contractId: contract.id, actorType: "system", eventType: "completed",
+          payloadJson: JSON.stringify({
+            signerCount: signers.length, executedDocumentId: vaultDocumentId,
+            sealedPdfHash: pdf.sha256, certificateId: cert?.certificateId || null,
+            documentHash,
+          }),
+        });
+        notices = await notifyContractParties({
+          contract, signers, includeSigners: true,
+          summary: "All parties have signed. The completed signed document, including its Certificate of Completion, is attached.",
+          attachment: { filename: `signed-contract-${contract.id}.pdf`, contentBase64: pdf.base64 },
+          sealedPdfHash: pdf.sha256,
+        });
+        try {
+          await onContractSigned({
+            documentId: Number(contract.generatedDocumentId),
+            title: contractDisplayTitle(contract),
+            propertyId: contract.propertyId ?? null,
+          });
+        } catch {}
+        await dispatchEsignWebhook(storage, {
+          ownerUserId: contract.ownerUserId, event: "esign.completed", kind: "contract",
+          recordId: contract.id, title: contractDisplayTitle(contract), status: "signed",
+          actorEmail: signer.email, documentHash, sealedPdfHash: pdf.sha256,
+        });
+      } else {
+        if (rolled) await storage.updateContract(contract.id, { status: rolled } as any);
+        // Serial order: activate the next group now that this party acted.
+        if (mode === "serial") {
+          const nextGroup = signers.filter((sg: any) =>
+            String(sg.status) === "waiting" && canPartyActNow(sg, signers, mode).ok);
+          for (const next of nextGroup) {
+            const expiresAt = contract.expiresAt && new Date(contract.expiresAt).getTime() > Date.now()
+              ? new Date(contract.expiresAt) : signerLinkExpiry(new Date());
+            await issueAndEmailSignerLink({ req, contract, signer: next, expiresAt, resetReminderSchedule: true });
+            await storage.createContractEvent({
+              contractId: contract.id, actorType: "system", eventType: "sent",
+              signerId: next.id,
+              payloadJson: JSON.stringify({ signerId: next.id, serialNextGroup: true }),
+            } as any);
+          }
+        }
+        const waitingOn = signers
+          .filter((sg: any) => roleMustAct(sg.role) && !["signed", "approved", "declined"].includes(String(sg.status)))
+          .map((sg: any) => sg.name).join(", ");
+        notices = await notifyContractParties({
+          contract, signers, includeSigners: false,
+          summary: `${signer.name} has ${isApprover ? "approved" : "signed"}. Still waiting on: ${waitingOn || "remaining signers"}.`,
+        });
+      }
+      await dispatchEsignWebhook(storage, {
+        ownerUserId: contract.ownerUserId,
+        event: isApprover ? "esign.approved" : "esign.signed", kind: "contract",
+        recordId: contract.id, title: contractDisplayTitle(contract),
+        status: rolled || contract.status, actorEmail: signer.email, documentHash,
+        sealedPdfHash: isFinal ? pdf.sha256 : null,
+      });
+      res.json({
+        ok: true,
+        contractStatus: rolled || contract.status,
+        vaultDocumentId,
+        signedPdfBase64: pdf.base64,
+        sealedPdfHash: isFinal ? pdf.sha256 : null,
+        certificateId: cert?.certificateId || null,
+        notices,
+      });
     } catch (error: any) {
       if (mergeFieldsErrorResponse(res, error)) return;
       res.status(400).json({ message: error.message });
+    }
+  });
+  reg("get", "/api/sign/signers/:token/pdf"); app.get("/api/sign/signers/:token/pdf", async (req, res) => {
+    try {
+      const token = String(req.params.token || "").trim();
+      const signer: any = await storage.getContractSignerByTokenHash(hashSignerToken(token));
+      if (!signer) return res.status(404).json({ message: "Not found" });
+      if (!["signed", "approved"].includes(String(signer.status))
+        && normalizeRole(signer.role) !== "cc" && normalizeRole(signer.role) !== "viewer") {
+        return res.status(404).json({ message: "Not found" });
+      }
+      const contract: any = await storage.getContractById(signer.contractId);
+      if (!contract) return res.status(404).json({ message: "Not found" });
+      const documentId = Number(contract.executedDocumentId) || null;
+      if (!documentId) return res.status(404).json({ message: "Signed copy is not available yet" });
+      const vaultDoc = await storage.getDocumentById(documentId);
+      if (!vaultDoc) return res.status(404).json({ message: "Not found" });
+      const content = await getDocumentContent({ storageKey: (vaultDoc as any).storageKey });
+      if (!content) return res.status(404).json({ message: "Not found" });
+      res.setHeader("Content-Type", "application/pdf");
+      res.setHeader("Content-Disposition", `inline; filename="signed-contract-${contract.id}.pdf"`);
+      if (contract.sealedPdfHash) res.setHeader("X-Sealed-Pdf-Sha256", String(contract.sealedPdfHash));
+      res.send(content.body);
+    } catch (error: any) {
+      res.status(500).json({ message: error.message });
+    }
+  });
+  // ===== E-SIGN WEBHOOKS + API KEYS (slice 8) =====
+  reg("get", "/api/esign/webhooks"); app.get("/api/esign/webhooks", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      const subs = await storage.listEsignWebhookSubscriptions(user.id);
+      res.json(subs.map((sub: any) => ({ ...sub, events: safeParseJson(sub.events) || [] })));
+    } catch (error: any) {
+      res.status(500).json({ message: error.message });
+    }
+  });
+  reg("post", "/api/esign/webhooks"); app.post("/api/esign/webhooks", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      if (!String(process.env.ESIGN_WEBHOOK_SECRET || "").trim()) {
+        return res.status(503).json({ message: "Webhooks are not configured: set ESIGN_WEBHOOK_SECRET on the server first" });
+      }
+      const body = req.body || {};
+      const urlError = validateWebhookUrl(body.url);
+      if (urlError) return res.status(400).json({ message: urlError });
+      const events = Array.isArray(body.events) ? body.events.filter(isEsignWebhookEvent) : [];
+      if (Array.isArray(body.events) && body.events.length > 0 && events.length === 0) {
+        return res.status(400).json({ message: `events must be chosen from: ${ESIGN_WEBHOOK_EVENTS.join(", ")}` });
+      }
+      const sub = await storage.createEsignWebhookSubscription({
+        ownerUserId: user.id,
+        teamId: await getOrInitActiveTeamId(req, user.id),
+        url: String(body.url).trim(),
+        events: JSON.stringify(events),
+        isActive: true,
+      });
+      // Secret is derived, shown once here, never stored.
+      res.status(201).json({
+        ...sub, events,
+        signingSecret: deriveWebhookSecret(Number(sub.id), user.id),
+        signatureHeader: "X-Luxe-Esign-Signature: t=<unix>,v1=<hmac-sha256 of \"<t>.<body>\">",
+      });
+    } catch (error: any) {
+      res.status(400).json({ message: error.message });
+    }
+  });
+  reg("patch", "/api/esign/webhooks/:id"); app.patch("/api/esign/webhooks/:id", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      const sub: any = await storage.getEsignWebhookSubscriptionById(parseInt(req.params.id));
+      if (!sub || Number(sub.ownerUserId) !== Number(user.id)) return res.status(404).json({ message: "Not found" });
+      const body = req.body || {};
+      const patch: any = {};
+      if (body.url !== undefined) {
+        const urlError = validateWebhookUrl(body.url);
+        if (urlError) return res.status(400).json({ message: urlError });
+        patch.url = String(body.url).trim();
+      }
+      if (body.events !== undefined) {
+        const events = Array.isArray(body.events) ? body.events.filter(isEsignWebhookEvent) : [];
+        patch.events = JSON.stringify(events);
+      }
+      if (body.isActive !== undefined) patch.isActive = !!body.isActive;
+      const updated = await storage.updateEsignWebhookSubscription(sub.id, patch);
+      res.json({ ...updated, events: safeParseJson(updated.events) || [] });
+    } catch (error: any) {
+      res.status(400).json({ message: error.message });
+    }
+  });
+  reg("delete", "/api/esign/webhooks/:id"); app.delete("/api/esign/webhooks/:id", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      const sub: any = await storage.getEsignWebhookSubscriptionById(parseInt(req.params.id));
+      if (!sub || Number(sub.ownerUserId) !== Number(user.id)) return res.status(404).json({ message: "Not found" });
+      await storage.deleteEsignWebhookSubscription(sub.id);
+      res.json({ ok: true });
+    } catch (error: any) {
+      res.status(500).json({ message: error.message });
+    }
+  });
+  reg("get", "/api/esign/webhooks/:id/deliveries"); app.get("/api/esign/webhooks/:id/deliveries", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      const sub: any = await storage.getEsignWebhookSubscriptionById(parseInt(req.params.id));
+      if (!sub || Number(sub.ownerUserId) !== Number(user.id)) return res.status(404).json({ message: "Not found" });
+      const deliveries = await storage.listEsignWebhookDeliveries(sub.id, 50);
+      res.json(deliveries.map((d: any) => ({ ...d, payload: safeParseJson(d.payloadJson), payloadJson: undefined })));
+    } catch (error: any) {
+      res.status(500).json({ message: error.message });
+    }
+  });
+  reg("post", "/api/esign/webhooks/:id/test"); app.post("/api/esign/webhooks/:id/test", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      const sub: any = await storage.getEsignWebhookSubscriptionById(parseInt(req.params.id));
+      if (!sub || Number(sub.ownerUserId) !== Number(user.id)) return res.status(404).json({ message: "Not found" });
+      const delivery = await storage.createEsignWebhookDelivery({
+        subscriptionId: sub.id, eventType: "esign.sent",
+        payloadJson: JSON.stringify(buildWebhookPayload({
+          event: "esign.sent", kind: "envelope", recordId: 0,
+          title: "Webhook test", status: "test",
+        })),
+        status: "pending", attempts: 0, nextAttemptAt: new Date(),
+      });
+      await attemptEsignWebhookDelivery(storage, sub, delivery);
+      const deliveries = await storage.listEsignWebhookDeliveries(sub.id, 1);
+      res.json({ ok: true, lastDelivery: deliveries[0]
+        ? { status: deliveries[0].status, attempts: deliveries[0].attempts, lastError: deliveries[0].lastError }
+        : null });
+    } catch (error: any) {
+      res.status(500).json({ message: error.message });
+    }
+  });
+  reg("get", "/api/esign/api-keys"); app.get("/api/esign/api-keys", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      const keys = await storage.listEsignApiKeys(user.id);
+      res.json(keys.map((k: any) => ({ ...k, keyHash: undefined })));
+    } catch (error: any) {
+      res.status(500).json({ message: error.message });
+    }
+  });
+  reg("post", "/api/esign/api-keys"); app.post("/api/esign/api-keys", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      const name = String((req.body || {}).name || "").trim().slice(0, 120);
+      if (!name) return res.status(400).json({ message: "name is required" });
+      const scopes = String((req.body || {}).scopes || "read").toLowerCase() === "read,write"
+        || String((req.body || {}).scopes || "").toLowerCase() === "write"
+        ? "read,write" : "read";
+      const minted = mintApiKey();
+      const row = await storage.createEsignApiKey({
+        ownerUserId: user.id,
+        teamId: await getOrInitActiveTeamId(req, user.id),
+        name, keyHash: minted.keyHash, keyPrefix: minted.prefix, scopes,
+      });
+      // Raw key shown once; only its sha256 is stored.
+      res.status(201).json({ id: row.id, name, scopes, keyPrefix: minted.prefix, apiKey: minted.key });
+    } catch (error: any) {
+      res.status(400).json({ message: error.message });
+    }
+  });
+  reg("delete", "/api/esign/api-keys/:id"); app.delete("/api/esign/api-keys/:id", async (req, res) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      const keys = await storage.listEsignApiKeys(user.id);
+      const row = keys.find((k: any) => k.id === parseInt(req.params.id));
+      if (!row) return res.status(404).json({ message: "Not found" });
+      await storage.updateEsignApiKey(row.id, { revokedAt: new Date() });
+      res.json({ ok: true, revoked: true });
+    } catch (error: any) {
+      res.status(500).json({ message: error.message });
+    }
+  });
+  /** API-key auth for /api/esign/v1/* (X-Api-Key header). */
+  async function requireEsignApiKey(req: any, res: any, needWrite = false): Promise<any | null> {
+    const presented = String(req.headers["x-api-key"] || "").trim();
+    if (!presented) {
+      res.status(401).json({ message: "X-Api-Key header is required" });
+      return null;
+    }
+    const row: any = await storage.getEsignApiKeyByHash(hashApiKey(presented));
+    if (!row || row.revokedAt) {
+      res.status(401).json({ message: "Invalid or revoked API key" });
+      return null;
+    }
+    if (needWrite && !String(row.scopes || "").includes("write")) {
+      res.status(403).json({ message: "API key does not have write scope" });
+      return null;
+    }
+    await storage.updateEsignApiKey(row.id, { lastUsedAt: new Date() }).catch(() => {});
+    return row;
+  }
+  reg("get", "/api/esign/v1/contracts/:id"); app.get("/api/esign/v1/contracts/:id", async (req, res) => {
+    try {
+      const key = await requireEsignApiKey(req, res);
+      if (!key) return;
+      const contract: any = await storage.getContractById(parseInt(req.params.id));
+      if (!contract) return res.status(404).json({ message: "Not found" });
+      const owner = await storage.getUserByIdWithoutProfilePicture(key.ownerUserId).catch(() => null);
+      if (!owner || !(await requireEsignAccess(res, owner, contract))) return;
+      const signers = await storage.getContractSignersByContract(contract.id);
+      res.json({
+        id: contract.id, title: contractDisplayTitle(contract), status: contract.status,
+        signingMode: contract.signingMode, documentHash: contract.documentHash || null,
+        sealedPdfHash: contract.sealedPdfHash || null,
+        certificate: safeParseJson(contract.certificateJson),
+        signers: signers.map((sg: any) => sanitizeSignerForApi(sg)),
+      });
+    } catch (error: any) {
+      res.status(500).json({ message: error.message });
+    }
+  });
+  reg("get", "/api/esign/v1/envelopes/:id"); app.get("/api/esign/v1/envelopes/:id", async (req, res) => {
+    try {
+      const key = await requireEsignApiKey(req, res);
+      if (!key) return;
+      const env: any = await storage.getContractEnvelopeById(parseInt(req.params.id));
+      if (!env) return res.status(404).json({ message: "Not found" });
+      const owner = await storage.getUserByIdWithoutProfilePicture(key.ownerUserId).catch(() => null);
+      if (!owner || !(await requireEsignAccess(res, owner, env))) return;
+      res.json(sanitizeEnvelopeForApi(env));
+    } catch (error: any) {
+      res.status(500).json({ message: error.message });
     }
   });
   // ── Contract Template PDF ──────────────────────────────────────────
@@ -13434,6 +15908,7 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
   });
   reg("post", "/api/contract-templates/:id/preview"); app.post("/api/contract-templates/:id/preview", async (req, res) => {
     try {
+      const actor = await requireAuth(req, res); if (!actor) return;
       const template = await storage.getContractTemplateById(parseInt(req.params.id));
       if (!template) return res.status(404).json({ message: "Template not found" });
       const { propertyId, buyerId, sellerContactId, leadId } = req.body || {};
@@ -13494,8 +15969,21 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
       const user = await requireAuth(req, res);
       if (!user) return;
       const validated = insertContactSchema.parse(req.body);
-      const contact = await storage.createContact(validated);
-      res.status(201).json(contact);
+      const contactKey = contactIdentityKey(validated as any);
+      const existingContact: any = await db.execute(sql`SELECT * FROM contacts WHERE dedupe_key = ${contactKey} LIMIT 1`).catch(() => ({ rows: [] }));
+      if ((existingContact.rows || []).length) {
+        return res.status(200).json({ ...existingContact.rows[0], duplicate: true,
+          message: "This contact already exists — opened the existing record. No duplicate created." });
+      }
+      try {
+        const contact = await storage.createContact(validated);
+        res.status(201).json(contact);
+      } catch (e: any) {
+        if (!isUniqueViolation(e)) throw e;
+        const raced: any = await db.execute(sql`SELECT * FROM contacts WHERE dedupe_key = ${contactKey} LIMIT 1`);
+        return res.status(200).json({ ...(raced.rows || [])[0], duplicate: true,
+          message: "This contact already exists — opened the existing record. No duplicate created." });
+      }
     } catch (error: any) {
       res.status(400).json({ message: error.message });
     }
@@ -14086,12 +16574,12 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
         }))
         .filter((a: any) => a.actionType);
       await storage.replaceAutomationActions(ctx.teamId, automation.id, actions);
-      const out = {
+      const out = redactSecretsDeep({
         automation,
         triggers: await storage.getAutomationTriggers(automation.id),
         condition: await storage.getAutomationCondition(automation.id),
         actions: await storage.getAutomationActions(automation.id),
-      };
+      });
       try {
         await writeAuditEvent({
           teamId: ctx.teamId,
@@ -14119,12 +16607,12 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
       const id = parseInt(req.params.id, 10);
       const automation = await storage.getAutomationById(id);
       if (!automation || automation.teamId !== ctx.teamId) return res.status(404).json({ message: "Not found" });
-      res.json({
+      res.json(redactSecretsDeep({
         automation,
         triggers: await storage.getAutomationTriggers(id),
         condition: await storage.getAutomationCondition(id),
         actions: await storage.getAutomationActions(id),
-      });
+      }));
     } catch (error: any) {
       res.status(500).json({ message: error.message });
     }
@@ -14162,14 +16650,17 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
             sortOrder: typeof a?.sortOrder === "number" ? a.sortOrder : idx,
           }))
           .filter((a: any) => a.actionType);
-        await storage.replaceAutomationActions(ctx.teamId, id, actions);
+        // Reads are redacted; a "[redacted]"/blank secret on edit means
+        // "keep the stored one", never wipe it (P0 slice 5).
+        const existingActions = await storage.getAutomationActions(id).catch(() => []);
+        await storage.replaceAutomationActions(ctx.teamId, id, preserveRedactedSecrets(actions, existingActions as any));
       }
-      const out = {
+      const out = redactSecretsDeep({
         automation: updated,
         triggers: await storage.getAutomationTriggers(id),
         condition: await storage.getAutomationCondition(id),
         actions: await storage.getAutomationActions(id),
-      };
+      });
       try {
         await writeAuditEvent({
           teamId: ctx.teamId,
@@ -14177,7 +16668,7 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
           entityType: "automation",
           entityId: id,
           action: "automation_updated",
-          before,
+          before: redactSecretsDeep(before),
           after: out,
           kind: "update",
           ip: req.ip,
@@ -14205,7 +16696,7 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
           entityType: "automation",
           entityId: id,
           action: "automation_deleted",
-          before,
+          before: redactSecretsDeep(before),
           after: null,
           kind: "delete",
           ip: req.ip,
@@ -14227,7 +16718,7 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
       if (!automation || automation.teamId !== ctx.teamId) return res.status(404).json({ message: "Not found" });
       const { limit, offset } = parseLimitOffset(req.query);
       const items = await storage.listAutomationRuns(ctx.teamId, id, limit, offset);
-      res.json(items);
+      res.json(redactSecretsDeep(items));
     } catch (error: any) {
       res.status(500).json({ message: error.message });
     }
@@ -14307,7 +16798,19 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
       const id = parseInt(req.params.id);
       const current = await storage.getContractTemplateById(id);
       if (!current) return res.status(404).json({ message: "Template not found" });
+      if (current.ownerUserId && Number(current.ownerUserId) !== Number(user.id) && !isManagerUser(user)) {
+        return res.status(403).json({ message: "Only the template owner or a manager can edit this template" });
+      }
       const partial: any = insertContractTemplateSchema.partial().parse(req.body);
+      delete partial.ownerUserId; delete partial.approvedByUserId; delete partial.approvedAt;
+      if (partial.fieldsJson !== undefined && partial.fieldsJson !== null) {
+        const parsedFields = safeParseJson(partial.fieldsJson);
+        if (!Array.isArray(parsedFields)) return res.status(400).json({ message: "fieldsJson must be a JSON array of placement fields" });
+        for (const tf of parsedFields) {
+          const check = validatePlacementField(tf);
+          if (!check.ok) return res.status(400).json({ message: `Template field: ${check.message}` });
+        }
+      }
       // Editing content/name of an approved template is not allowed in place — require /revise.
       if (partial.content !== undefined && current.status === "approved") {
         return res.status(400).json({ message: "Approved templates are immutable. Use /revise to create a new version." });
@@ -14322,6 +16825,10 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
     try {
       const authCtx = await requireAuth(req, res);
       if (!authCtx) return;
+      const existingTemplate: any = await storage.getContractTemplateById(parseInt(req.params.id));
+      if (existingTemplate?.ownerUserId && Number(existingTemplate.ownerUserId) !== Number(authCtx.id) && !isManagerUser(authCtx)) {
+        return res.status(403).json({ message: "Only the template owner or a manager can delete this template" });
+      }
       await storage.deleteContractTemplate(parseInt(req.params.id));
       res.json({ message: "Template deleted" });
     } catch (error: any) {
@@ -14387,7 +16894,8 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
   // Serves the raw base64 profile picture as a cacheable image response.
   reg("get", "/api/users/:id/avatar"); app.get("/api/users/:id/avatar", async (req, res) => {
     try {
-      const id = parseInt(req.params.id);
+
+      const actor = await requireAuth(req, res); if (!actor) return;      const id = parseInt(req.params.id);
       if (!Number.isFinite(id)) return res.status(400).json({ message: "Invalid id" });
       const payload = await storage.getUserPrivatePayloadById(id);
       const pic = (payload as any)?.profilePicture || null;
@@ -14411,7 +16919,8 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
   // of /api/users responses because they can be multi-MB base64 blobs).
   reg("get", "/api/users/:id/banner"); app.get("/api/users/:id/banner", async (req, res) => {
     try {
-      const id = parseInt(req.params.id);
+
+      const actor = await requireAuth(req, res); if (!actor) return;      const id = parseInt(req.params.id);
       if (!Number.isFinite(id)) return res.status(400).json({ message: "Invalid id" });
       const rows = await db
         .select({ bannerConfig: users.bannerConfig, customBannerImages: users.customBannerImages })
@@ -14446,6 +16955,7 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
     try {
       const actor = await requireAuth(req, res);
       if (!actor) return;
+      if (!canCreateUser(actor)) return res.status(403).json({ message: "Only an admin can create users" });
       const validated = insertUserSchema.parse(req.body) as any;
       // P0 fix: only admins/managers may set privileged fields on user creation.
       // A non-privileged actor creating a user with role:"admin" was a privilege escalation.
@@ -14462,8 +16972,8 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
         delete validated.password;
       }
       const user = await storage.createUser(validated);
-      const { passwordHash, ...safe } = user as any;
-      res.status(201).json(safe);
+      const { passwordHash: _ph, ...safeUser } = user as any;
+      res.status(201).json(safeUser);
     } catch (error: any) {
       res.status(400).json({ message: error.message });
     }
@@ -14507,20 +17017,22 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
       if (!actor) return;
       const targetId = parseInt(req.params.id);
       if (!isSameUserOrAdmin(actor, targetId)) return res.status(403).json({ message: "Forbidden" });
-      const partial = insertUserSchema.partial().parse(req.body) as any;
-      // P0 fix: non-privileged users may only edit their own non-privileged fields.
-      // Previously a user could PATCH themselves with role:"admin" / isSuperAdmin:true
-      // / passwordHash:"..." and escalate or hijack credentials.
+      const target = await storage.getUserByIdWithoutProfilePicture(targetId);
+      if (!target) return res.status(404).json({ message: "User not found" });
+      const checked = sanitizeUserPatch(actor, target, req.body);
+      if (!checked.ok) return res.status(checked.status).json({ message: checked.message });
+      const partial = insertUserSchema.partial().parse(checked.patch);
+      // P0 fix (theirs, defense-in-depth on top of sanitizeUserPatch):
+      // non-privileged users may not set role/isSuperAdmin/passwordHash, and
+      // even admins cannot change their own hash via this generic endpoint.
       if (!isManagerUser(actor)) {
-        delete partial.role;
-        delete partial.isSuperAdmin;
-        delete partial.passwordHash;
-        delete partial.password;
+        delete (partial as any).role;
+        delete (partial as any).isSuperAdmin;
+        delete (partial as any).passwordHash;
+        delete (partial as any).password;
       } else if (Number(actor.id) === targetId) {
-        // Even admins cannot change their own role/hash via this generic endpoint —
-        // use the dedicated password-change and admin-management flows.
-        delete partial.passwordHash;
-        delete partial.password;
+        delete (partial as any).passwordHash;
+        delete (partial as any).password;
       }
       const user = await storage.updateUser(targetId, partial);
       // updateUser returns the full row (RETURNING *); strip password + multi-MB
@@ -14614,13 +17126,16 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
       const { jwtVerify } = await import("jose");
       let payload: any;
       try {
-        payload = await jwtVerify(tempToken, secret);
+        ({ payload } = await jwtVerify(tempToken, secret));
       } catch {
+        return res.status(401).json({ message: "Invalid or expired session" });
+      }
+      if (!isTwoFactorTokenPayload(payload)) {
         return res.status(401).json({ message: "Invalid or expired session" });
       }
       const userId = parseInt(payload.sub as string);
       const user = await storage.getUserById(userId);
-      if (!user) return res.status(401).json({ message: "User not found" });
+      if (!user || user.isActive === false) return res.status(401).json({ message: "User not found" });
       const twoFactor = await storage.getTwoFactorAuthByUserId(userId);
       if (!twoFactor?.isEnabled) return res.status(400).json({ message: "2FA is not enabled" });
       const isBackupCode = String(code).trim().length === 10;
@@ -15333,7 +17848,8 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
   });
   reg("post", "/api/teams/join"); app.post("/api/teams/join", async (req, res) => {
     try {
-      const user = await requireAuth(req, res);
+
+      if (!checkAuthRateLimit(req, res)) return;      const user = await requireAuth(req, res);
       if (!user) return;
       const inviteCode = String(req.body?.inviteCode || "").trim();
       if (!inviteCode) return res.status(400).json({ message: "Missing inviteCode" });
@@ -16232,6 +18748,9 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
       if (!user) return;
       const createSchema = insertTaskSchema.omit({ createdBy: true } as any);
       const validated: any = createSchema.parse(req.body || {});
+      const taskProgram = await resolveCreateProgram(req, res, user, validated.programSlug);
+      if (!taskProgram) return;
+      validated.programSlug = taskProgram;
       const assignedToUserId =
         typeof validated.assignedToUserId === "number" ? validated.assignedToUserId : user.id;
       const ok = await requireAssigneeInActiveTeam(req, res, user, assignedToUserId);
@@ -16257,6 +18776,7 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
       if (!canMutateTask(user, task)) return res.status(403).json({ message: "Forbidden" });
       const patchSchema = insertTaskSchema.partial().omit({ createdBy: true } as any);
       const patch: any = patchSchema.parse(req.body || {});
+      if (!guardProgramChange(res, user, task, patch)) return;
       if (typeof patch.assignedToUserId === "number") {
         const ok = await requireAssigneeInActiveTeam(req, res, user, patch.assignedToUserId);
         if (!ok) return;
@@ -16612,6 +19132,9 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
     if (!user) return null;
     const createSchema = insertTaskSchema.omit({ createdBy: true, relatedEntityType: true, relatedEntityId: true } as any);
     const validated: any = createSchema.parse(req.body || {});
+    const entityTaskProgram = await resolveCreateProgram(req, res, user, validated.programSlug);
+    if (!entityTaskProgram) return null;
+    validated.programSlug = entityTaskProgram;
     const assignedToUserId = typeof validated.assignedToUserId === "number" ? validated.assignedToUserId : user.id;
     const task = await createTask({
       ...validated,
@@ -17127,10 +19650,9 @@ reg("post", "/api/buyer-offers/:id/counter"); app.post("/api/buyer-offers/:id/co
   reg("get", "/api/users/:userId/timesheet"); app.get("/api/users/:userId/timesheet", async (req, res) => {
     try {
       // P0 fix: this endpoint had no auth — anyone could read any user's hours/pay.
-      const actor = await requireAuth(req, res);
-      if (!actor) return;
+      const actor = await requireAuth(req, res); if (!actor) return;
       const targetUserId = parseInt(req.params.userId);
-      if (!isSameUserOrAdmin(actor, targetUserId)) return res.status(403).json({ message: "Forbidden" });
+      if (!isManagerOrAdminUser(actor) && Number(actor.id) !== targetUserId) return res.status(403).json({ message: "Forbidden" });
       const { limit, offset } = parseLimitOffset(req.query);
       const entries = await storage.getTimesheetEntries(targetUserId, limit, offset);
       res.json(entries);
@@ -17141,11 +19663,10 @@ reg("post", "/api/buyer-offers/:id/counter"); app.post("/api/buyer-offers/:id/co
   reg("get", "/api/timesheet/:id"); app.get("/api/timesheet/:id", async (req, res) => {
     try {
       // P0 fix: this endpoint had no auth — anyone could read any timesheet entry.
-      const actor = await requireAuth(req, res);
-      if (!actor) return;
-      const entry = await storage.getTimesheetEntryById(parseInt(req.params.id)) as any;
+      const actor = await requireAuth(req, res); if (!actor) return;
+      const entry = await storage.getTimesheetEntryById(parseInt(req.params.id));
       if (!entry) return res.status(404).json({ message: "Entry not found" });
-      if (!isSameUserOrAdmin(actor, Number(entry.userId))) return res.status(403).json({ message: "Forbidden" });
+      if (!isManagerOrAdminUser(actor) && Number(entry.userId) !== Number(actor.id)) return res.status(403).json({ message: "Forbidden" });
       res.json(entry);
     } catch (error: any) {
       res.status(500).json({ message: error.message });
@@ -17181,7 +19702,15 @@ reg("post", "/api/buyer-offers/:id/counter"); app.post("/api/buyer-offers/:id/co
     try {
       const authCtx = await requireAuth(req, res);
       if (!authCtx) return;
-      const partial = insertTimesheetEntrySchema.partial().parse(req.body);
+      const existing = await storage.getTimesheetEntryById(parseInt(req.params.id));
+      if (!existing) return res.status(404).json({ message: "Entry not found" });
+      if (!isManagerOrAdminUser(authCtx) && Number(existing.userId) !== Number(authCtx.id)) return res.status(403).json({ message: "Forbidden" });
+      const rawPatch: any = { ...(req.body || {}) };
+      if (!isManagerOrAdminUser(authCtx)) {
+        // Payroll fields are manager-only; owners edit time details only.
+        for (const f of ["status", "payableHours", "approvedByUserId", "approvedAt", "paidAt", "userId", "hours"]) delete rawPatch[f];
+      } else { delete rawPatch.userId; }
+      const partial = insertTimesheetEntrySchema.partial().parse(rawPatch);
       const entry = await storage.updateTimesheetEntry(parseInt(req.params.id), partial);
       res.json(entry);
     } catch (error: any) {
@@ -17192,6 +19721,9 @@ reg("post", "/api/buyer-offers/:id/counter"); app.post("/api/buyer-offers/:id/co
     try {
       const authCtx = await requireAuth(req, res);
       if (!authCtx) return;
+      const existing = await storage.getTimesheetEntryById(parseInt(req.params.id));
+      if (!existing) return res.status(404).json({ message: "Entry not found" });
+      if (!isManagerOrAdminUser(authCtx) && Number(existing.userId) !== Number(authCtx.id)) return res.status(403).json({ message: "Forbidden" });
       await storage.deleteTimesheetEntry(parseInt(req.params.id));
       res.json({ message: "Entry deleted" });
     } catch (error: any) {
@@ -17390,7 +19922,15 @@ reg("post", "/api/buyer-offers/:id/counter"); app.post("/api/buyer-offers/:id/co
       const user = await requireAuth(req, res);
       if (!user) return;
       if (!isManagerUser(user)) return res.status(403).json({ message: "Forbidden" });
-      const validated = insertDealParticipantSchema.parse(req.body);
+      const validated: any = insertDealParticipantSchema.parse(req.body);
+      const split = validateSplitPct(validated.splitPct);
+      if (!split.ok) return res.status(422).json({ message: (split as any).message });
+      const existingParticipants = await storage.listDealParticipants({ sourceType: validated.sourceType, sourceId: validated.sourceId });
+      const otherPcts = (existingParticipants || [])
+        .filter((row: any) => !(Number(row.userId) === Number(validated.userId) && String(row.role) === String(validated.role)))
+        .map((row: any) => parseMoneyAmount(row.splitPct));
+      if (!splitsWithinGross([...otherPcts, split.value]))
+        return res.status(422).json({ message: "Participant splits on one deal cannot total more than 100% of the payout" });
       const row = await storage.upsertDealParticipant(validated);
       res.status(201).json(row);
     } catch (error: any) {
@@ -17429,6 +19969,9 @@ reg("post", "/api/buyer-offers/:id/counter"); app.post("/api/buyer-offers/:id/co
       if (!user) return;
       if (!isManagerUser(user)) return res.status(403).json({ message: "Forbidden" });
       const id = parseInt(req.params.id);
+      const entry = await storage.getCommissionLedgerEntryById(id);
+      const decision = decideCommissionTransition({ actorId: user.id, entry, action: "approve" });
+      if (!decision.ok) return res.status(decision.status).json({ code: decision.code, message: decision.message });
       const updated = await storage.updateCommissionLedgerEntry(id, { status: "approved", approvedByUserId: user.id, approvedAt: new Date() } as any);
       await storage.createApprovalEvent({ entityType: "commission_ledger_entry", entityId: id, action: "approved", byUserId: user.id } as any);
       res.json(updated);
@@ -17442,6 +19985,9 @@ reg("post", "/api/buyer-offers/:id/counter"); app.post("/api/buyer-offers/:id/co
       if (!user) return;
       if (!isManagerUser(user)) return res.status(403).json({ message: "Forbidden" });
       const id = parseInt(req.params.id);
+      const entry = await storage.getCommissionLedgerEntryById(id);
+      const decision = decideCommissionTransition({ actorId: user.id, entry, action: "dispute" });
+      if (!decision.ok) return res.status(decision.status).json({ code: decision.code, message: decision.message });
       const { reason } = req.body || {};
       const updated = await storage.updateCommissionLedgerEntry(id, { status: "disputed", disputedReason: typeof reason === "string" ? reason : null } as any);
       await storage.createApprovalEvent({ entityType: "commission_ledger_entry", entityId: id, action: "disputed", byUserId: user.id, notes: typeof reason === "string" ? reason : null } as any);
@@ -17456,6 +20002,9 @@ reg("post", "/api/buyer-offers/:id/counter"); app.post("/api/buyer-offers/:id/co
       if (!user) return;
       if (!isManagerUser(user)) return res.status(403).json({ message: "Forbidden" });
       const id = parseInt(req.params.id);
+      const entry = await storage.getCommissionLedgerEntryById(id);
+      const decision = decideCommissionTransition({ actorId: user.id, entry, action: "mark-paid" });
+      if (!decision.ok) return res.status(decision.status).json({ code: decision.code, message: decision.message });
       const updated = await storage.updateCommissionLedgerEntry(id, { status: "paid", paidAt: new Date() } as any);
       await storage.createApprovalEvent({ entityType: "commission_ledger_entry", entityId: id, action: "paid", byUserId: user.id } as any);
       res.json(updated);
@@ -17863,6 +20412,15 @@ reg("post", "/api/buyer-offers/:id/counter"); app.post("/api/buyer-offers/:id/co
       // A list UI that never paginates must not silently cap: only apply the
       // server default when the caller explicitly passes ?limit=.
       const scope = await resolveProgramScope(req, res, user); if (!scope) return;
+      // Phase C cutover: flag on = Partners page reads universal partners
+      // (legacy buyer shape, config labels in UI); flag off = legacy buyers.
+      if (universalPartnersEnabled(process.env)) {
+        const partners = await listPartners(scope.garden ? null : scope.program, scope.garden, 2000, 0);
+        const shaped = (partners as any[]).map((partner: any) => partnerToLegacyBuyerShape(partner));
+        return res.json(req.query?.limit
+          ? shaped.slice(parseLimitOffset(req.query).offset, parseLimitOffset(req.query).offset + parseLimitOffset(req.query).limit)
+          : shaped);
+      }
       const buyers = await storage.getBuyers(
         scope.program && !scope.garden ? undefined : (req.query?.limit ? parseLimitOffset(req.query).limit : undefined),
         scope.program && !scope.garden ? 0 : (req.query?.offset ? parseLimitOffset(req.query).offset : 0),
@@ -17892,8 +20450,25 @@ reg("post", "/api/buyer-offers/:id/counter"); app.post("/api/buyer-offers/:id/co
     try {
       const user = await requireAuth(req, res);
       if (!user) return;
-      const validated = insertBuyerSchema.parse({ ...req.body, userId: user.id });
-      const buyer = await storage.createBuyer(validated);
+      const validated: any = insertBuyerSchema.parse({ ...req.body, userId: user.id });
+      const buyerProgram = await resolveCreateProgram(req, res, user, validated.programSlug);
+      if (!buyerProgram) return;
+      validated.programSlug = buyerProgram;
+      const buyerKey = buyerIdentityKey(validated);
+      const existingBuyer: any = await db.execute(sql`SELECT * FROM buyers WHERE dedupe_key = ${buyerKey} LIMIT 1`).catch(() => ({ rows: [] }));
+      if ((existingBuyer.rows || []).length) {
+        return res.status(200).json({ ...existingBuyer.rows[0], duplicate: true,
+          message: "This buyer already exists — opened the existing record. No duplicate created." });
+      }
+      let buyer: any;
+      try {
+        buyer = await storage.createBuyer(validated);
+      } catch (e: any) {
+        if (!isUniqueViolation(e)) throw e;
+        const raced: any = await db.execute(sql`SELECT * FROM buyers WHERE dedupe_key = ${buyerKey} LIMIT 1`);
+        return res.status(200).json({ ...(raced.rows || [])[0], duplicate: true,
+          message: "This buyer already exists — opened the existing record. No duplicate created." });
+      }
       // Hard invariant (audit C2): a create that does not return the persisted row
       // is a failure. Never report success without a real database record.
       if (!buyer || (buyer as any).id == null) {
@@ -18115,10 +20690,13 @@ reg("post", "/api/buyer-offers/:id/counter"); app.post("/api/buyer-offers/:id/co
       } AND ${
         toOk ? sql`p.created_at < ${toOk}` : sql`TRUE`
       }`;
-      const dealWhere = sql`WHERE ${
-        fromOk ? sql`da.created_at >= ${fromOk}` : sql`TRUE`
+      // Revenue counts paid only (P0 slice 3): closed + payout received +
+      // positive payout amount, dated by closing/payout, not row creation.
+      const dealWhere = sql`WHERE da.status = 'closed' AND da.payout_received = TRUE
+        AND COALESCE(da.payout_amount, '0')::numeric > 0 AND ${
+        fromOk ? sql`COALESCE(da.closing_date, da.created_at) >= ${fromOk}` : sql`TRUE`
       } AND ${
-        toOk ? sql`da.created_at < ${toOk}` : sql`TRUE`
+        toOk ? sql`COALESCE(da.closing_date, da.created_at) < ${toOk}` : sql`TRUE`
       }`;
       const leadsRows: any = await db.execute(sql`
         SELECT

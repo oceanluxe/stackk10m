@@ -8,6 +8,35 @@ import { db } from "../../db.js";
 import {
   planOpportunityAssetBackfill, type AssetRecord, type OpportunityRecord,
 } from "../../../shared/opportunity-asset.js";
+import { normalizeStreet } from "../intake/dedupe.js";
+
+/** Universal identity: normalized title/label within program. Address-like
+ * titles get street normalization ("123 Main St" == "123 Main Street"). */
+export function normalizeUniversalTitle(raw: unknown): string {
+  const s = String(raw || "").trim();
+  if (/^\d/.test(s)) return normalizeStreet(s.split(",")[0]);
+  return s.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+}
+export async function findUniversalOpportunityDuplicate(programSlug: string, title: string, leadId?: number | null) {
+  const key = normalizeUniversalTitle(title);
+  if (!key) return null;
+  const res: any = await db.execute(sql`
+    SELECT ${OPP_COLS} FROM opportunities
+    WHERE program_slug = ${programSlug || "wholesaling"}
+      AND (${leadId ? sql`lead_id = ${leadId}` : sql`false`} OR lower(title) LIKE ${"%" + key.split(" ").slice(0, 3).join("%") + "%"})
+    ORDER BY id ASC LIMIT 50`).catch(() => ({ rows: [] }));
+  return rows(res).find((r: any) =>
+    (leadId && Number(r.leadId) === Number(leadId)) || normalizeUniversalTitle(r.title) === key) || null;
+}
+export async function findAssetDuplicate(programSlug: string, type: string, label: string) {
+  const key = normalizeUniversalTitle(label);
+  if (!key) return null;
+  const res: any = await db.execute(sql`
+    SELECT ${ASSET_COLS} FROM assets
+    WHERE program_slug = ${programSlug || "wholesaling"} AND type = ${type || "generic"}
+    ORDER BY id ASC LIMIT 200`).catch(() => ({ rows: [] }));
+  return rows(res).find((r: any) => normalizeUniversalTitle(r.label) === key) || null;
+}
 
 const rows = (res: any): any[] => res?.rows || [];
 const OPP_COLS = sql`id, legacy_property_id AS "legacyPropertyId", program_slug AS "programSlug",
@@ -54,10 +83,22 @@ export async function createUniversalOpportunity(v: Partial<OpportunityRecord>, 
   if (assetId && opportunity) await linkOpportunityAsset(opportunity.id, assetId);
   return opportunity;
 }
+// P0 slice 4: partial PATCH merge — absent fields keep current values; JSON
+// bags merge by key so editing one custom/financial field keeps the rest.
+export function mergeOpportunityPatch(current: any, v: Partial<OpportunityRecord>) {
+  return { ...current, ...v,
+    customFields: v.customFields ? { ...(current.customFields || {}), ...v.customFields } : current.customFields,
+    financials: v.financials ? { ...(current.financials || {}), ...v.financials } : current.financials };
+}
+export function mergeAssetPatch(current: any, v: Partial<AssetRecord>) {
+  return { ...current, ...v,
+    attributes: v.attributes ? { ...(current.attributes || {}), ...v.attributes } : current.attributes,
+    customFields: v.customFields ? { ...(current.customFields || {}), ...v.customFields } : current.customFields };
+}
 export async function updateUniversalOpportunity(id: number, v: Partial<OpportunityRecord>) {
   const current = await getUniversalOpportunity(id);
   if (!current) return null;
-  const merged = { ...current.opportunity, ...v };
+  const merged = mergeOpportunityPatch(current.opportunity, v);
   const res: any = await db.execute(sql`
     UPDATE opportunities SET program_slug=${merged.programSlug}, title=${merged.title},
       stage=${merged.stage}, status=${merged.status}, lead_id=${merged.leadId ?? null},
@@ -76,6 +117,10 @@ export async function listAssets(program: string | null, garden: boolean, limit 
     ORDER BY id LIMIT ${limit} OFFSET ${offset}`);
   return rows(res);
 }
+export async function getAsset(id: number) {
+  const res: any = await db.execute(sql`SELECT ${ASSET_COLS} FROM assets WHERE id = ${id} LIMIT 1`);
+  return rows(res)[0] || null;
+}
 export async function createAsset(v: Partial<AssetRecord>) {
   const res: any = await db.execute(sql`
     INSERT INTO assets (legacy_property_id, program_slug, type, label, attributes, custom_fields)
@@ -89,7 +134,7 @@ export async function updateAsset(id: number, v: Partial<AssetRecord>) {
   const found: any = await db.execute(sql`SELECT ${ASSET_COLS} FROM assets WHERE id = ${id} LIMIT 1`);
   const current = rows(found)[0];
   if (!current) return null;
-  const merged = { ...current, ...v };
+  const merged = mergeAssetPatch(current, v);
   const res: any = await db.execute(sql`
     UPDATE assets SET program_slug=${merged.programSlug}, type=${merged.type}, label=${merged.label},
       attributes=${JSON.stringify(merged.attributes || {})}::jsonb,

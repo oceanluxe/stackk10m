@@ -692,7 +692,8 @@ await pool.query(`
     startContractExpirySweeper(Number(process.env.EXPIRY_SWEEP_INTERVAL_MS || "600000"));
   }
 
-  app.get("/api/metrics", async (_req, res) => {
+  app.get("/api/metrics", async (req, res) => {
+    if (!(req as any).session?.userId) return res.status(401).json({ message: "Unauthorized" });
     const text = await metricsText();
     res.setHeader("Content-Type", "text/plain");
     res.send(text);

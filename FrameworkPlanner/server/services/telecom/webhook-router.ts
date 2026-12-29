@@ -7,6 +7,7 @@ import { createTask } from "../tasks/task-service.js";
 import { emitTelephonyEventToAll } from "../../telephony/ws.js";
 import { handleWebhookEvent as handleSessionCallEvent, handleAiSessionEvent as handleSessionAiEvent, handleInsightResultEvent } from "./call-sessions.js";
 import { getRvmAudioUrl } from "../rvm/provider.js";
+import { applyPhoneOptIn, applyPhoneOptOut, detectOptInKeyword, detectOptOutKeyword } from "../../outreach-safety.js";
 
 /**
  * Post a notification to Discord via webhook URL from env.
@@ -973,27 +974,36 @@ async function handleMessageEvent(event: any) {
       notifyDiscord(`💬 **Inbound SMS** from ${maskNumber(String(from || "unknown"))}: ${String(body || "(no content)").slice(0, 200)}`);
     }
 
-    // STOP/START keyword handling: inbound opt-out keywords flip the buyer's DNC flag.
-    if (direction === "inbound" && buyerId) {
-      const keyword = String(body || "").trim().toUpperCase();
-      const optOuts = ["STOP", "END", "CANCEL", "UNSUBSCRIBE", "QUIT"];
-      const optIns = ["START", "UNSTOP"];
-      if (optOuts.includes(keyword) || optIns.includes(keyword)) {
-        const optingOut = optOuts.includes(keyword);
+    // STOP/START handling (P0 slice 5): an opt-out suppresses the PHONE
+    // across all programs/leads/contacts/buyers via the suppression
+    // registry — not just a matched buyer row — and stops active campaign
+    // enrollments. Robust keyword matching ("STOP please", "please stop
+    // texting me"), not exact whole-message only. START clears only an
+    // SMS-keyword suppression, never a manual DNC.
+    if (direction === "inbound") {
+      const optOutKeyword = detectOptOutKeyword(body);
+      const optInKeyword = optOutKeyword ? null : detectOptInKeyword(body);
+      if (optOutKeyword || optInKeyword) {
+        const optingOut = Boolean(optOutKeyword);
+        const keyword = String(optOutKeyword || optInKeyword);
         try {
-          await storage.setBuyerDnc(buyerId, optingOut);
+          const result = optingOut
+            ? await applyPhoneOptOut(String(from), keyword)
+            : await applyPhoneOptIn(String(from));
           await pool.query(
             `INSERT INTO global_activity_logs (user_id, action, description, metadata, created_at)
              VALUES ($1, $2, $3, $4, NOW())`,
             [
               0,
               optingOut ? "sms_opt_out" : "sms_opt_in",
-              `Buyer ${buyerId} ${optingOut ? "opted out" : "opted back in"} via SMS keyword "${keyword}"`,
-              JSON.stringify({ buyerId, keyword, from, to, messageId }),
+              optingOut
+                ? `Phone ${from} opted out via SMS keyword "${keyword}" (suppressed across all programs)`
+                : `Phone ${from} opted back in via SMS keyword "${keyword}"`,
+              JSON.stringify({ buyerId: buyerId || undefined, leadId: effectiveLeadId || undefined, keyword, from, to, messageId, result }),
             ],
           );
         } catch (e) {
-          console.error("Failed to apply buyer SMS opt-out/opt-in:", e);
+          console.error("Failed to apply SMS opt-out/opt-in suppression:", e);
         }
       }
     }

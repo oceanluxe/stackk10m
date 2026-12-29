@@ -1,5 +1,9 @@
 import { db } from "../db.js";
 import { sql } from "drizzle-orm";
+import { storage } from "../storage.js";
+import { appendEnvelopeAudit } from "../services/esign/core.js";
+import { dispatchEsignWebhook } from "../services/esign/webhooks.js";
+import { sendContractNoticeEmail } from "../services/contracts/email.js";
 
 /**
  * Contract expiry automation.
@@ -62,13 +66,21 @@ export async function runContractExpirySweep(): Promise<SweepStats> {
         `);
         if (upd.rows.length === 0) continue; // raced or already swept
 
-        await db.execute(sql`
-          INSERT INTO contract_events (contract_id, actor_type, event_type, payload_json)
-          VALUES (${id}, 'system', 'expired', ${JSON.stringify({
+        await storage.createContractEvent({
+          contractId: id, actorType: "system", eventType: "expired",
+          payloadJson: JSON.stringify({
             expiresAt: row.expires_at,
             reason: "auto_flagged_by_expiry_sweeper",
-          })})
-        `);
+          }),
+        } as any);
+        const expiredContract: any = await storage.getContractById(id).catch(() => null);
+        if (expiredContract) {
+          await dispatchEsignWebhook(storage, {
+            ownerUserId: expiredContract.ownerUserId, event: "esign.expired",
+            kind: "contract", recordId: id,
+            title: expiredContract.title || null, status: "expired",
+          });
+        }
 
         const oppId = row.opportunity_id ? Number(row.opportunity_id) : 0;
         if (oppId > 0) {
@@ -106,17 +118,46 @@ export async function runContractExpirySweep(): Promise<SweepStats> {
           0,
           Math.ceil((new Date(row.expires_at).getTime() - now.getTime()) / (24 * 60 * 60 * 1000)),
         );
-        await db.execute(sql`
-          INSERT INTO contract_events (contract_id, actor_type, event_type, payload_json)
-          VALUES (${id}, 'system', 'expiry_warning', ${JSON.stringify({
-            expiresAt: row.expires_at,
-            daysLeft,
-            warnDays: WARN_DAYS,
-          })})
-        `);
+        await storage.createContractEvent({
+          contractId: id, actorType: "system", eventType: "expiry_warning",
+          payloadJson: JSON.stringify({
+            expiresAt: row.expires_at, daysLeft, warnDays: WARN_DAYS,
+          }),
+        } as any);
         stats.warned++;
       } catch (e) {
         console.error(`[ContractExpirySweeper] Failed to warn on contract ${id}:`, e);
+      }
+    }
+    // ---- 3. Envelopes (Store B): lapse + notify + webhook ----------------
+    const lapsedEnvelopes = await storage.getContractEnvelopesForLifecycle(SWEEP_LIMIT);
+    for (const env of lapsedEnvelopes as any[]) {
+      if (!env.expiresAt || new Date(env.expiresAt).getTime() >= now.getTime()) continue;
+      try {
+        await storage.updateContractEnvelope(env.id, {
+          status: "expired",
+          auditJson: appendEnvelopeAudit(env, {
+            event: "expired", actor: "system", expiresAt: new Date(env.expiresAt).toISOString(),
+          }),
+        } as any);
+        stats.autoFlagged++;
+        const doc: any = await storage.getContractDocumentById(env.documentId).catch(() => null);
+        const owner: any = env.ownerUserId
+          ? await storage.getUserByIdWithoutProfilePicture(env.ownerUserId).catch(() => null) : null;
+        if (owner?.email) {
+          await sendContractNoticeEmail({
+            to: owner.email, recipientName: owner.name || owner.fullName || "",
+            contractTitle: String(doc?.title || "Document"),
+            summary: `The signing request to ${env.signerName || env.signerEmail} expired unsigned. You can correct and re-send it.`,
+          }).catch(() => {});
+        }
+        await dispatchEsignWebhook(storage, {
+          ownerUserId: env.ownerUserId, event: "esign.expired", kind: "envelope",
+          recordId: env.id, title: doc?.title || null, status: "expired",
+          actorEmail: env.signerEmail,
+        });
+      } catch (e) {
+        console.error(`[ContractExpirySweeper] Failed to expire envelope ${env.id}:`, e);
       }
     }
   } catch (e) {

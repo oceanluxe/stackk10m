@@ -19,10 +19,10 @@ describe("CRM import/export helpers", () => {
       zipCode: "33602",
       ownerName: "  Jane   Smith ",
     });
-    expect(key).toBe("123 main st|tampa|fl|33602|jane smith");
+    expect(key).toBe("v2:wholesaling:addr:123 main street|tampa|fl|33602");
   });
 
-  it("computes stable opportunity dedupe keys (includes apn)", () => {
+  it("computes stable opportunity dedupe keys (address identity, apn is a match signal)", () => {
     const key = computeOpportunityDedupeKey({
       apn: "  01-23-45-678  ",
       address: "123 Main St",
@@ -30,15 +30,15 @@ describe("CRM import/export helpers", () => {
       state: "FL",
       zipCode: "33602",
     });
-    expect(key).toBe("01-23-45-678|123 main st|tampa|fl|33602");
+    expect(key).toBe("v2:wholesaling:addr:123 main street|tampa|fl|33602");
   });
 
   it("computes stable contact and buyer dedupe keys", () => {
     expect(computeContactDedupeKey({ name: " Jane  Smith ", email: "Jane@Example.com", phone: " 555-1234 " })).toBe(
-      "jane@example.com|555-1234|jane smith",
+      "v2:contact:email:jane@example.com",
     );
-    expect(computeBuyerDedupeKey({ name: " ACME Capital ", company: " ACME ", email: null, phone: "(555) 999-0000" })).toBe(
-      "|(555) 999-0000|acme capital|acme",
+    expect(computeBuyerDedupeKey({ name: " ACME Capital ", company: " ACME ", email: null, phone: "(407) 555-0000" })).toBe(
+      "v2:buyer:phone:4075550000",
     );
   });
 

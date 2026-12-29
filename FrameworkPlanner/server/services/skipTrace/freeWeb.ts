@@ -1,5 +1,6 @@
 import type { SkipTraceInput, SkipTraceOutput, SkipTraceProvider, SkipTraceProviderEvidence } from "./provider.js";
 import type { PublicResearchInput, PublicResearchOutput, PublicResearchRunner } from "./publicResearch/runner.js";
+import { nameVariants, rankContactCandidates, type ContactCandidate, type RankedContacts } from "./matching.js";
 
 /**
  * Free "agentic researcher" skip trace — no API keys, no per-lookup cost.
@@ -233,12 +234,25 @@ export function buildSearchQueries(input: SkipTraceInput): string[] {
   const street = String(input.address || "").replace(/\s+/g, " ").trim();
   const region = [input.city, input.state].filter(Boolean).join(" ").trim();
   const fullAddr = [street, region, input.zipCode].filter(Boolean).join(", ");
-  return [
+  // Name variants (county order "BANKS EDDIE L", nicknames) + mailing
+  // address for absentee owners: the two cheapest hit-rate wins available
+  // without paid data. Capped so query volume stays polite.
+  const variants = nameVariants(name).filter((v) => v.toLowerCase() !== name.toLowerCase());
+  const mailingStreet = String(input.mailingAddress || "").replace(/\s+/g, " ").trim();
+  const mailingRegion = [input.mailingCity, input.mailingState].filter(Boolean).join(" ").trim();
+  const queries = [
     `"${name}" "${street}" ${input.state}`.trim(),
     `"${name}" contact ${region}`.trim(),
     `"${fullAddr}" owner`.trim(),
     `"${name}" phone OR email ${region}`.trim(),
-  ].filter((q) => q.replace(/["]/g, "").trim().length > 4);
+    ...(variants[0] ? [`"${variants[0]}" "${street}" ${input.state}`.trim()] : []),
+    ...(variants[1] ? [`"${variants[1]}" contact ${region}`.trim()] : []),
+    ...(mailingStreet && normalizeAddressKey(mailingStreet) !== normalizeAddressKey(street)
+      ? [`"${name}" "${mailingStreet}" ${input.mailingState || ""}`.trim(),
+         `"${name}" contact ${mailingRegion}`.trim()]
+      : []),
+  ];
+  return [...new Set(queries)].filter((q) => q.replace(/["]/g, "").trim().length > 4).slice(0, 8);
 }
 
 export function isScrapableUrl(url: string): boolean {
@@ -286,6 +300,8 @@ export type FreeWebResearchResult = {
   emails: string[];
   evidence: SkipTraceProviderEvidence[];
   meta: Record<string, unknown>;
+  /** Candidates scored/ranked by own-code matching (matching.ts). */
+  ranked: RankedContacts;
 };
 
 async function searchDuckDuckGo(query: string): Promise<WebHit[]> {
@@ -360,6 +376,7 @@ export async function runFreeWebResearch(input: SkipTraceInput): Promise<FreeWeb
   const phones = new Set<string>();
   const emails = new Set<string>();
   const evidence: SkipTraceProviderEvidence[] = [];
+  const candidates: ContactCandidate[] = [];
 
   // 1) Free address validation + county/tract context (never gates the result)
   const census = await fetchCensusEvidence(input);
@@ -399,6 +416,12 @@ export async function runFreeWebResearch(input: SkipTraceInput): Promise<FreeWeb
     const mention = isOwnerMention(pageText, input.ownerName, input.address);
     const pagePhones = mention ? extractPhones(pageText) : [];
     const pageEmails = mention ? extractEmails(pageText) : [];
+    // Score candidates with their source anchor: a number on a page that
+    // names the owner + address outranks one on a surname-only page.
+    const anchorName = mention ? input.ownerName : null;
+    const anchorAddr = mention ? input.address : null;
+    for (const p of pagePhones) candidates.push({ kind: "phone", value: p, sources: [{ sourceType: "web_research", sourceUrl: hit.url, nameOnSource: anchorName, addressOnSource: anchorAddr, seenAt: new Date().toISOString() }] });
+    for (const e of pageEmails) candidates.push({ kind: "email", value: e, sources: [{ sourceType: "web_research", sourceUrl: hit.url, nameOnSource: anchorName, addressOnSource: anchorAddr, seenAt: new Date().toISOString() }] });
     let added = false;
     for (const p of pagePhones) {
       if (phones.size >= 10) break;
@@ -429,6 +452,22 @@ export async function runFreeWebResearch(input: SkipTraceInput): Promise<FreeWeb
     if (added) continue;
   }
 
+  // 3b) Snippet extraction: search snippets often carry the phone/email
+  // even when the page itself is login-walled or unfetchable. Same anchor
+  // rule as pages — snippet+title must mention the owner/address.
+  for (const hit of hits) {
+    const snippetText = `${hit.title} ${hit.snippet || ""}`;
+    if (!isOwnerMention(snippetText, input.ownerName, input.address)) continue;
+    for (const p of extractPhones(snippetText)) {
+      candidates.push({ kind: "phone", value: p, sources: [{ sourceType: "web_snippet", sourceUrl: hit.url, nameOnSource: input.ownerName, addressOnSource: input.address, seenAt: new Date().toISOString() }] });
+      if (phones.size < 10) phones.add(p);
+    }
+    for (const e of extractEmails(snippetText)) {
+      candidates.push({ kind: "email", value: e, sources: [{ sourceType: "web_snippet", sourceUrl: hit.url, nameOnSource: input.ownerName, addressOnSource: input.address, seenAt: new Date().toISOString() }] });
+      if (emails.size < 10) emails.add(e);
+    }
+  }
+
   // 4) Always record the searches consulted, even on a miss (auditable no-hit)
   if (hits.length) {
     evidence.push({
@@ -445,11 +484,16 @@ export async function runFreeWebResearch(input: SkipTraceInput): Promise<FreeWeb
     });
   }
 
+  const ranked = rankContactCandidates(candidates, {
+    ownerName: input.ownerName, address: input.address, state: input.state,
+  });
   const status: FreeWebResearchResult["status"] = phones.size || emails.size ? "success" : "fail";
   const result: FreeWebResearchResult = {
     status,
-    phones: [...phones].slice(0, 10),
-    emails: [...emails].slice(0, 10),
+    // Best-first order (confidence-ranked), not first-found order.
+    phones: ranked.phones.filter((p) => p.valid).map((p) => p.value).slice(0, 10),
+    emails: ranked.emails.filter((e) => e.valid).map((e) => e.value).slice(0, 10),
+    ranked,
     evidence: evidence.slice(0, 15),
     meta: {
       provider: "free-web",
@@ -460,6 +504,13 @@ export async function runFreeWebResearch(input: SkipTraceInput): Promise<FreeWeb
       resultCount: hits.length,
       pagesFetched,
       durationMs: Date.now() - startedAt,
+      contactScores: {
+        phones: ranked.phones.map((p) => ({ value: p.value, confidence: p.confidence, grade: p.grade, reasons: p.reasons, warnings: p.warnings })),
+        emails: ranked.emails.map((e) => ({ value: e.value, confidence: e.confidence, grade: e.grade, reasons: e.reasons, warnings: e.warnings })),
+        bestPhone: ranked.bestPhone?.value ?? null,
+        bestEmail: ranked.bestEmail?.value ?? null,
+      },
+      accuracyReport: ranked.report,
     },
   };
 

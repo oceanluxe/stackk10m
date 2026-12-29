@@ -14,6 +14,7 @@ import { useToast } from "@/hooks/use-toast";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { useLocation, useSearch } from "wouter";
 import { apiRequest } from "@/lib/queryClient";
+import { getActiveProgram } from "@/lib/activeProgram";
 import { FileText, Plus, Send, Save, Eye, ChevronRight, ChevronLeft, CheckCircle, AlertCircle, Users, FileSignature } from "lucide-react";
 
 const STEPS = ["Template", "Records", "Review", "Signers", "Send"] as const;
@@ -44,9 +45,10 @@ export default function ContractWizard() {
     contractType: "",
   });
 
-  const [signers, setSigners] = useState<Array<{ name: string; email: string; role: string; signingOrder: number }>>([
-    { name: "", email: "", role: "signer", signingOrder: 0 },
+  const [signers, setSigners] = useState<Array<{ name: string; email: string; role: string; signingOrder: number; accessCode?: string }>>([
+    { name: "", email: "", role: "signer", signingOrder: 0, accessCode: "" },
   ]);
+  const [signingMode, setSigningMode] = useState("parallel");
 
   const { data: templates = [] } = useQuery<any[]>({ queryKey: ["/api/contract-templates"] });
   const { data: properties = [] } = useQuery<any[]>({ queryKey: ["/api/properties"] });
@@ -140,7 +142,7 @@ export default function ContractWizard() {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         credentials: "include",
-        body: JSON.stringify(data),
+        body: JSON.stringify({ ...data, programSlug: data?.programSlug || (getActiveProgram() === "all" ? undefined : getActiveProgram()) }),
       });
       if (!res.ok) {
         const text = await res.text().catch(() => "");
@@ -198,10 +200,14 @@ export default function ContractWizard() {
       const res = await fetch(`/api/contracts/${id}/send`, {
         method: "POST",
         credentials: "include",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ signingMode }),
       });
       if (!res.ok) {
         const text = await res.text().catch(() => "");
-        throw new Error(text || `Failed to send (${res.status})`);
+        let msg = text;
+        try { msg = JSON.parse(text)?.message || text; } catch {}
+        throw new Error(msg || `Failed to send (${res.status})`);
       }
       return res.json();
     },
@@ -352,12 +358,32 @@ export default function ContractWizard() {
 
   const handleSend = async () => {
     if (!contractId) return;
-    await handleValidate();
-    if (validationErrors.length === 0) {
+    try {
+      // Use the mutation result directly — validationErrors state is stale
+      // in this closure and previously let invalid contracts send anyway.
+      const validation = await validateMutation.mutateAsync(contractId);
+      setValidationErrors(validation.errors || []);
+      if (!validation.valid) {
+        toast({ title: "Validation issues found", description: (validation.errors || []).join("; "), variant: "destructive" });
+        return;
+      }
+      // A generated document is required before signers can sign anything.
+      await generateDocumentMutation.mutateAsync(contractId);
       const result = await sendMutation.mutateAsync(contractId);
-      toast({ title: "Contract sent for signature" });
+      const failed = (result?.signerResults || []).filter((r: any) => !r.emailSent);
+      if (failed.length > 0) {
+        toast({
+          title: "Contract sent, but some emails failed",
+          description: failed.map((r: any) => `${r.email || `signer ${r.signerId}`}: ${r.emailError || "delivery failed"}`).join("; "),
+          variant: "destructive",
+        });
+      } else {
+        toast({ title: "Contract sent for signature" });
+      }
       setContractId(result.id);
       setStep("Template");
+    } catch (e: any) {
+      toast({ title: e?.message || "Failed to send", variant: "destructive" });
     }
   };
 
@@ -562,6 +588,9 @@ export default function ContractWizard() {
                       <SelectItem value="buyer">Buyer</SelectItem>
                       <SelectItem value="witness">Witness</SelectItem>
                       <SelectItem value="signer">Signer</SelectItem>
+                      <SelectItem value="approver">Approver</SelectItem>
+                      <SelectItem value="cc">CC (copy)</SelectItem>
+                      <SelectItem value="viewer">Viewer</SelectItem>
                     </SelectContent>
                   </Select>
                 </div>
@@ -570,6 +599,12 @@ export default function ContractWizard() {
                   <Input type="number" value={signer.signingOrder} onChange={(e) => {
                     const next = [...signers]; next[idx] = { ...next[idx], signingOrder: parseInt(e.target.value) || 0 }; setSigners(next);
                   }} />
+                </div>
+                <div className="col-span-12 space-y-1">
+                  <Label className="text-xs">Access code (optional — share it separately, never by email)</Label>
+                  <Input value={signer.accessCode || ""} onChange={(e) => {
+                    const next = [...signers]; next[idx] = { ...next[idx], accessCode: e.target.value }; setSigners(next);
+                  }} placeholder="e.g. last 4 of phone" />
                 </div>
               </div>
             ))}
@@ -590,6 +625,16 @@ export default function ContractWizard() {
             <div className="space-y-2">
               <Label>Template</Label>
               <div className="text-sm font-medium">{selectedTemplate?.name || "—"}</div>
+            </div>
+            <div className="space-y-2">
+              <Label>Signing order</Label>
+              <Select value={signingMode} onValueChange={setSigningMode}>
+                <SelectTrigger><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="parallel">Parallel — everyone at once</SelectItem>
+                  <SelectItem value="serial">Serial — in order, one group at a time</SelectItem>
+                </SelectContent>
+              </Select>
             </div>
             <div className="space-y-2">
               <Label>Signers ({signers.filter((s) => s.name.trim()).length})</Label>

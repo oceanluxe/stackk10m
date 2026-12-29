@@ -25,6 +25,7 @@ vi.mock('../server/services/telecom/ai-config.js', () => ({ getAiAssistantConfig
 vi.mock('../server/telephony/ws.js', () => ({ emitTelephonyEventToAll: m.ws.emitTelephonyEventToAll }));
 
 import * as cs from '../server/services/telecom/call-sessions';
+import { __setOutreachClockForTests, __setSuppressionQueryForTests } from '../server/outreach-safety';
 
 // ── Session state helpers ─────────────────────────────────────────────────
 let sess: any;
@@ -77,6 +78,9 @@ function wireSessionMocks(initial: any) {
 }
 
 beforeEach(() => {
+  // P0 slice 5: suppression registry empty; clock inside 8am-9pm ET.
+  __setSuppressionQueryForTests(async () => ({ rows: [], rowCount: 0 }));
+  __setOutreachClockForTests(() => new Date('2026-12-27T20:00:00Z'));
   vi.clearAllMocks();
   m.telnyx.dial.mockImplementation(async (input: any) => {
     return {
@@ -87,7 +91,7 @@ beforeEach(() => {
   m.telnyx.bridge.mockResolvedValue(undefined);
   m.telnyx.hangup.mockResolvedValue(undefined);
   m.telnyx.startAiAssistant.mockResolvedValue(undefined);
-  m.storage.getLeadById.mockResolvedValue({ id: 1, ownerPhone: '+15550001111', doNotCall: false });
+  m.storage.getLeadById.mockResolvedValue({ id: 1, ownerPhone: '+15550001111', doNotCall: false, state: 'FL' });
   m.storage.getAgentPhoneSetting.mockResolvedValue({ phoneE164: '+15550002222', defaultCallMode: 'human_first', verified: false });
   m.aiConfig.getAiAssistantConfig.mockResolvedValue({ enabled: true, assistantId: 'ast-1', source: 'db', featureSource: 'db' });
   m.createTask.mockResolvedValue({ id: 99 });

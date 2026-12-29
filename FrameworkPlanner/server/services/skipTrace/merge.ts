@@ -1,4 +1,5 @@
 import type { Lead, Property, SkipTraceEvidence, SkipTraceResult, LeadScoreSnapshot } from "../../shared-schema.js";
+import { normalizePhone, normalizeEmail } from "./matching.js";
 
 function parseJsonArrayText(v: unknown): string[] {
   if (!v) return [];
@@ -12,13 +13,27 @@ function parseJsonArrayText(v: unknown): string[] {
   }
 }
 
-function uniq(values: string[]) {
+// Dedupe on the normalized destination, so "(407) 555-0142", "4075550142"
+// and "+14075550142" are one contact, not three.
+function uniqPhones(values: string[]) {
   const out: string[] = [];
   const seen = new Set<string>();
   for (const v of values.map((s) => String(s || "").trim()).filter(Boolean)) {
-    if (seen.has(v)) continue;
-    seen.add(v);
-    out.push(v);
+    const key = normalizePhone(v) ?? v;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(normalizePhone(v) ?? v);
+  }
+  return out;
+}
+function uniqEmails(values: string[]) {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const v of values.map((s) => String(s || "").trim()).filter(Boolean)) {
+    const key = normalizeEmail(v) ?? v.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(key);
   }
   return out;
 }
@@ -29,6 +44,9 @@ export type MergedSkipTraceResult = {
   ownerName: string | null;
   address: { address: string | null; city: string | null; state: string | null; zipCode: string | null };
   contacts: { phones: string[]; emails: string[] };
+  /** Confidence-scored candidates from the provider result, when present.
+   *  Confidence is a heuristic rank, not verified accuracy. */
+  contactScores: Record<string, unknown> | null;
   provider: { providerName: string | null; status: string | null } | null;
   scoreSnapshot: LeadScoreSnapshot | null;
   evidenceCount: number;
@@ -65,8 +83,13 @@ export function mergeSkipTraceResult(input: {
   const providerPhones = input.providerResult ? parseJsonArrayText((input.providerResult as any).phonesJson) : [];
   const providerEmails = input.providerResult ? parseJsonArrayText((input.providerResult as any).emailsJson) : [];
 
-  const phones = uniq([...leadPhones, ...providerPhones]);
-  const emails = uniq([...leadEmails, ...providerEmails]);
+  const phones = uniqPhones([...leadPhones, ...providerPhones]);
+  const emails = uniqEmails([...leadEmails, ...providerEmails]);
+  let contactScores: Record<string, unknown> | null = null;
+  try {
+    const raw = JSON.parse(String((input.providerResult as any)?.rawResponseJson || "{}"));
+    if (raw?.contactScores && typeof raw.contactScores === "object") contactScores = raw.contactScores;
+  } catch {}
 
   return {
     entityType: input.entityType,
@@ -74,6 +97,7 @@ export function mergeSkipTraceResult(input: {
     ownerName,
     address,
     contacts: { phones, emails },
+    contactScores,
     provider: input.providerResult
       ? { providerName: String((input.providerResult as any).providerName || "") || null, status: String((input.providerResult as any).status || "") || null }
       : null,

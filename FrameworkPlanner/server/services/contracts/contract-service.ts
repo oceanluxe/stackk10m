@@ -139,7 +139,9 @@ export function validateContractForSend(contract: any, signers: any[], fields: a
   const missingEmails = signers.filter((s: any) => !s.email && !s.phone);
   if (missingEmails.length > 0) errors.push("All signers must have an email or phone");
 
-  const requiredFields = fields.filter((f: any) => f.required);
+  // Placement fields (signature/initials/text...) are filled BY the signer;
+  // only legacy merge fields must carry a value before send.
+  const requiredFields = fields.filter((f: any) => f.required && (!f.fieldType || f.fieldType === "merge"));
   const missingFieldValues = requiredFields.filter((f: any) => !f.fieldValue);
   if (missingFieldValues.length > 0) errors.push(`${missingFieldValues.length} required field(s) have no value`);
 

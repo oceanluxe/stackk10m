@@ -51,7 +51,12 @@ export function tenantFeatureForApiPath(path:string):string|null{
   if (p.startsWith("/api/dialer/") || p==="/api/dialer"
       || p.startsWith("/api/v1/telecom/call-sessions")
       || p.startsWith("/api/v1/telecom/agent-phone")
-      || p.startsWith("/api/telephony/webrtc/")) return "dialer";
+      || p.startsWith("/api/telephony/webrtc/")
+      || p.startsWith("/api/telephony/outbound")
+      || p.startsWith("/api/telephony/sms")
+      || p.startsWith("/api/telephony/calls")
+      || p.startsWith("/api/telephony/call-control")
+      || p.includes("/telephony/inbound/")) return "dialer";
   return null;
 }
 

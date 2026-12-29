@@ -40,6 +40,7 @@ import {
   BarChart3,
   Wrench,
   Sparkles,
+  GraduationCap,
   MapPin,
   UsersRound,
   Handshake,
@@ -149,7 +150,10 @@ const menuGroups = [
       // AUTOMATION-PHASE2: n8n bridge.
       { name: "n8n Bridge", href: "/settings/n8n-bridge", icon: Webhook },
       // Research lab for real-estate deal analysis (underwriting workspace).
+      // (Ours called this door "Playground" — same /playground href, one entry.
+      // Scripts/Call Audit already live in Insights above, not duplicated here.)
       { name: "Research Lab", href: "/playground", icon: FlaskConical },
+      { name: "AI Training", href: "/ai-training", icon: GraduationCap },
     ],
   },
 ];

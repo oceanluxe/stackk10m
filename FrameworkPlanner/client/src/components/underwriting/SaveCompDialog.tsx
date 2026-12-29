@@ -10,7 +10,7 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { extractCompFromClipboardText } from "@/components/underwriting/comp-text";
+import { extractCompFromClipboardText, validateCompEntry } from "@/components/underwriting/comp-text";
 
 export type SaveCompDialogValues = {
   address: string;
@@ -19,6 +19,9 @@ export type SaveCompDialogValues = {
   beds: string;
   baths: string;
   sqft: string;
+  soldDate: string;
+  yearBuilt: string;
+  distanceMi: string;
 };
 
 function parseNullableNumber(v: string): number | null {
@@ -47,6 +50,12 @@ export function SaveCompDialog(props: {
     beds?: number | null;
     baths?: number | null;
     sqft?: number | null;
+    soldDate?: string | null;
+    yearBuilt?: number | null;
+    distanceMi?: number | null;
+    status?: "sold" | "active" | "pending" | null;
+    listPrice?: number | null;
+    domDays?: number | null;
   }) => void;
 }) {
   const [values, setValues] = useState<SaveCompDialogValues>(() => ({
@@ -56,6 +65,9 @@ export function SaveCompDialog(props: {
     beds: props.defaultFields?.beds || "",
     baths: props.defaultFields?.baths || "",
     sqft: props.defaultFields?.sqft || "",
+    soldDate: "",
+    yearBuilt: "",
+    distanceMi: "",
   }));
   const [clipboardTried, setClipboardTried] = useState(false);
 
@@ -70,6 +82,9 @@ export function SaveCompDialog(props: {
       beds: props.defaultFields?.beds || "",
       baths: props.defaultFields?.baths || "",
       sqft: props.defaultFields?.sqft || "",
+      soldDate: "",
+      yearBuilt: "",
+      distanceMi: "",
     });
     setClipboardTried(false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -98,6 +113,10 @@ export function SaveCompDialog(props: {
         beds: v.beds || (extracted.beds != null ? String(extracted.beds) : ""),
         baths: v.baths || (extracted.baths != null ? String(extracted.baths) : ""),
         sqft: v.sqft || (extracted.sqft != null ? String(extracted.sqft) : ""),
+        soldDate: v.soldDate || (extracted.soldDate ?? ""),
+        yearBuilt: v.yearBuilt || (extracted.yearBuilt != null ? String(extracted.yearBuilt) : ""),
+        distanceMi: v.distanceMi || (extracted.distanceMi != null ? String(extracted.distanceMi) : ""),
+        address: v.address || (extracted.address ?? ""),
       }));
     })();
     return () => {
@@ -107,6 +126,17 @@ export function SaveCompDialog(props: {
 
   const set = (patch: Partial<SaveCompDialogValues>) => setValues((v) => ({ ...v, ...patch }));
 
+  const validation = validateCompEntry({
+    address: values.address.trim(),
+    soldPrice: parseNullableNumber(values.soldPrice),
+    sqft: parseNullableNumber(values.sqft),
+    beds: parseNullableNumber(values.beds),
+    baths: parseNullableNumber(values.baths),
+    soldDate: values.soldDate.trim() || null,
+    yearBuilt: parseNullableNumber(values.yearBuilt),
+    distanceMi: parseNullableNumber(values.distanceMi),
+  });
+
   const submit = () => {
     props.onSave({
       address: values.address.trim(),
@@ -115,6 +145,9 @@ export function SaveCompDialog(props: {
       beds: parseNullableNumber(values.beds),
       baths: parseNullableNumber(values.baths),
       sqft: parseNullableNumber(values.sqft),
+      soldDate: values.soldDate.trim() || null,
+      yearBuilt: parseNullableNumber(values.yearBuilt),
+      distanceMi: parseNullableNumber(values.distanceMi),
     });
     props.onOpenChange(false);
   };
@@ -187,12 +220,30 @@ export function SaveCompDialog(props: {
               placeholder="e.g. 2"
             />
           </div>
+          <div className="space-y-1">
+            <Label htmlFor="comp-sold-date">Sold date</Label>
+            <Input id="comp-sold-date" type="date" value={values.soldDate} onChange={(e) => set({ soldDate: e.target.value })} />
+          </div>
+          <div className="space-y-1">
+            <Label htmlFor="comp-year">Year built</Label>
+            <Input id="comp-year" inputMode="numeric" value={values.yearBuilt} onChange={(e) => set({ yearBuilt: e.target.value })} placeholder="e.g. 1962" />
+          </div>
+          <div className="space-y-1">
+            <Label htmlFor="comp-distance">Distance (mi)</Label>
+            <Input id="comp-distance" inputMode="decimal" value={values.distanceMi} onChange={(e) => set({ distanceMi: e.target.value })} placeholder="e.g. 0.4" />
+          </div>
         </div>
+        {validation.errors.length || validation.warnings.length ? (
+          <div className="text-xs space-y-1">
+            {validation.errors.map((e) => <div key={e} className="text-destructive">{e}</div>)}
+            {validation.warnings.map((w) => <div key={w} className="text-muted-foreground">{w} (lowers ARV confidence)</div>)}
+          </div>
+        ) : null}
         <DialogFooter>
           <Button variant="outline" onClick={() => props.onOpenChange(false)}>
             Cancel
           </Button>
-          <Button onClick={submit}>Save comp</Button>
+          <Button onClick={submit} disabled={validation.errors.length > 0}>Save comp</Button>
         </DialogFooter>
       </DialogContent>
     </Dialog>

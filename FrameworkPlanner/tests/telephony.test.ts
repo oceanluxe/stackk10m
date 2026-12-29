@@ -19,6 +19,7 @@ vi.mock('../server/services/telecom/telnyx-client', () => ({
 }));
 
 import { registerRoutes } from '../server/routes';
+import { __setSuppressionQueryForTests } from '../server/outreach-safety';
 import { storage } from '../server/storage';
 
 describe('Telephony Routes', () => {
@@ -27,6 +28,9 @@ describe('Telephony Routes', () => {
   const getCallLogsCalls: any[][] = [];
 
   beforeAll(async () => {
+    // P0 slice 5: destination-keyed suppression, fail closed — empty registry.
+    __setSuppressionQueryForTests(async () => ({ rows: [], rowCount: 0 }));
+    process.env.TENANT_TIER = 'internal';
     // Use a throwaway test key; Telnyx is mocked
     process.env.TELNYX_API_KEY = process.env.TELNYX_API_KEY || 'test-api-key';
     process.env.TELNYX_CONNECTION_ID = process.env.TELNYX_CONNECTION_ID || 'test-connection-id';
@@ -192,11 +196,14 @@ describe('Telephony Routes', () => {
   });
 
   it('POST /api/telephony/outbound/:id/ai-assistant starts the screener', async () => {
+    // P0 slice 5: only the configured assistant may start, and the called
+    // number must resolve from a call log for the suppression check.
+    await request(app).post('/api/telephony/outbound/dispatch').send({ toNumber: '+15551234567' });
     const res = await request(app)
-      .post('/api/telephony/outbound/test-call-control/ai-assistant')
-      .send({ action: 'start', assistantId: 'asst_123' });
+      .post('/api/telephony/outbound/test-call-control-id/ai-assistant')
+      .send({ action: 'start', assistantId: 'asst_test' });
     expect(res.status).toBe(200);
-    expect(res.body).toMatchObject({ ok: true, action: 'start', assistantId: 'asst_123' });
+    expect(res.body).toMatchObject({ ok: true, action: 'start', assistantId: 'asst_test' });
   });
 
   it('POST /api/telephony/outbound/:id/ai-assistant rejects when feature disabled', async () => {

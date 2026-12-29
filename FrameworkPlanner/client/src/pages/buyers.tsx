@@ -458,6 +458,7 @@ function BuyerSmsPanel({ buyer, onBuyerChange }: { buyer: Buyer; onBuyerChange: 
 export default function Buyers() {
   const { slug: activeProgram, garden, program } = useActiveProgramConfig();
   const partnersLabel = garden ? "Partners (All Programs)" : programLabel(program, "partners");
+  const partnerLabel = garden ? "Partner" : programLabel(program, "partner");
   const { toast } = useToast();
   const { user } = useAuth();
   const queryClient = useQueryClient();
@@ -738,19 +739,19 @@ export default function Buyers() {
               <Users className="h-8 w-8 text-primary" />
               {partnersLabel}
             </h1>
-            <p className="text-muted-foreground">Manage your buyer relationships and track deals</p>
+            <p className="text-muted-foreground">Manage your {partnerLabel.toLowerCase()} relationships and track deals</p>
           </div>
           <div className="flex items-center gap-2 flex-shrink-0">
             <CrmImportExportDialog entityType="buyer" />
             <Dialog open={isAddDialogOpen} onOpenChange={setIsAddDialogOpen}>
               <DialogTrigger asChild>
                 <Button data-testid="button-add-buyer">
-                  <Plus className="h-4 w-4 mr-2" /> Add Buyer
+                  <Plus className="h-4 w-4 mr-2" /> Add {partnerLabel}
                 </Button>
               </DialogTrigger>
               <DialogContent className="max-w-2xl max-h-[90vh] overflow-y-auto">
                 <DialogHeader>
-                  <DialogTitle>Add New Buyer</DialogTitle>
+                  <DialogTitle>Add New {partnerLabel}</DialogTitle>
                   <DialogDescription>Add a cash buyer to your network</DialogDescription>
                 </DialogHeader>
                 <BuyerForm formData={formData} setFormData={setFormData} onSubmit={() => handleSubmit(false)} isPending={createBuyerMutation.isPending || updateBuyerMutation.isPending} />
@@ -765,7 +766,7 @@ export default function Buyers() {
           <CardContent className="pt-6">
             <div className="flex items-center justify-between">
               <div>
-                <p className="text-sm text-muted-foreground">Total Buyers</p>
+                <p className="text-sm text-muted-foreground">Total {partnersLabel}</p>
                 <p className="text-2xl font-bold">{buyers.length}</p>
               </div>
               <Users className="h-8 w-8 text-primary opacity-80" />
@@ -776,7 +777,7 @@ export default function Buyers() {
           <CardContent className="pt-6">
             <div className="flex items-center justify-between">
               <div>
-                <p className="text-sm text-muted-foreground">VIP Buyers</p>
+                <p className="text-sm text-muted-foreground">VIP {partnersLabel}</p>
                 <p className="text-2xl font-bold">{vipBuyers.length}</p>
               </div>
               <Star className="h-8 w-8 text-yellow-500 opacity-80" />
@@ -787,7 +788,7 @@ export default function Buyers() {
           <CardContent className="pt-6">
             <div className="flex items-center justify-between">
               <div>
-                <p className="text-sm text-muted-foreground">Active Buyers</p>
+                <p className="text-sm text-muted-foreground">Active {partnersLabel}</p>
                 <p className="text-2xl font-bold">{activeBuyers.length}</p>
               </div>
               <CheckCircle className="h-8 w-8 text-green-500 opacity-80" />

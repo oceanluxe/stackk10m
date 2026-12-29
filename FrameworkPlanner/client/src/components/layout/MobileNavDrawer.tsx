@@ -5,6 +5,9 @@ import { Link, useLocation } from "wouter";
 import { LogOut } from "lucide-react";
 import { primaryNavigation, menuGroups } from "./Sidebar";
 import { useTenant } from "@/lib/tenant";
+import { useActiveProgramConfig } from "@/lib/programConfig";
+import { programNavLabel, programNavVisible } from "@shared/programs";
+import { ProgramSwitcher } from "./ProgramSwitcher";
 
 type MobileNavDrawerProps = {
   open: boolean;
@@ -15,8 +18,15 @@ export function MobileNavDrawer({ open, onOpenChange }: MobileNavDrawerProps) {
   const [location] = useLocation();
   const { user, logout } = useAuth();
   const tenant = useTenant();
+  const { program, tier, garden } = useActiveProgramConfig();
+  // Same tenant ∩ program-modules filter + relabel as the desktop Sidebar
+  // (P0 slice 6: the drawer used to show all 35 items unfiltered).
+  const relabel = (i: any) => ({ ...i, name: programNavLabel(program, i.href, i.name) });
+  const visiblePrimary = primaryNavigation
+    .filter((i) => tenant.navVisible(i.href) && programNavVisible(program, tier, i.href))
+    .map(relabel);
   const visibleGroups = menuGroups
-    .map((g) => ({ ...g, items: g.items.filter((i) => tenant.navVisible(i.href)) }))
+    .map((g) => ({ ...g, items: g.items.filter((i) => tenant.navVisible(i.href) && programNavVisible(program, tier, i.href)).map(relabel) }))
     .filter((g) => g.items.length > 0);
 
   const renderNavItem = (item: { name: string; href: string; icon: any }) => {
@@ -50,9 +60,16 @@ export function MobileNavDrawer({ open, onOpenChange }: MobileNavDrawerProps) {
             </div>
           </div>
 
+          <div className="border-b border-sidebar-border px-2 py-2">
+            <div className="px-2 pb-1 text-xs text-sidebar-foreground/70" data-testid="mobile-drawer-active-program">
+              Active program: <span className="font-semibold text-sidebar-foreground">{garden ? "All programs (garden)" : program.name}</span>
+            </div>
+            <ProgramSwitcher />
+          </div>
+
           <div className="flex-1 scroll-y-container px-2 py-3">
             <div className="space-y-1">
-              {primaryNavigation.map(renderNavItem)}
+              {visiblePrimary.map(renderNavItem)}
               
               <div className="pt-4 mt-2">
                 <p className="px-3 text-xs font-medium text-sidebar-foreground/50 uppercase tracking-wider mb-2">More</p>

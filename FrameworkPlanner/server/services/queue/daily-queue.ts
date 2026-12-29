@@ -35,9 +35,10 @@ export function rescheduleOnCompletion(task:QueueTask, now=new Date()){
  * the list pages' default views. Opportunity stage falls back to the legacy status
  * vocabulary exactly as the pipeline board maps it, so board + dashboard agree. */
 const STATUS_TO_STAGE: Record<string,string> = { active:"lead", negotiation:"negotiating", pending:"in_disposition", withdrawn:"dead" };
+const STAGE_ALIASES: Record<string,string> = { disposition:"in_disposition", negotiation:"negotiating" };
 export function opportunityStage(o:any): string {
   const stage = String(o?.stage||"").trim().toLowerCase();
-  if (stage) return stage;
+  if (stage) return STAGE_ALIASES[stage] || stage;
   const status = String(o?.status||"").trim().toLowerCase();
   return STATUS_TO_STAGE[status] || status || "lead";
 }

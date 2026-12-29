@@ -393,7 +393,7 @@ export function UnderwriteDealWorkspace(props: {
     return (templates || []).find((t) => t.id === tid) || null;
   }, [templates, underwriting.templateId]);
 
-  const addComp = (partial: { address?: string; url?: string; soldPrice?: number | null; sqft?: number | null; beds?: number | null; baths?: number | null; domDays?: number | null; distanceMi?: number | null }) => {
+  const addComp = (partial: { address?: string; url?: string; soldPrice?: number | null; sqft?: number | null; beds?: number | null; baths?: number | null; domDays?: number | null; distanceMi?: number | null; soldDate?: string | null; yearBuilt?: number | null; status?: "sold" | "active" | "pending" | null; listPrice?: number | null }) => {
     const comp: UnderwritingComp = {
       id: makeCompId(),
       address: String(partial.address || address || "Comp").trim() || "Comp",
@@ -404,6 +404,10 @@ export function UnderwriteDealWorkspace(props: {
       sqft: partial.sqft ?? null,
       beds: partial.beds ?? null,
       baths: partial.baths ?? null,
+      soldDate: partial.soldDate ?? null,
+      yearBuilt: partial.yearBuilt ?? null,
+      status: partial.status ?? null,
+      listPrice: partial.listPrice ?? null,
       included: true,
       primary: false,
       createdAt: nowIso(),

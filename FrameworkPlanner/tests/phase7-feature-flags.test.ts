@@ -73,6 +73,7 @@ function baseUrl() {
     const json = JSON.stringify(body);
     // Ensure no API keys or DB credentials leak. Assert on secret *shapes*
     // rather than embedding real values (which would itself leak them here).
+    expect(json).not.toMatch(/KEY[0-9A-F]{24,}/);
     expect(json).not.toMatch(/\bKEY[0-9A-Fa-f]{32}\b/);
     expect(json).not.toMatch(/\bnpg_[A-Za-z0-9]{8,}\b/);
     // Ensure features don't contain action field with credential values

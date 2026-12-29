@@ -1139,6 +1139,28 @@ export const opportunityAssets = pgTable("opportunity_assets", {
 });
 export type OpportunityRow = typeof opportunities.$inferSelect;
 export type AssetRow = typeof assets.$inferSelect;
+// PHASE C UNIVERSAL PARTNER (Dec 17, 2026): demand/fulfilment side of every
+// program. Parallel to legacy buyers (not altered); legacy_buyer_id is the
+// idempotent backfill key. Buy box preserved in attributes.buyBox.
+export const partners = pgTable("partners", {
+  id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
+  legacyBuyerId: integer("legacy_buyer_id").unique(),
+  programSlug: varchar("program_slug", { length: 60 }).notNull().default("wholesaling"),
+  type: varchar("type", { length: 30 }).notNull().default("generic"),
+  name: varchar("name", { length: 255 }).notNull(),
+  company: varchar("company", { length: 255 }),
+  email: varchar("email", { length: 255 }),
+  phone: varchar("phone", { length: 50 }),
+  status: varchar("status", { length: 50 }).notNull().default("active"),
+  tags: text("tags").array().notNull().default(sql`'{}'::text[]`),
+  notes: text("notes"),
+  attributes: jsonb("attributes").notNull().default(sql`'{}'::jsonb`),
+  customFields: jsonb("custom_fields").notNull().default(sql`'{}'::jsonb`),
+  lastContactAt: timestamp("last_contact_at"),
+  createdAt: timestamp("created_at").defaultNow(), updatedAt: timestamp("updated_at").defaultNow(),
+});
+export type PartnerRow = typeof partners.$inferSelect;
+
 // ── Municipal distress signals (Phase 1: free-tool build plan) ──
 // Stack code violations, tax delinquency, vacancy, court filings, permits,
 // water shutoffs, fire damage, evictions on a parcel key for timeline view.

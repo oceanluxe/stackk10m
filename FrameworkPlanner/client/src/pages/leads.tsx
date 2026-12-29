@@ -862,19 +862,19 @@ export default function Leads() {
       const payload = {
         ...lead,
         estimatedValue: lead.estimatedValue ? parseFloat(lead.estimatedValue) : null,
+        programSlug: activeProgram === "all" ? undefined : activeProgram,
       };
       const res = await apiRequest("POST", "/api/leads", payload);
       return await res.json();
     },
-    onSuccess: () => {
+    onSuccess: (created: any) => {
       queryClient.invalidateQueries({ queryKey: ["leads"] });
       setNewLead({ address: "", city: "", state: "FL", zipCode: "", ownerName: "", ownerPhone: "", ownerEmail: "", estimatedValue: "", source: "", status: "new", assignedTo: "" });
       setNewLeadOtherSource("");
       setIsAddDialogOpen(false);
-      toast({
-        title: "Lead created",
-        description: "New lead has been added successfully.",
-      });
+      toast(created?.duplicate
+        ? { title: "Already in the system — no duplicate created", description: created.message || "Opened the existing lead and merged in the new details." }
+        : { title: "Lead created", description: "New lead has been added successfully." });
     },
     onError: (error: any) => {
       toast({
@@ -2392,7 +2392,11 @@ export default function Leads() {
               </TableBody>
             </Table>
             {leads.length === 0 && (
-              <div className="text-center py-8 text-muted-foreground">No leads yet. Create one to get started!</div>
+              <div className="text-center py-8 text-muted-foreground">
+                {filters.query || (filters.status && filters.status !== "all")
+                  ? "No leads match this search/filter. Clear the search before adding — the property may already exist under a different spelling."
+                  : "No leads yet. Create one to get started!"}
+              </div>
             )}
           </div>
           {/* Mobile card list — agents work leads on phones; the 800px table
