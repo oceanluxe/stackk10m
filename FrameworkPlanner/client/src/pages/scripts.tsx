@@ -10,6 +10,7 @@ import { apiRequest } from "@/lib/queryClient";
 import { toast } from "sonner";
 import { ScriptEditorDialog } from "@/components/scripts/ScriptEditorDialog";
 import { ScriptPracticeDialog } from "@/components/scripts/ScriptPracticeDialog";
+import { useActiveProgramConfig } from "@/lib/programConfig";
 
 const CATEGORY_LABELS: Record<string, string> = {
   general: "General", intro: "Intro / Cold Call", followup: "Follow-up",
@@ -18,11 +19,15 @@ const CATEGORY_LABELS: Record<string, string> = {
 };
 
 type SI = { id: number; name: string; content: string; description?: string;
+  draft?: boolean; approved?: boolean; seed?: boolean; programSlug?: string;
   category?: string; tags?: string[]; isDefault?: boolean; isArchived?: boolean;
   useCount?: number; avgPracticeSeconds?: number; totalPracticeCount?: number;
   lastPracticedAt?: string; createdAt?: string; };
 
 export default function Scripts() {
+  const { program: activeProgramConfig, programs, slug: activeSlug } = useActiveProgramConfig();
+  const [programFilter, setProgramFilter] = useState<string>("");
+  const effectiveProgram = programFilter === "all" ? "" : (programFilter || (activeSlug === "all" ? "" : activeSlug));
   const [search, setSearch] = useState("");
   const [catFilter, setCatFilter] = useState("");
   const [editorOpen, setEditorOpen] = useState(false);
@@ -34,11 +39,12 @@ export default function Scripts() {
   const qc = useQueryClient();
 
   const { data, isLoading, refetch } = useQuery<any>({
-    queryKey: ["/api/scripts", catFilter, search],
+    queryKey: ["/api/scripts", catFilter, search, effectiveProgram],
     queryFn: async () => {
       const p = new URLSearchParams();
       if (catFilter) p.set("category", catFilter);
       if (search) p.set("search", search);
+      if (effectiveProgram) p.set("program", effectiveProgram);
       const r = await apiRequest("GET", "/api/scripts?" + p.toString());
       return r.json();
     },
@@ -68,7 +74,7 @@ export default function Scripts() {
             <h1 className="text-2xl sm:text-3xl font-bold tracking-tight flex items-center gap-2">
               <BookOpen className="h-7 w-7 text-primary" /> Script Library
             </h1>
-            <div className="text-sm text-muted-foreground">Create, organize, and practice your calling scripts</div>
+            <div className="text-sm text-muted-foreground">{activeProgramConfig.labels.scripts} — per-program DRAFT structure until exact wording is approved</div>
           </div>
           <div className="flex gap-2">
             <Button variant="outline" onClick={() => setImportOpen(!importOpen)} className="flex-1 sm:flex-none">
@@ -110,6 +116,20 @@ export default function Scripts() {
           </div>
         </div>
 
+        <div className="flex gap-1.5 overflow-x-auto pb-1" data-testid="script-program-filter">
+          <Button variant={effectiveProgram === "" ? "default" : "outline"} size="sm"
+            onClick={() => setProgramFilter("all")} className="whitespace-nowrap">All programs</Button>
+          {programs.map((p: any) => (
+            <Button key={p.slug} variant={effectiveProgram === p.slug ? "default" : "outline"} size="sm"
+              onClick={() => setProgramFilter(p.slug)} className="whitespace-nowrap">
+              {p.name}
+            </Button>
+          ))}
+        </div>
+        {data?.draftNotice && (
+          <div className="text-xs text-amber-700 dark:text-amber-400">{data.draftNotice}</div>
+        )}
+
         {isLoading ? (
           <div className="text-sm text-muted-foreground py-8 text-center">Loading scripts...</div>
         ) : scripts.length === 0 ? (
@@ -131,7 +151,8 @@ export default function Scripts() {
                     </div>
                     <div className="flex items-center gap-1 shrink-0">
                       {s.isDefault && <Star className="h-4 w-4 text-yellow-500" />}
-                      <Badge variant="secondary" className="text-xs whitespace-nowrap">{CATEGORY_LABELS[s.category || "general"]}</Badge>
+                      <Badge variant="secondary" className="text-xs whitespace-nowrap">{CATEGORY_LABELS[s.category || "general"] || s.category}</Badge>
+                      {s.draft && <Badge variant="outline" className="text-xs whitespace-nowrap">DRAFT — not approved</Badge>}
                     </div>
                   </div>
                 </CardHeader>

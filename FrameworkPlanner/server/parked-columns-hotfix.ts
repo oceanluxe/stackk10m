@@ -184,3 +184,19 @@ export function fillParkedRows<T>(table: ParkedTableKey, rows: T[]): T[] {
 export function parkedProgramSlugWhere(slug: string): SQL {
   return String(slug || "").trim() === "wholesaling" ? sql`true` : sql`false`;
 }
+
+/** Lead program filter while program_slug is parked: non-wholesaling
+ *  rows are identified by their program tag, notes envelope, or intake
+ *  dedupe prefix; wholesaling is everything without other-program
+ *  evidence. Slug is sanitized to [a-z0-9-] before interpolation. */
+export function parkedLeadProgramWhere(slug: string): SQL {
+  const clean = String(slug || "").trim().toLowerCase().replace(/[^a-z0-9-]/g, "");
+  if (!clean || clean === "wholesaling") {
+    return sql`(COALESCE(notes, '') NOT LIKE '%"programIntake"%' OR notes LIKE '%"programSlug":"wholesaling"%')
+      AND NOT EXISTS (SELECT 1 FROM unnest(COALESCE(tags, ARRAY[]::text[])) t WHERE t LIKE 'program:%' AND t <> 'program:wholesaling')
+      AND COALESCE(dedupe_key, '') NOT LIKE 'intake:%'`;
+  }
+  return sql`(COALESCE(tags, ARRAY[]::text[]) @> ARRAY[${"program:" + clean}]::text[]
+    OR COALESCE(notes, '') LIKE ${'%"programSlug":"' + clean + '"%'}
+    OR COALESCE(dedupe_key, '') LIKE ${"intake:" + clean + ":%"})`;
+}
