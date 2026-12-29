@@ -210,7 +210,7 @@ export const PARTNER_TYPES = ["cash_buyer","pro","solar_partner","supplier","mer
 export type PartnerType = typeof PARTNER_TYPES[number];
 export type ProgramConfig = {
   slug: string; name: string; sells: string; audience: string;
-  offer: string; pipelineStages: string[]; scripts: {key:string;label:string;body:string}[];
+  offer: string; pipelineStages: string[]; scripts: {key:string;label:string;body:string;approved?:boolean}[];
   commissionRule: { closedDefinition: string; payPath: string; rateLabel: string };
   relasWeights: Record<string, number>; channels: string[];
   features: Record<string, boolean>; monthlyPriceUsd: number; aiAssistantIncluded: true;
@@ -237,63 +237,87 @@ const SEED_UNIVERSAL: Record<string,{labels?:Partial<ProgramLabels>;modules?:Par
       cf("partner","proof_of_funds","Proof of Funds","boolean"), cf("partner","min_budget","Min Budget","money"),
       cf("partner","max_budget","Max Budget","money"), cf("partner","deals_per_month","Deals / Month","number") ],
     partnerTypes:["cash_buyer","generic"],
-    calculator:{ formulaKey:"mao", inputs:["arv","repairs","assignment_fee"], outputs:["mao","offer_price"] } },
+    calculator:{ formulaKey:"mao", inputs:["arv","repairs","assignment_fee","discount_pct"], outputs:["mao","offer_price"] } },
   "working-pros": { labels:{ leads:"Job Leads", pipeline:"Jobs Pipeline", partners:"Pros", documents:"Pro Agreements", calculator:"Job Quote", contacts:"Homeowners",
       lead:"Job Lead", opportunity:"Job", partner:"Pro", asset:"Job Site", contact:"Homeowner", value:"Job Value" },
     modules:{ dialer:true, field_capture:false, listings:false, calculator:true, assets:true, documents:true, campaigns:false, enrichment:true, inventory:false },
-    customFields:[ cf("lead","trade","Trade","text"), cf("lead","job_type","Job Type","text"), cf("opportunity","service_area","Service Area","text"),
+    customFields:[ cf("lead","trade","Trade","text",{required:true}), cf("lead","service_area","Service Area","text",{required:true}),
+      cf("lead","source","Source","text",{required:true}), cf("lead","permalink","Source Permalink","text",{required:true}),
+      cf("lead","job_type","Job Type","text"), cf("opportunity","service_area","Service Area","text"),
       cf("partner","trade","Trade","text"), cf("partner","service_area","Service Area","text"), cf("partner","capacity","Capacity","text") ],
     partnerTypes:["pro","generic"],
-    calculator:{ formulaKey:"job_quote", inputs:["job_value","lead_fee"], outputs:["quote","pro_payout"] } },
+    calculator:{ formulaKey:"job_quote", inputs:["job_value","materials","lead_fee","affiliate_pct"], outputs:["quote","affiliate_split","pro_payout"] } },
   "solar": { labels:{ leads:"Homeowner Leads", pipeline:"Solar Pipeline", partners:"Solar Partner", documents:"Partner Paperwork", calculator:"Solar Estimate", contacts:"Homeowners",
       lead:"Homeowner Lead", opportunity:"Solar Deal", partner:"Solar Partner", asset:"Roof / Home", contact:"Homeowner", value:"Commission" },
     modules:{ dialer:true, field_capture:true, listings:false, calculator:true, assets:true, documents:true, campaigns:false, enrichment:true, inventory:false },
-    customFields:[ cf("lead","utility_bill","Monthly Utility Bill","money"), cf("lead","roof_age_years","Roof Age (years)","number"),
+    customFields:[ cf("lead","utility","Utility Provider","text",{required:true}),
+      cf("lead","utility_bill","Monthly Utility Bill","money",{required:true}), cf("lead","roof_age_years","Roof Age (years)","number"),
       cf("partner","partner_terms","Partner Terms (TBD)","text"), cf("partner","territory","Territory","text") ],
     partnerTypes:["solar_partner","generic"],
-    calculator:{ formulaKey:"solar_estimate", inputs:["utility_bill","system_size_kw"], outputs:["savings_estimate","commission_estimate"] } },
+    calculator:{ formulaKey:"solar_estimate", inputs:["utility_bill","system_size_kw","est_monthly_production_kwh","utility_rate_per_kwh","commission_per_kw"], outputs:["savings_estimate","annual_savings_estimate","bill_offset_pct","commission_estimate"] } },
   "sofi-referrals": { labels:{ leads:"Referral Leads", pipeline:"Referral Pipeline", partners:"SoFi (Platform)", documents:"Referral Disclosures", calculator:"Bonus Estimate", contacts:"Friends",
       lead:"Referral Lead", opportunity:"Referral", partner:"Platform", asset:"Asset", contact:"Friend", value:"Referral Bonus" },
     modules:{ dialer:false, field_capture:false, listings:false, calculator:true, assets:false, documents:true, campaigns:false, enrichment:true, inventory:false },
-    customFields:[ cf("lead","product_interest","Product Interest","select",{options:["Banking","Coach","Invest","Crypto","Medical/Dental Refi","Student Refi","Personal Loan","Private Student Loan"]}),
+    customFields:[ cf("lead","product_interest","Product Interest","select",{required:true,options:["Banking","Coach","Invest","Crypto","Medical/Dental Refi","Student Refi","Personal Loan","Private Student Loan"]}),
+      cf("lead","direct_relationship_basis","Direct Relationship Basis","text",{required:true}),
+      cf("lead","disclosure_given","Disclosure Given","boolean",{required:true}),
+      cf("lead","existing_sofi_product_check","Existing SoFi Product Check","text",{required:true}),
       cf("opportunity","funded_from_own_bank","Funded From Own Bank","boolean"),
       cf("partner","program_terms","Program Terms","text") ],
     partnerTypes:["platform","generic"],
-    calculator:{ formulaKey:"referral_bonus", inputs:["product","deposit_amount"], outputs:["bonus_estimate"] } },
+    calculator:{ formulaKey:"referral_bonus", inputs:["product","deposit_amount","hold_maintained","funding_channel","boosted"], outputs:["bonus_estimate"] } },
   "tech-devices": { labels:{ leads:"Repair Inquiries", pipeline:"Repair Pipeline", partners:"Supplier", documents:"Repair Terms", calculator:"Repair Quote", contacts:"Customers",
       lead:"Repair Inquiry", opportunity:"Repair / Order", partner:"Supplier", asset:"Device", contact:"Customer", value:"Ticket Value" },
     modules:{ dialer:false, field_capture:false, listings:true, calculator:true, assets:true, documents:true, campaigns:false, enrichment:true, inventory:true },
-    customFields:[ cf("lead","device_model","Device Model","text"), cf("lead","issue","Issue","text"),
+    customFields:[ cf("lead","device_model","Device Model","text",{required:true}), cf("lead","issue","Issue","text",{required:true}),
       cf("opportunity","screen_by_model","Screen (by model)","text"),
       cf("partner","catalogue","Catalogue","text"), cf("partner","supplier_terms","Supplier Terms","text") ],
     partnerTypes:["supplier","generic"],
-    calculator:{ formulaKey:"repair_quote", inputs:["labor_hours","parts_cost"], outputs:["quote"] } },
+    calculator:{ formulaKey:"repair_quote", inputs:["labor_hours","parts_cost","hourly_rate"], outputs:["labor","parts","quote"] } },
   "merchant-world": { labels:{ leads:"Merchant Leads", pipeline:"Merchant Pipeline", partners:"Merchants", documents:"Merchant Agreements", calculator:"Margin / Commission", contacts:"Customers",
       lead:"Merchant Lead", opportunity:"Order", partner:"Merchant", asset:"Listing", contact:"Customer", value:"Order Value" },
     modules:{ dialer:false, field_capture:false, listings:true, calculator:true, assets:true, documents:true, campaigns:true, enrichment:true, inventory:false },
-    customFields:[ cf("lead","category","Category","text"), cf("opportunity","sku","SKU","text"), cf("opportunity","margin_percent","Margin %","number"),
+    customFields:[ cf("lead","merchant_identity","Merchant Identity","text",{required:true}),
+      cf("lead","category","Category","text",{required:true}),
+      cf("lead","inventory_photos","Inventory Photos (link/count)","text",{required:true}),
+      cf("lead","pricing","Pricing","text",{required:true}),
+      cf("lead","fulfilment_method","Fulfilment Method","text",{required:true}),
+      cf("opportunity","sku","SKU","text"), cf("opportunity","margin_percent","Margin %","number"),
       cf("partner","catalogue","Catalogue","text"), cf("partner","payout_terms","Payout Terms","text") ],
     partnerTypes:["merchant","generic"],
-    calculator:{ formulaKey:"merchant_margin", inputs:["sale_price","cost"], outputs:["margin","commission_10pct"] } },
+    calculator:{ formulaKey:"merchant_margin", inputs:["sale_price","cost","commission_pct","hold_days"], outputs:["margin","commission_10pct","merchant_payout","hold_days"] } },
   "wear-goods": { labels:{ leads:"Merchant Leads", pipeline:"Wear & Goods Pipeline", partners:"Merchants", documents:"Merchant Agreements", calculator:"Margin / Commission", contacts:"Customers",
       lead:"Merchant Lead", opportunity:"Order", partner:"Merchant", asset:"Item", contact:"Customer", value:"Order Value" },
     modules:{ dialer:false, field_capture:false, listings:true, calculator:true, assets:true, documents:true, campaigns:true, enrichment:true, inventory:false },
-    customFields:[ cf("lead","category","Category","text"), cf("opportunity","grade","Condition Grade","select",{options:["DS","VNDS","9/10","8/10","Used"]}), cf("opportunity","size","Size","text") ],
-    calculator:{ formulaKey:"merchant_margin", inputs:["sale_price","cost"], outputs:["margin","commission_10pct"] } },
+    customFields:[ cf("lead","category","Category","text"),
+      cf("opportunity","photos","Photos (link/count)","text",{required:true}),
+      cf("opportunity","size","Size","text",{required:true}),
+      cf("opportunity","grade","Condition Grade","select",{required:true,options:["DS","VNDS","9/10","8/10","Used"]}),
+      cf("opportunity","price","Price","money",{required:true}),
+      cf("opportunity","authenticity_evidence","Authenticity Evidence","text",{required:true}) ],
+    calculator:{ formulaKey:"merchant_margin", inputs:["sale_price","cost","commission_pct","hold_days"], outputs:["margin","commission_10pct","merchant_payout","hold_days"] } },
   "home-build": { labels:{ leads:"Job Leads", pipeline:"Jobs Pipeline", partners:"Skilled Providers", documents:"Job Agreements", calculator:"Job Quote", contacts:"Homeowners",
       lead:"Job Lead", opportunity:"Job", partner:"Skilled Provider", asset:"Job Site", contact:"Homeowner", value:"Job Value" },
     modules:{ dialer:true, field_capture:true, listings:false, calculator:true, assets:true, documents:true, campaigns:false, enrichment:true, inventory:false },
-    customFields:[ cf("lead","trade","Trade","text"), cf("lead","scope","Scope","text"), cf("opportunity","provider_match","Provider Match","text"),
+    customFields:[ cf("lead","trade","Trade","text",{required:true}), cf("lead","scope","Scope","text",{required:true}),
+      cf("lead","area","Area","text",{required:true}), cf("lead","timeline","Timeline","text",{required:true}),
+      cf("lead","budget","Budget","money",{required:true}),
+      cf("opportunity","provider_match","Provider Match","text"),
       cf("partner","trade","Trade","text"), cf("partner","tools","Tools","text"), cf("partner","service_area","Service Area","text") ],
     partnerTypes:["skilled_provider","contractor","generic"],
-    calculator:{ formulaKey:"job_quote", inputs:["job_value","materials"], outputs:["quote","affiliate_split"] } },
+    calculator:{ formulaKey:"job_quote", inputs:["job_value","materials","lead_fee","affiliate_pct"], outputs:["quote","affiliate_split","pro_payout"] } },
   "digital-services": { labels:{ leads:"Business Leads", pipeline:"Projects Pipeline", partners:"Contractors", documents:"Service Agreements", calculator:"Project Quote", contacts:"Clients",
       lead:"Business Lead", opportunity:"Project", partner:"Contractor", asset:"Project / Site", contact:"Client", value:"Project Value" },
     modules:{ dialer:false, field_capture:false, listings:false, calculator:true, assets:true, documents:true, campaigns:false, enrichment:true, inventory:false },
-    customFields:[ cf("lead","current_site","Current Site","text"), cf("lead","need","Need","text"), cf("opportunity","budget","Budget","money"),
+    customFields:[ cf("lead","business_name","Business Name","text",{required:true}),
+      cf("lead","decision_maker","Decision Maker","text",{required:true}),
+      cf("lead","current_site","Current Web Presence","text",{required:true}),
+      cf("lead","need","Need","text",{required:true}),
+      cf("lead","budget_signal","Budget Signal","text",{required:true}),
+      cf("opportunity","budget","Budget","money"),
       cf("partner","skill","Skill","text"), cf("partner","rate","Rate","text") ],
     partnerTypes:["contractor","generic"],
-    calculator:{ formulaKey:"project_quote", inputs:["base_price","addons"], outputs:["quote","deposit"] } },
+    calculator:{ formulaKey:"project_quote", inputs:["base_price","addons","deposit"], outputs:["quote","deposit","balance"] } },
 };
 function universalFor(slug:string, input:any, base?:ProgramConfig|null) {
   const seed = SEED_UNIVERSAL[slug] || {};
@@ -436,11 +460,88 @@ export function validateCustomFieldValues(defs:CustomFieldDef[], entity:CustomFi
   return {ok:true,values:out};
 }
 const baseRelas = { absentee:30, outOfState:10, yearsOwned10Plus:25, yearsOwned5Plus:15, yearsOwned2Plus:5, preForeclosure:20, probate:15, taxDelinquent:15, vacancy:10, highEquity:15, codeViolations:10, distressedSale:10 };
+
+/** Wholesaling distress signals. Only wholesaling inherits these — a SoFi
+ *  friend, repair customer or merchant is never scored on absentee /
+ *  pre-foreclosure / probate signals (Dec 29, 2026 matching fix). */
+export const DISTRESS_RELAS_KEYS = Object.keys({ absentee:0, outOfState:0, yearsOwned10Plus:0, yearsOwned5Plus:0, yearsOwned2Plus:0, preForeclosure:0, probate:0, taxDelinquent:0, vacancy:0, highEquity:0, codeViolations:0, distressedSale:0 });
+/** Per-program scoring weights + outreach channels, from each program's
+ *  qualification/channel definition. Weights are config for the program's
+ *  own queue scoring; channels name where that program actually works —
+ *  mailer/campaigns belong to wholesaling (and merchant content), not to
+ *  referrals, repairs or door knocking. */
+export const SEED_SCORING: Record<string,{relasWeights:Record<string,number>;channels:string[]}> = {
+  "wholesaling": { relasWeights:{...baseRelas}, channels:["mailer","campaigns","field_mode","contracts"] },
+  "working-pros": { relasWeights:{ homeownerDemand:30, tradeMatch:25, inServiceArea:20, urgency:15, contactable:10 },
+    channels:["facebook_groups","nextdoor","craigslist","discord_routing"] },
+  "solar": { relasWeights:{ homeowner:30, highUtilityBill:25, roofSuitable:20, inTerritory:15, contactable:10 },
+    channels:["field_mode","door_knocking","referrals"] },
+  "sofi-referrals": { relasWeights:{ directRelationship:35, productFit:25, disclosureGiven:20, fundingReady:20 },
+    channels:["direct_message","direct_call","content"] },
+  "tech-devices": { relasWeights:{ supportedModel:30, partAvailable:25, priceAccepted:25, contactable:20 },
+    channels:["dm","marketplace","tiktok_shop"] },
+  "merchant-world": { relasWeights:{ merchantLegitimate:30, inventoryPhotos:25, pricingClear:20, fulfilmentReady:25 },
+    channels:["instagram","facebook","dm","marketplace"] },
+  "wear-goods": { relasWeights:{ authenticityEvidence:30, photosComplete:25, gradeClear:20, priceClear:25 },
+    channels:["instagram","facebook","dm","marketplace"] },
+  "home-build": { relasWeights:{ scopeClear:25, tradeMatch:25, inArea:20, timelineReady:15, budgetClear:15 },
+    channels:["facebook_groups","nextdoor","craigslist","discord_routing","direct_call"] },
+  "digital-services": { relasWeights:{ decisionMaker:30, needClear:25, budgetSignal:25, currentPresenceGap:20 },
+    channels:["direct_call","email","dm"] },
+};
+const draftScript = (key:string,label:string,body:string) =>
+  ({ key, label:`DRAFT ${label}`, body:`DRAFT (not approved): ${body} Admin approves exact wording before team use.`, approved:false });
+/** DRAFT script topics per program, from program-definitions `scripts`
+ *  sections. Topic + guardrails only — no wording is approved
+ *  (approved:false) until an admin approves exact copy. */
+export const SEED_SCRIPTS: Record<string,{key:string;label:string;body:string;approved:boolean}[]> = {
+  "working-pros": [
+    draftScript("homeowner_reply","Homeowner reply","Reply in the source channel: acknowledge the job, confirm trade, area and timing, ask for photos/details. No invented transport, tools, licence or experience claims."),
+    draftScript("pro_recruitment","Pro recruitment","Invite a pro to onboarding: trade, service area, capacity, agreement + W-9 before first routed lead."),
+    draftScript("quote_followup","Quote follow-up","Follow up a sent quote: confirm scope, price and start date; stop on booked/opt-out.")],
+  "solar": [
+    draftScript("door_opener","Door opener","Introduce, confirm homeowner, ask permission to check the utility bill. Partner-approved script required before use; respect no-soliciting/permit rules."),
+    draftScript("bill_qualification","Bill qualification","Utility provider, monthly bill, roof age/condition, homeowner status. No savings or eligibility claims."),
+    draftScript("appointment_close","Appointment close","Offer two appointment times, confirm who must be home and that the bill will be available."),
+    draftScript("objections","Objections","Price/trust/timing responses per partner script — admin/partner approves exact wording.")],
+  "sofi-referrals": [
+    draftScript("warm_intro","Warm intro","Direct-relationship intro only: why this product fits them. No mass outreach, no paid ads."),
+    draftScript("disclosure_line","Disclosure line","Disclose the referral connection and that both sides may earn a bonus before sending any link. No guaranteed-bonus claims; record disclosure per referral."),
+    draftScript("funding_steps","Funding steps","Banking: fund from own bank via eligible channel (P2P/FedNow ineligible), $10 terms minimum / $50 advised, 25-day window, 90-day Additional hold. Never handle the friend's credentials or money."),
+    draftScript("followup","Follow-up","Window-expiry follow-up by lane; stop on opt-out. Never promise Coach + Banking both pay.")],
+  "tech-devices": [
+    draftScript("repair_intake","Repair intake","Device model, issue/damage, photos. Passcode never plain-text on the ticket."),
+    draftScript("repair_quote","Repair quote","Labor $45/hr + part priced by model (never flat-quote a screen); confirm part availability before a firm quote; nothing opened before approval + deposit."),
+    draftScript("ready_for_pickup","Ready for pickup","Device tested/QC done, balance due, pickup signature and warranty terms."),
+    draftScript("device_sale","Device sale","Device/parts dropshipped via Logical Wireless, no inventory held; brand-authorization rules apply on TikTok Shop.")],
+  "merchant-world": [
+    draftScript("merchant_invite","Merchant invite","Invite a merchant (never 'vendor'): storefront + BST lead routing, 10% commission, payout hold 7→5→3 days by rank."),
+    draftScript("listing_intake","Listing intake","Merchant identity, category, inventory photos, pricing, fulfilment method. No authenticity claims beyond merchant evidence."),
+    draftScript("buyer_reply","Buyer reply","Answer from listing facts only; stop on sold/opt-out; platform brand rules apply.")],
+  "wear-goods": [
+    draftScript("merchant_invite","Merchant invite","Invite a merchant (never 'vendor'): authenticated, graded listings, 10% commission, escrow-style hold 7→5→3 days by rank."),
+    draftScript("listing_intake","Listing intake","Photos, size, grade (DS/VNDS/9-10), price, authenticity evidence. No authenticity claims beyond evidence."),
+    draftScript("buyer_reply","Buyer reply","Answer from listing/grade facts only; stop on sold/opt-out."),
+    draftScript("authentication_update","Authentication update","Authentication pass/fail status and next step; fail = no forward, no payout.")],
+  "home-build": [
+    draftScript("homeowner_intake","Homeowner intake","Scope, trade, area, timeline, budget. Never claim transport/tools/licence not verified."),
+    draftScript("provider_dispatch","Provider dispatch","Match trade + area to a vetted provider; affiliate bonus agreed before routing."),
+    draftScript("quote_followup","Quote follow-up","Confirm quote, schedule and payment method; stop on booked/opt-out.")],
+  "digital-services": [
+    draftScript("cold_opener","Cold opener","Business, decision-maker, current web presence, one concrete need. Human calls; stop on opt-out."),
+    draftScript("discovery","Discovery","Need, budget signal, timeline, decision process (BANT)."),
+    draftScript("proposal_close","Proposal close","Website $50 deposit / $250 total; deposit before build, final payment before launch. AI/content pricing OPEN — never quote invented prices."),
+    draftScript("ai_receptionist_pitch","AI receptionist pitch","Demo claims must match the real demo; pricing only when approved.")],
+};
 function prog(p: Partial<ProgramConfig> & Pick<ProgramConfig,"slug"|"name"|"sells"|"audience"|"offer"|"commissionRule"> & {pipelineStages?:string[]}): ProgramConfig {
   const depth = PROGRAM_DEPTH[p.slug] || null;
   const pipelineStages = depth ? mainPipeline(depth).stages.map(st=>st.key) : (p.pipelineStages || []);
-  const program = { scripts:[], relasWeights:{...baseRelas}, channels:["mailer","campaigns"], features:{...INTERNAL_FEATURES}, monthlyPriceUsd:EXTERNAL_PROGRAM_MONTHLY_PRICE_USD, aiAssistantIncluded:true as const, definition: SEED_PROGRAM_DEFINITIONS[p.slug] ?? tbdProgramDefinition(p.name), ...universalFor(p.slug, p), ...p, pipelineStages } as ProgramConfig;
+  const scoring = SEED_SCORING[p.slug];
+  const program = { scripts:(p.scripts ?? SEED_SCRIPTS[p.slug] ?? []).map(sc => ({ approved:false, ...sc })),
+    relasWeights:{...(scoring?.relasWeights ?? {})}, channels:[...(scoring?.channels ?? [])], features:{...INTERNAL_FEATURES}, monthlyPriceUsd:EXTERNAL_PROGRAM_MONTHLY_PRICE_USD, aiAssistantIncluded:true as const, definition: SEED_PROGRAM_DEFINITIONS[p.slug] ?? tbdProgramDefinition(p.name), ...universalFor(p.slug, p), ...p, pipelineStages } as ProgramConfig;
   program.pricing = pricingForProgram(program);
+  // Seed scripts are DRAFT until an admin approves exact wording.
+  program.scripts = (program.scripts || []).map(sc => ({ approved:false, ...sc }));
   return program;
 }
 export const DEFAULT_PROGRAM_SLUG = "wholesaling";
@@ -460,7 +561,7 @@ export const SEED_PROGRAMS: ProgramConfig[] = [
     commissionRule:{closedDefinition:"Job payment cleared (membership + residuals are separate ledgers)",payPath:"Homeowner/pro payment + affiliate payout",rateLabel:"$3/mo affiliate residual per pro, 30-day hold"} }),
   prog({ slug:"solar", name:"Solar", sells:"Solar appointments and installs", audience:"Solar setters and closers",
     offer:"Solar consultation / appointment via partner; fulfillment tracked survey→PTO after signing",
-    commissionRule:{closedDefinition:"Install/commission paid by solar partner",payPath:"Solar partner commission",rateLabel:"Hourly + commission (partner terms)"}, channels:["field_mode","campaigns"] }),
+    commissionRule:{closedDefinition:"Install/commission paid by solar partner",payPath:"Solar partner commission",rateLabel:"Hourly + commission (partner terms)"} }),
   prog({ slug:"sofi-referrals", name:"SoFi Referrals", sells:"Guided SoFi product starts, warm network only (Banking/Coach/Invest/Crypto + loan lanes)", audience:"Referral partners with a warm network",
     offer:"8 sub-pipelines (Banking, Coach, Invest, Crypto, 4 loan lanes); friend funds from own bank (P2P/FedNow not eligible); disclose before link",
     commissionRule:{closedDefinition:"Referral bonus paid by SoFi",payPath:"SoFi referral program",rateLabel:"Per SoFi program terms; disclose connection, no self-referral"} }),
@@ -520,8 +621,8 @@ export function validateProgramConfig(input:any, opts:{tier?:TenantTier}={}): {o
     commissionRule:{ closedDefinition:String(input?.commissionRule?.closedDefinition ?? base?.commissionRule.closedDefinition ?? "Paid"),
       payPath:String(input?.commissionRule?.payPath ?? base?.commissionRule.payPath ?? ""),
       rateLabel:String(input?.commissionRule?.rateLabel ?? base?.commissionRule.rateLabel ?? "") },
-    relasWeights:{...baseRelas, ...(input?.relasWeights||base?.relasWeights||{})},
-    channels:Array.isArray(input?.channels)?input.channels.map(String):(base?.channels||["mailer","campaigns"]),
+    relasWeights:{...(base?.relasWeights||{}), ...(input?.relasWeights||{})},
+    channels:Array.isArray(input?.channels)?input.channels.map(String):(base?.channels||[]),
     features:{...INTERNAL_FEATURES, ...(input?.features||base?.features||{})},
     monthlyPriceUsd: Number.isFinite(Number(input?.monthlyPriceUsd)) && Number(input.monthlyPriceUsd)>=0 ? Number(input.monthlyPriceUsd) : (base?.monthlyPriceUsd ?? 50),
     aiAssistantIncluded:true,

@@ -10,6 +10,8 @@ import { apiRequest } from "@/lib/queryClient";
 import { toast } from "sonner";
 import { ScriptEditorDialog } from "@/components/scripts/ScriptEditorDialog";
 import { ScriptPracticeDialog } from "@/components/scripts/ScriptPracticeDialog";
+import { useActiveProgramConfig } from "@/lib/programConfig";
+import { seedProgram } from "@shared/programs";
 
 const CATEGORY_LABELS: Record<string, string> = {
   general: "General", intro: "Intro / Cold Call", followup: "Follow-up",
@@ -32,6 +34,11 @@ export default function Scripts() {
   const [importOpen, setImportOpen] = useState(false);
   const [importText, setImportText] = useState("");
   const qc = useQueryClient();
+  const { slug: activeSlug, programs } = useActiveProgramConfig();
+  // Program script filter: defaults to the active program; "all" shows every
+  // program's DRAFT scripts. DB library scripts below have no program tag.
+  const [programFilter, setProgramFilter] = useState<string>("");
+  const effectiveProgramFilter = programFilter || activeSlug;
 
   const { data, isLoading, refetch } = useQuery<any>({
     queryKey: ["/api/scripts", catFilter, search],
@@ -45,6 +52,14 @@ export default function Scripts() {
   });
 
   const scripts: SI[] = Array.isArray(data?.items) ? data.items : [];
+  const programScripts = programs
+    .filter((p: any) => effectiveProgramFilter === "all" || p.slug === effectiveProgramFilter)
+    .flatMap((p: any) => {
+      const list = Array.isArray(p.scripts) && p.scripts.length ? p.scripts : (seedProgram(p.slug)?.scripts || []);
+      return list.map((sc: any) => ({ ...sc, programSlug: p.slug, programName: p.name }));
+    })
+    .filter((sc: any) => !search
+      || `${sc.label} ${sc.body}`.toLowerCase().includes(search.toLowerCase()));
   const categories: string[] = Array.isArray(data?.categories) ? data.categories : [];
 
   const fmtDur = (s: number) => { if (!s) return "0:00"; const m = Math.floor(s/60); return m + ":" + String(s%60).padStart(2,"0"); };
@@ -79,6 +94,48 @@ export default function Scripts() {
             </Button>
           </div>
         </div>
+
+        <Card>
+          <CardHeader className="pb-3">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div>
+                <CardTitle className="text-base">Program Scripts</CardTitle>
+                <CardDescription>DRAFT topics from program config — not approved wording until an admin approves exact copy.</CardDescription>
+              </div>
+              <select aria-label="Filter program scripts by program"
+                className="flex h-10 rounded-md border border-input bg-background px-3 py-2 text-sm"
+                value={effectiveProgramFilter}
+                onChange={(e) => setProgramFilter(e.target.value)}>
+                <option value="all">All programs</option>
+                {programs.map((p: any) => <option key={p.slug} value={p.slug}>{p.name}</option>)}
+              </select>
+            </div>
+          </CardHeader>
+          <CardContent>
+            {programScripts.length === 0 ? (
+              <div className="text-sm text-muted-foreground py-4 text-center">No program scripts for this filter.</div>
+            ) : (
+              <div className="grid gap-3 grid-cols-1 sm:grid-cols-2 lg:grid-cols-3">
+                {programScripts.map((sc: any) => (
+                  <div key={`${sc.programSlug}:${sc.key}`} className="rounded-md border p-3 min-w-0">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="font-medium text-sm truncate">{sc.label}</div>
+                      <Badge variant={sc.approved ? "default" : "secondary"} className="text-xs whitespace-nowrap">
+                        {sc.approved ? "Approved" : "DRAFT — not approved"}
+                      </Badge>
+                    </div>
+                    <div className="text-xs text-muted-foreground mt-0.5">{sc.programName}</div>
+                    <div className="text-sm text-muted-foreground mt-2">{sc.body}</div>
+                    <Button size="sm" variant="outline" className="mt-2"
+                      onClick={() => { navigator.clipboard.writeText(sc.body || ""); toast.success("Copied!"); }}>
+                      Copy
+                    </Button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </CardContent>
+        </Card>
 
         {importOpen && (
           <Card><CardHeader className="pb-3"><CardTitle className="text-sm">Import Scripts</CardTitle>
