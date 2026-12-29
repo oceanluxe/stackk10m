@@ -177,9 +177,10 @@ export function fillParkedRows<T>(table: ParkedTableKey, rows: T[]): T[] {
 }
 
 /**
- * Replacement for `eq(<table>.programSlug, slug)` while program_slug is
- * parked: prod rows are all implicitly 'wholesaling', so filtering by
- * wholesaling matches everything and any other program matches nothing.
+ * Replacement for `eq(<table>.programSlug, slug)` on tables with no other
+ * program evidence (tasks) while program_slug is parked: those prod rows
+ * are all implicitly 'wholesaling'. Leads/properties DO carry evidence
+ * (tag / notes envelope / intake dedupe) — use the filters below there.
  */
 export function parkedProgramSlugWhere(slug: string): SQL {
   return String(slug || "").trim() === "wholesaling" ? sql`true` : sql`false`;
@@ -199,4 +200,33 @@ export function parkedLeadProgramWhere(slug: string): SQL {
   return sql`(COALESCE(tags, ARRAY[]::text[]) @> ARRAY[${"program:" + clean}]::text[]
     OR COALESCE(notes, '') LIKE ${'%"programSlug":"' + clean + '"%'}
     OR COALESCE(dedupe_key, '') LIKE ${"intake:" + clean + ":%"})`;
+}
+
+/** Property/opportunity program filter while program_slug is parked:
+ *  properties have no tags column, so evidence is the notes envelope or
+ *  the intake dedupe prefix; wholesaling is no other-program evidence. */
+export function parkedPropertyProgramWhere(slug: string): SQL {
+  const clean = String(slug || "").trim().toLowerCase().replace(/[^a-z0-9-]/g, "");
+  if (!clean || clean === "wholesaling") {
+    return sql`((COALESCE(notes, '') NOT LIKE '%"programIntake"%' OR notes LIKE '%"programSlug":"wholesaling"%')
+      AND COALESCE(dedupe_key, '') NOT LIKE 'intake:%')`;
+  }
+  return sql`(COALESCE(notes, '') LIKE ${'%"programSlug":"' + clean + '"%'}
+    OR COALESCE(dedupe_key, '') LIKE ${"intake:" + clean + ":%"})`;
+}
+
+/**
+ * Raw stage-count queries for programPipelineCounts. Never interpolate
+ * the slug VALUE as a column comparison (`WHERE ${slug} = 'wholesaling'`
+ * compared a bound parameter to a literal) and never reference the
+ * parked program_slug column (throws in prod). Counts use the same
+ * evidence filters as program-scoped list queries, so a non-wholesaling
+ * intake lead counts in its own pipeline — not in wholesaling, not zero.
+ * REVERT with this module: filter `program_slug = ${slug}` on both tables.
+ */
+export function parkedProgramStageCountQueries(slug: string): { leads: SQL; properties: SQL } {
+  return {
+    leads: sql`SELECT status FROM leads WHERE ${parkedLeadProgramWhere(slug)} AND archived_at IS NULL`,
+    properties: sql`SELECT stage FROM properties WHERE ${parkedPropertyProgramWhere(slug)}`,
+  };
 }

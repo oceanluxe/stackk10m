@@ -180,15 +180,14 @@ async function executeAction(event: AutomationEvent, automationName: string, act
         if (email) {
           // Automation email respects unsubscribe suppression and carries a
           // signed unsubscribe footer (P0 slice 5); fail closed. Sent via
-          // the email router (provider selection); the router has no
-          // custom-header support yet, so List-Unsubscribe headers are not
-          // forwarded — the signed link in the footer body still ships.
+          // the email router with the List-Unsubscribe headers forwarded
+          // to the provider, not just the footer link.
           const decision = await checkEmailContactable(email);
           if (!decision.allowed) {
             delivery.email = { ok: false, skipped: true, error: decision.message, code: decision.code };
           } else {
             const footered = withUnsubscribeFooter({ to: email, text: description || "" });
-            const sent = await sendEmail({ to: email, subject: title, text: footered.text, html: footered.html });
+            const sent = await sendEmail({ to: email, subject: title, text: footered.text, html: footered.html, headers: footered.headers });
             delivery.email = { ok: true, id: sent.id };
           }
         } else {

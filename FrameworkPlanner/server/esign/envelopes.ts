@@ -41,6 +41,9 @@ import {
 } from "./ceremony.js";
 import {
   ESIGN_CONSENT_TEXT,
+  ESIGN_CONSENT_TEXT_ES,
+  esignConsentTextForLanguage,
+  normalizeEsignLanguage,
   createEnvelopeSchema,
   signEnvelopeSchema,
   type CertificateInfo,
@@ -371,7 +374,8 @@ export async function sendEnvelope(envelopeId: number, userId: number, baseUrl: 
 // ---------------------------------------------------------------------------
 // Public signer context
 // ---------------------------------------------------------------------------
-export async function getSignerContext(token: string) {
+export async function getSignerContext(token: string, lang?: unknown) {
+  const language = normalizeEsignLanguage(lang);
   const { env, signer, claims } = await resolveToken(token);
   const access = canAccessSignerLink(env as any, signer as any, claims);
   if (!access.ok) {
@@ -395,7 +399,9 @@ export async function getSignerContext(token: string) {
     signer: publicSigner(signer),
     signers: allSigners.map((s) => ({ id: s.id, name: s.name, role: s.role, status: s.status, signingOrder: s.signingOrder })),
     document: { id: (doc as any)?.id, title: (doc as any)?.title, content: String((doc as any)?.content || "") },
-    consentText: ESIGN_CONSENT_TEXT,
+    consentText: esignConsentTextForLanguage(language),
+    consentTexts: { en: ESIGN_CONSENT_TEXT, es: ESIGN_CONSENT_TEXT_ES },
+    consentLanguage: language,
   };
 }
 
@@ -460,17 +466,20 @@ export async function signWithToken(token: string, rawInput: unknown, reqMeta: {
   }
 
   const now = new Date();
+  const consentLanguage = normalizeEsignLanguage(input.consentLanguage ?? input.language);
   await db.update(contractSigners).set({
     status: "signed",
     signedAt: now,
     consentAt: now,
-    consentText: ESIGN_CONSENT_TEXT,
+    consentText: esignConsentTextForLanguage(consentLanguage),
     signatureImageBase64: imageBase64,
     signatureSvg: input.signatureSvg ?? null,
     signatureMetadataJson: JSON.stringify({
       signatureType: input.signatureType,
       signatureText: input.signatureType === "typed" ? signatureText : null,
       legalName: input.legalName,
+      language: consentLanguage,
+      consentLanguage,
       ip: reqMeta.ip ?? null,
       userAgent: reqMeta.userAgent ?? null,
     }),
@@ -482,6 +491,8 @@ export async function signWithToken(token: string, rawInput: unknown, reqMeta: {
     name: signer.name,
     signatureType: input.signatureType,
     legalName: input.legalName,
+    language: consentLanguage,
+    consentLanguage,
   }, { actorType: "signer", ip: reqMeta.ip ?? null, userAgent: reqMeta.userAgent ?? null });
 
   const refreshed = await getSigners(env.id);
@@ -509,7 +520,7 @@ export async function signWithToken(token: string, rawInput: unknown, reqMeta: {
     }
   }
 
-  return { ok: true, envelopeId: env.id, status: nextStatus, certificate };
+  return { ok: true, envelopeId: env.id, status: nextStatus, certificate, consentLanguage };
 }
 
 // ---------------------------------------------------------------------------
@@ -604,7 +615,13 @@ async function finalizeEnvelope(envelopeId: number, reqMeta: { ip?: string; user
 // ---------------------------------------------------------------------------
 // Decline / void / expire
 // ---------------------------------------------------------------------------
-export async function declineWithToken(token: string, reason: string | undefined, reqMeta: { ip?: string; userAgent?: string }) {
+export async function declineWithToken(
+  token: string,
+  reason: string | undefined,
+  reqMeta: { ip?: string; userAgent?: string },
+  language?: unknown,
+) {
+  const consentLanguage = normalizeEsignLanguage(language);
   const { env, signer, claims } = await resolveToken(token);
   const access = canAccessSignerLink(env as any, signer as any, claims);
   if (!access.ok) throw new EsignError("bad_token", "This signing link is no longer valid.", 404);
@@ -617,6 +634,7 @@ export async function declineWithToken(token: string, reason: string | undefined
 
   await audit((env as any).contractId, "esign.signer_declined", {
     envelopeId: env.id, signerId: signer.id, name: signer.name, reason: reason || null,
+    language: consentLanguage,
   }, { actorType: "signer", ip: reqMeta.ip ?? null, userAgent: reqMeta.userAgent ?? null });
 
   // If no signable signers remain, void the envelope.
@@ -745,6 +763,8 @@ export async function buildCertificate(envelopeId: number): Promise<CertificateI
         ip: meta.ip ?? null,
         userAgent: meta.userAgent ?? null,
         consentAt: s.consentAt ? new Date(s.consentAt).toISOString() : null,
+        consentLanguage: meta.consentLanguage
+          ? normalizeEsignLanguage(meta.consentLanguage) : null,
       };
     }),
     auditChainHead: chain.head,

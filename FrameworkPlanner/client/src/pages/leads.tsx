@@ -1127,6 +1127,46 @@ export default function Leads() {
     return (leads || []).find((l: any) => l.id === selectedLeadId) || null;
   }, [leads, selectedLeadId]);
 
+  // Editable per-program custom fields in the lead sheet. Draft is keyed by
+  // lead id so switching leads never carries values across records. Save
+  // PATCHes customFields only (server validates against program defs,
+  // required fields included) — no other lead field is touched.
+  const [customFieldDraft, setCustomFieldDraft] = useState<{ leadId: number; values: Record<string, unknown> } | null>(null);
+  const [savingCustomFields, setSavingCustomFields] = useState(false);
+  const leadCustomFieldDefs = (activeProgramConfig.customFields || []).filter((d: any) => d.entity === "lead");
+  const leadCustomFieldValues: Record<string, unknown> =
+    customFieldDraft && selectedLead && customFieldDraft.leadId === selectedLead.id
+      ? customFieldDraft.values
+      : ((selectedLead as any)?.customFields || {});
+  const saveLeadCustomFields = async () => {
+    if (!selectedLead) return;
+    const values: Record<string, unknown> = {};
+    for (const d of leadCustomFieldDefs) {
+      const v = leadCustomFieldValues[d.key];
+      if (v !== undefined && v !== null && v !== "") values[d.key] = v;
+    }
+    const missing = leadCustomFieldDefs
+      .filter((d: any) => d.required && (values[d.key] === undefined || values[d.key] === ""))
+      .map((d: any) => d.label);
+    if (missing.length) {
+      toast({ title: "Required fields missing", description: missing.join(", "), variant: "destructive" });
+      return;
+    }
+    setSavingCustomFields(true);
+    try {
+      const res = await apiRequest("PATCH", `/api/leads/${selectedLead.id}`, { customFields: values });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(json?.message || "Failed to save fields");
+      setCustomFieldDraft(null);
+      queryClient.invalidateQueries({ queryKey: ["leads"] });
+      toast({ title: "Fields saved" });
+    } catch (e: any) {
+      toast({ title: "Save failed", description: e?.message || "Unknown error", variant: "destructive" });
+    } finally {
+      setSavingCustomFields(false);
+    }
+  };
+
   // Ticket 12 — manual lead assignment
   const { data: assignUsersData } = useQuery({
     queryKey: ["/api/users"],
@@ -2614,7 +2654,17 @@ export default function Leads() {
                 </div>
               </div>
 
-              <CustomFields defs={activeProgramConfig.customFields} entity="lead" values={(selectedLead as any).customFields} />
+              {leadCustomFieldDefs.length > 0 && (
+                <div className="space-y-2">
+                  <CustomFields defs={activeProgramConfig.customFields} entity="lead"
+                    values={leadCustomFieldValues}
+                    onChange={(next) => setCustomFieldDraft({ leadId: selectedLead.id, values: next })} />
+                  <Button size="sm" variant="outline" disabled={savingCustomFields || !customFieldDraft}
+                    onClick={saveLeadCustomFields}>
+                    {savingCustomFields ? "Saving…" : "Save program fields"}
+                  </Button>
+                </div>
+              )}
               {(selectedLead as any).programFields && Object.keys((selectedLead as any).programFields).length > 0 && (
                 <div className="grid grid-cols-2 gap-3 text-sm" data-testid="lead-program-fields">
                   {Object.entries((selectedLead as any).programFields).map(([k, v]) => (

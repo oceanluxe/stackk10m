@@ -184,7 +184,12 @@ describe("Phase A universal program framework", () => {
     const v = validateProgramConfig({ slug:"solar", name:"Solar", customFields:many }, { tier:"external" });
     expect(v.ok).toBe(false);
     const defs = seedProgram("sofi-referrals")!.customFields;
-    expect(validateCustomFieldValues(defs, "lead", { product_interest:"Banking" }).ok).toBe(true);
+    // Intake-required SoFi fields are required:true (Dec 29, 2026): product
+    // interest alone no longer validates; the full required set does.
+    expect(validateCustomFieldValues(defs, "lead", { product_interest:"Banking" }).ok).toBe(false);
+    expect(validateCustomFieldValues(defs, "lead", { product_interest:"Banking",
+      direct_relationship_basis:"Friend", disclosure_given:true,
+      existing_sofi_product_check:"None" }).ok).toBe(true);
     expect(validateCustomFieldValues(defs, "lead", { product_interest:"Nope" }).ok).toBe(false);
     expect(validateCustomFieldValues(defs, "lead", { unknown:1 }).ok).toBe(false);
     const mig = readFileSync(new URL("../migrations/parked-2026-12-15/0116_universal_program_phase_a.sql", import.meta.url), "utf8");

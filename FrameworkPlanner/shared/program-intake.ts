@@ -27,14 +27,14 @@ export const INTAKE_FIELD_ALIASES: Record<string, string[]> = {
   homeownerName: ["homeownerName", "ownerName", "name", "title"],
   utility: ["utility"], monthlyBill: ["monthlyBill", "monthly_bill", "utility_bill", "utilityBill"],
   friendName: ["friendName", "ownerName", "name", "title"],
-  directRelationshipBasis: ["directRelationshipBasis", "relationship", "relationshipBasis"],
+  directRelationshipBasis: ["directRelationshipBasis", "direct_relationship_basis", "relationship", "relationshipBasis"],
   productFit: ["productFit", "product_interest", "productInterest", "product"],
   disclosureGiven: ["disclosureGiven", "disclosure_given", "disclosure"],
   existingSofiProductCheck: ["existingSofiProductCheck", "existing_sofi_product_check", "existingProductCheck"],
   deviceModel: ["deviceModel", "device_model"],
   issue: ["issue"],
   contact: ["contact", "ownerPhone", "phone", "ownerEmail", "email"],
-  merchantIdentity: ["merchantIdentity", "ownerName", "name", "title", "merchantName"],
+  merchantIdentity: ["merchantIdentity", "merchant_identity", "ownerName", "name", "title", "merchantName"],
   category: ["category"],
   inventoryPhotos: ["inventoryPhotos", "photos", "inventory_photos"],
   pricing: ["pricing", "price"],
@@ -45,7 +45,7 @@ export const INTAKE_FIELD_ALIASES: Record<string, string[]> = {
   authenticityEvidence: ["authenticityEvidence", "authenticity_evidence"],
   scope: ["scope"], area: ["area", "serviceArea", "service_area"],
   timeline: ["timeline"], budget: ["budget", "budgetSignal"],
-  businessName: ["businessName", "ownerName", "name", "title"],
+  businessName: ["businessName", "business_name", "ownerName", "name", "title"],
   decisionMaker: ["decisionMaker", "decision_maker"],
   currentWebPresence: ["currentWebPresence", "current_site", "currentSite", "current_web_presence"],
   need: ["need"],
@@ -124,6 +124,44 @@ export function collectProgramFields(
         : present(cf?.[alias]) ? cf[alias] : undefined;
       if (fieldSatisfied(field, v)) { out[field] = v; break; }
       if (present(v) && out[field] === undefined) out[field] = v; // keep explicit false for the record
+    }
+  }
+  return out;
+}
+
+/** Fill custom-field values from the same fact entered once as a program
+ *  intake field. Required custom fields (shared/programs.ts) mirror the
+ *  intake required fields under snake_case keys (service_area,
+ *  merchant_identity, disclosure_given, …); a caller who supplied the
+ *  canonical intake field (serviceArea, merchantIdentity,
+ *  disclosureGiven) must not be rejected for omitting the duplicate
+ *  snake_case copy. Explicit customFields always win; only defs for the
+ *  entity are filled, so unknown keys are never invented. */
+export function fillCustomFieldsFromProgramFields(
+  defs: Array<{ entity: string; key: string; type?: string }> | null | undefined,
+  entity: string,
+  values: Record<string, any> | null | undefined,
+  body: Record<string, any> | null | undefined,
+  programFields: Record<string, unknown> | null | undefined,
+): Record<string, any> {
+  const out: Record<string, any> = { ...(values || {}) };
+  const b = body || {};
+  const pf = programFields || {};
+  for (const def of defs || []) {
+    if (def.entity !== entity || present(out[def.key])) continue;
+    // Canonical intake fields whose alias list contains this def key,
+    // plus the def key itself as a top-level/programFields key.
+    const candidates = [def.key];
+    for (const [canonical, aliases] of Object.entries(INTAKE_FIELD_ALIASES))
+      if (aliases.includes(def.key) || canonical === def.key) candidates.push(canonical, ...aliases);
+    for (const c of candidates) {
+      const v = present(pf[c]) ? pf[c] : present(b[c]) ? b[c]
+        : present((b.programFields || {})[c]) ? b.programFields[c] : undefined;
+      // A free-text intake value ("$250 ok") must not poison a numeric
+      // custom field; explicit customFields are still validated strictly.
+      if (present(v) && (def.type === "number" || def.type === "money")
+        && !Number.isFinite(Number(String(v).replace(/[$,]/g, "")))) continue;
+      if (present(v)) { out[def.key] = v; break; }
     }
   }
   return out;
@@ -228,6 +266,8 @@ export type ProgramEnvelope = {
   permalink?: string | null;
   score?: unknown;
   missingRequired?: string[];
+  /** Identity fields that are labelled not-provided markers, not real data. */
+  placeholders?: string[];
   quickAdd?: boolean;
   intake?: boolean;
 };

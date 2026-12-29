@@ -17,6 +17,9 @@ export type TelnyxEmailInput = {
   from?: string | null;
   /** Stable key for safe retries (UUID recommended). Auto-generated when omitted. */
   idempotencyKey?: string | null;
+  /** Custom message headers (Telnyx `headers` body field, write-only).
+   *  Callers go through email-router, which sanitizes these first. */
+  headers?: Record<string, string> | null;
 };
 
 export type TelnyxEmailSendResult = {
@@ -131,6 +134,7 @@ export async function sendTelnyxEmail(input: TelnyxEmailInput): Promise<TelnyxEm
   };
   if (input.text) body.text_body = String(input.text);
   if (input.html) body.html_body = String(input.html);
+  if (input.headers && Object.keys(input.headers).length) body.headers = input.headers;
 
   const headers: Record<string, string> = {
     Authorization: `Bearer ${key}`,

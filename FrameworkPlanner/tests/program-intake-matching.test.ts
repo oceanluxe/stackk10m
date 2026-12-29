@@ -18,7 +18,7 @@ import {
   hydrateProgramRow, leadIdentityForProgram, missingRequiredIntakeFields,
   readProgramEnvelope, resolveProgramStage, withProgramEnvelope,
 } from "../shared/program-intake";
-import { computeProgramCalculator } from "../shared/program-calculator";
+import { runProgramCalculator } from "../shared/program-calculators";
 
 const NINE = ["wholesaling", "working-pros", "solar", "sofi-referrals", "tech-devices",
   "merchant-world", "wear-goods", "home-build", "digital-services"];
@@ -113,10 +113,15 @@ describe("program intake matching (pure)", () => {
   it("required custom fields enforced when values absent ({})", () => {
     const wp = seedProgram("working-pros")!;
     expect(validateCustomFieldValues(wp.customFields, "lead", {}).ok).toBe(false);
-    expect(validateCustomFieldValues(wp.customFields, "lead", { trade: "plumbing" }).ok).toBe(true);
+    // Recheck required set: trade + service_area + source + permalink.
+    expect(validateCustomFieldValues(wp.customFields, "lead", { trade: "plumbing" }).ok).toBe(false);
+    expect(validateCustomFieldValues(wp.customFields, "lead",
+      { trade: "plumbing", service_area: "Providence RI", source: "nextdoor", permalink: "https://example.com/p/1" }).ok).toBe(true);
     const wear = seedProgram("wear-goods")!;
     expect(validateCustomFieldValues(wear.customFields, "opportunity", { grade: "DS" }).ok).toBe(false);
-    expect(validateCustomFieldValues(wear.customFields, "opportunity", { grade: "DS", size: "10" }).ok).toBe(true);
+    expect(validateCustomFieldValues(wear.customFields, "opportunity", { grade: "DS", size: "10" }).ok).toBe(false);
+    expect(validateCustomFieldValues(wear.customFields, "opportunity",
+      { grade: "DS", size: "10", photos: "https://example.com/w.jpg", price: 180, authenticity_evidence: "receipt" }).ok).toBe(true);
   });
 
   it("every program seeds DRAFT scripts, none approved", () => {
@@ -131,65 +136,68 @@ describe("program intake matching (pure)", () => {
 });
 
 describe("program calculator formulas", () => {
+  // Canonical math is shared/program-calculators.ts (recheck): EST only,
+  // unknown rates stay null/text, never invented defaults.
   const val = (r: any, k: string) => r.outputs.find((o: any) => o.key === k)?.value;
   it("mao (wholesaling only formula)", () => {
-    const r = computeProgramCalculator("mao", { arv: 200000, repairs: 30000, assignment_fee: 10000 });
-    expect(val(r, "mao")).toBe(110000);
+    const r = runProgramCalculator("mao", { arv: 200000, repairs: 30000, assignment_fee: 10000 });
+    expect(val(r, "mao")).toBe(100000); // 70% ARV - repairs - fee
     expect(val(r, "offer_price")).toBe(100000);
   });
   it("job_quote", () => {
-    const r = computeProgramCalculator("job_quote", { job_value: 1000, materials: 200, lead_fee_pct: 10 });
-    expect(val(r, "quote")).toBe(1200);
-    expect(val(r, "affiliate_split")).toBe(120);
-    expect(val(r, "pro_payout")).toBe(1080);
-    const hourly = computeProgramCalculator("job_quote", { labor_hours: 4, labor_rate: 75, materials: 50 });
-    expect(val(hourly, "quote")).toBe(350);
+    const r = runProgramCalculator("job_quote", { job_value: 1000, materials: 200, affiliate_pct: 10 });
+    expect(val(r, "quote")).toBe(1000);
+    expect(val(r, "affiliate_split")).toBe(100);
+    expect(val(r, "pro_payout")).toBe(700);
   });
   it("solar_estimate caps savings at bill; commission unknown without partner terms", () => {
-    const r = computeProgramCalculator("solar_estimate", { utility_bill: 210, system_size_kw: 8 });
-    expect(val(r, "monthly_production_kwh")).toBe(960);
+    const r = runProgramCalculator("solar_estimate",
+      { utility_bill: 210, system_size_kw: 8, est_monthly_production_kwh: 960, utility_rate_per_kwh: 0.30 });
     expect(val(r, "savings_estimate")).toBe(210);
     expect(val(r, "commission_estimate")).toBeNull();
     expect(r.warnings.join(" ")).toMatch(/partner/i);
-    const withRate = computeProgramCalculator("solar_estimate",
-      { utility_bill: 400, system_size_kw: 8, commission_per_watt: 0.35 });
+    const noProduction = runProgramCalculator("solar_estimate", { utility_bill: 210, system_size_kw: 8 });
+    expect(val(noProduction, "savings_estimate")).toBeNull(); // not estimated here
+    const withRate = runProgramCalculator("solar_estimate",
+      { utility_bill: 400, system_size_kw: 8, commission_per_kw: 350 });
     expect(val(withRate, "commission_estimate")).toBe(2800);
   });
-  it("repair_quote $45/hr + parts, deposit = parts", () => {
-    const r = computeProgramCalculator("repair_quote", { labor_hours: 1.5, parts_cost: 80 });
+  it("repair_quote $45/hr + parts", () => {
+    const r = runProgramCalculator("repair_quote", { labor_hours: 1.5, parts_cost: 80 });
     expect(val(r, "labor")).toBe(67.5);
     expect(val(r, "quote")).toBe(147.5);
-    expect(val(r, "deposit")).toBe(80);
   });
-  it("merchant_margin 10% commission + payout", () => {
-    const r = computeProgramCalculator("merchant_margin", { sale_price: 200, cost: 120, shipping: 10 });
+  it("merchant_margin 10% commission + payout + hold", () => {
+    const r = runProgramCalculator("merchant_margin", { sale_price: 200, cost: 120 });
     expect(val(r, "margin")).toBe(80);
     expect(val(r, "commission_10pct")).toBe(20);
-    expect(val(r, "payout")).toBe(190);
-    expect(val(r, "merchant_profit")).toBe(70);
+    expect(val(r, "merchant_payout")).toBe(180);
+    expect(val(r, "hold_days")).toBe(7);
   });
   it("project_quote $50 deposit / $250 build defaults stated", () => {
-    const r = computeProgramCalculator("project_quote", {});
+    const r = runProgramCalculator("project_quote", {});
     expect(val(r, "quote")).toBe(250);
     expect(val(r, "deposit")).toBe(50);
     expect(val(r, "balance")).toBe(200);
-    expect(r.assumptions.join(" ")).toMatch(/OPEN/);
+    expect(r.warnings.join(" ")).toMatch(/OPEN/);
   });
-  it("referral_bonus banking tiers + other lanes separate currencies", () => {
-    const banking = computeProgramCalculator("referral_bonus",
+  it("referral_bonus banking tiers + other lanes never blended into cash", () => {
+    const banking = runProgramCalculator("referral_bonus",
       { product: "Banking", deposit_amount: 6000, funding_channel: "ach" });
     expect(val(banking, "bonus_estimate")).toBe(175);
-    const p2p = computeProgramCalculator("referral_bonus",
+    const p2p = runProgramCalculator("referral_bonus",
       { product: "Banking", deposit_amount: 6000, funding_channel: "zelle" });
     expect(val(p2p, "bonus_estimate")).toBe(0);
-    const coach = computeProgramCalculator("referral_bonus", { product: "Coach" });
-    expect(coach.outputs[0]).toMatchObject({ value: 1000, unit: "points" });
-    const crypto = computeProgramCalculator("referral_bonus", { product: "Crypto" });
-    expect(crypto.outputs[0]).toMatchObject({ value: 50, unit: "sofid" });
+    const coach = runProgramCalculator("referral_bonus", { product: "Coach" });
+    expect(coach.outputs[0].value).toBeNull();
+    expect(coach.outputs[0].text).toMatch(/1,000 points/);
+    const crypto = runProgramCalculator("referral_bonus", { product: "Crypto" });
+    expect(crypto.outputs[0].value).toBeNull();
+    expect(crypto.outputs[0].text).toMatch(/SOFID/);
   });
   it("each seed program's formulaKey computes", () => {
     for (const p of SEED_PROGRAMS) {
-      const r = computeProgramCalculator(p.calculator.formulaKey, { amount: 100, arv: 1000, sale_price: 100, utility_bill: 100, system_size_kw: 5, deposit_amount: 100 });
+      const r = runProgramCalculator(p.calculator.formulaKey, { amount: 100, arv: 1000, sale_price: 100, utility_bill: 100, system_size_kw: 5, deposit_amount: 100 });
       expect(r.outputs.length, p.slug).toBeGreaterThan(0);
       expect(r.formulaKey).toBe(p.calculator.formulaKey);
     }
@@ -271,13 +279,17 @@ describe("program intake over HTTP (mocked storage)", () => {
       .send({ programSlug: "solar", source: "x", homeownerName: "Sue", address: "2 Solar Way" });
     expect(solar.status).toBe(422);
     expect(solar.body.missing).toEqual(expect.arrayContaining(["utility", "monthlyBill"]));
-    // working-pros trade is a required custom field: omitting customFields
-    // entirely cannot dodge it even when trade is top-level... top-level
-    // trade satisfies intake, custom required still enforced on create.
+    // Required custom fields are satisfied by the same fact entered once
+    // as a canonical intake field (trade/serviceArea/permalink -> trade/
+    // service_area/permalink) and persisted under the def keys — omitting
+    // the duplicate snake_case copy is not a rejection.
     const wp = await request(app).post("/api/leads").set("Authorization", `Bearer ${token}`)
       .send({ programSlug: "working-pros", source: "nextdoor", ...VALID_INTAKE["working-pros"] });
-    expect(wp.status).toBe(422);
-    expect(wp.body.message).toMatch(/Trade is required/);
+    expect(wp.status, JSON.stringify(wp.body)).toBe(201);
+    expect(wp.body.customFields).toMatchObject({
+      trade: "plumbing", service_area: "Providence RI", source: "nextdoor",
+      permalink: "https://example.com/post/1",
+    });
   });
 
   it("dialer quick-add: phone-only lead labelled, missing fields recorded", async () => {
@@ -327,10 +339,10 @@ describe("program intake over HTTP (mocked storage)", () => {
       .send({ programSlug: "wear-goods", address: "Jordan 1 DS size 10" });
     expect(wear.status).toBe(422); // required custom fields grade/size absent
     const wearOk = await request(app).post("/api/opportunities").set("Authorization", `Bearer ${token}`)
-      .send({ programSlug: "wear-goods", address: "Jordan 1 DS size 10", customFields: { grade: "DS", size: "10" } });
+      .send({ programSlug: "wear-goods", address: "Jordan 1 DS size 10", customFields: { grade: "DS", size: "10", photos: "https://example.com/w.jpg", price: 180, authenticity_evidence: "receipt" } });
     expect(wearOk.status, JSON.stringify(wearOk.body)).toBe(201);
     expect(wearOk.body.stage).toBe("listed");
-    expect(wearOk.body.customFields).toMatchObject({ grade: "DS", size: "10" });
+    expect(wearOk.body.customFields).toMatchObject({ grade: "DS", size: "10", price: 180 });
   });
 
   it("calculator route branches on formulaKey per program", async () => {
@@ -356,8 +368,11 @@ describe("program intake over HTTP (mocked storage)", () => {
     expect(sofi.pipelines).toHaveLength(8);
     expect(sofi.intake.requiredFields).toContain("disclosureGiven");
     expect(sofi.calculator.formulaKey).toBe("referral_bonus");
-    expect(sofi.scripts.length).toBeGreaterThan(2);
-    expect(sofi.scripts.every((s: any) => s.approved === false)).toBe(true);
+    // Public catalog: script count/draft status only, never bodies.
+    expect(sofi.scripts.count).toBeGreaterThan(2);
+    expect(sofi.scripts.draftCount).toBe(sofi.scripts.count);
+    expect(sofi.scripts.status).toBe("draft");
+    expect(JSON.stringify(sofi)).not.toContain("DRAFT (not approved)");
     const homeBuild = res.body.programs.find((p: any) => p.slug === "home-build");
     expect(homeBuild.pricing.purchasable).toBe(false); // DRAFT/TBD offer stays honest
   });

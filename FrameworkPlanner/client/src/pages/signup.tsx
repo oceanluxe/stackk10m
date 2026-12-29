@@ -83,7 +83,7 @@ export default function Signup() {
           <CardTitle className="text-3xl font-bold">Join Luxe RM</CardTitle>
           <CardDescription>
             {program
-              ? `Create your account to start with ${program.name} — your workspace and onboarding tasks will be set up for you.`
+              ? `Create your account to start with ${program.name} — external workspaces are $50/month per program (billing setup pending, no charge today); Ocean Luxe internal signups via team invite, admin, or @oceanluxe.org email are free.`
               : 'Create your employee account'}
           </CardDescription>
         </CardHeader>

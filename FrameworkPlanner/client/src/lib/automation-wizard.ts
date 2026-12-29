@@ -121,11 +121,23 @@ export type WizardAction = { actionType: string; config: Record<string, string |
 export type AutomationWizardInput = {
   name: string;
   description: string;
-  enabled: boolean;
+  /** Explicit enable only. Omitted/false = created disabled (draft):
+   *  no automation — and no outreach/webhook — fires by default. */
+  enabled?: boolean;
   trigger: string;
   conditions: WizardCondition[];
   actions: WizardAction[];
 };
+
+/** New automations start disabled/draft; enabling is an explicit act
+ *  (review-step switch or the list toggle after creation). */
+export const DEFAULT_AUTOMATION_ENABLED = false;
+export function emptyAutomationForm(): Required<AutomationWizardInput> {
+  return {
+    name: "", description: "", enabled: DEFAULT_AUTOMATION_ENABLED,
+    trigger: AUTOMATION_TRIGGERS[0].value, conditions: [], actions: [],
+  };
+}
 
 /**
  * Build the exact payload accepted by POST /api/automations.
@@ -137,7 +149,7 @@ export function buildAutomationPayload(input: AutomationWizardInput) {
   return {
     name: input.name.trim(),
     description: input.description.trim() || null,
-    enabled: input.enabled,
+    enabled: input.enabled === true,
     triggers: [{ eventType: input.trigger, config: {} }],
     condition: { op: "and", rules: conditions.map((c) => ({ field: c.field, op: c.op, value: c.value.trim() })) },
     actions: (input.actions || []).map((a, idx) => ({ actionType: a.actionType, config: a.config, sortOrder: idx })),

@@ -2361,7 +2361,7 @@ export const automations = pgTable("automations", {
   teamId: integer("team_id").notNull(),
   name: varchar("name", { length: 120 }).notNull(),
   description: text("description"),
-  enabled: boolean("enabled").default(true),
+  enabled: boolean("enabled").default(false), // draft by default; explicit enable only
   createdAt: timestamp("created_at").defaultNow(),
   updatedAt: timestamp("updated_at").defaultNow(),
 });

@@ -186,7 +186,12 @@ export const PROGRAM_DEPTH: Record<string, ProgramDepth> = {
         s("interconnection", "Interconnection", "Application signed by utility account holder", "Utility agreement executed (unsigned = no PTO)", { requiresDocuments: ["interconnection_agreement"] }),
         s("install", "Install", "Permit + interconnection ready", "Install complete"),
         s("inspection", "Inspection", "Install complete", "Inspection sign-off"),
-        s("pto", "PTO", "Inspection passed", "Permission to operate letter received", { kind: "closed_paid" }),
+        // PTO is fulfillment completion, NOT closed-paid: commission paid
+        // is the sales pipeline's closed_paid event and may land before,
+        // at, or after PTO per partner plan. kind stays "open" so stage
+        // advance never demands payment evidence and counts never read
+        // PTO as closed-paid.
+        s("pto", "PTO", "Inspection passed", "Permission to operate letter received; commission paid is tracked separately on the sales pipeline", { kind: "open" }),
         dead("Fulfillment Dead"),
       ]},
     ],

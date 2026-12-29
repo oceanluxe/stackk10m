@@ -5,24 +5,37 @@
 //   2. membership      program_members row for the new user (idempotent)
 //   3. starter tasks   A2P checklist, AI Training, approve scripts, first
 //                      list import — program-tagged, deduped by marker
-//   4. tenant config   tenant_configs row (internal/free tier, no billing)
-//                      with activation/onboarding state merged in
+//   4. tenant config   tenant_configs row with activation/onboarding state
+//                      merged in. Tier is FAIL-CLOSED (verifier gap,
+//                      2026-12-29): a ?program= signup is EXTERNAL
+//                      ($50/mo per program, billing pending) unless there is
+//                      explicit internal evidence — a team invite, an
+//                      admin/super-admin, or an internal flag the caller
+//                      verified (e.g. an @oceanluxe.org address). A generic
+//                      employee/access code alone is NOT internal evidence
+//                      for a program signup.
 //   5. state record    global_activity_logs entry carrying the final
 //                      status, so a pre-migration "pending" is durable
 //                      even when tenant_configs/program_members don't exist
 //                      yet (parked migrations 0114/0115).
 //
-// Tier policy: a tenant row is only CREATED (as internal) for a personal
-// team created here. Joining an existing team never flips that team's
-// tier — resolveTenant fails closed to external when no row exists, and
-// signup must not defeat that. An existing row only gets its activation
-// state merged; tier/branding are untouched. No billing is charged.
+// Tier policy: a tenant row is only CREATED for a personal team created
+// here, at the decided tier (external pending billing by default, internal
+// only with the evidence above). Joining an existing team never flips that
+// team's tier — an existing internal team's row is untouched apart from the
+// activation merge, and resolveTenant fails closed to external when no row
+// exists. No billing is charged here; external billing stays
+// "pending_billing" / not_configured until a real checkout exists.
 //
 // The store is injected so unit tests run against fakes (no prod DB).
 import crypto from "node:crypto";
 import { sql, type SQL } from "drizzle-orm";
-import { seedProgram } from "../../../shared/programs.js";
-import { normalizeActivation, type ActivationState } from "../../../shared/tenant.js";
+import {
+  EXTERNAL_PROGRAM_MONTHLY_PRICE_USD, seedProgram, type BillingStatus,
+} from "../../../shared/programs.js";
+import {
+  normalizeActivation, type ActivationState, type TenantTier,
+} from "../../../shared/tenant.js";
 
 export type ProvisioningStepStatus = "done" | "pending" | "skipped" | "failed";
 
@@ -37,11 +50,18 @@ export interface StarterTaskDef {
   marker: string;
 }
 
+export type SignupBilling = "none" | "pending_billing";
+
 export interface OnboardingState {
   programSlug: string;
   programName: string;
-  tier: "internal";
-  billing: "none";
+  tier: TenantTier;
+  billing: SignupBilling;
+  /** $50/mo per program external; $0 internal. */
+  monthlyPriceUsd: number;
+  billingStatus: BillingStatus;
+  /** Why internal was granted; null for external. */
+  internalReason: string | null;
   status: "provisioned" | "pending";
   starterTaskKeys: string[];
   source: "signup";
@@ -53,7 +73,11 @@ export interface SignupProvisioningResult {
   programName: string;
   teamId: number | null;
   createdTeam: boolean;
-  tier: "internal";
+  tier: TenantTier;
+  billing: SignupBilling;
+  monthlyPriceUsd: number;
+  billingStatus: BillingStatus;
+  internalReason: string | null;
   /** "pending" whenever any step is incomplete (e.g. pre-migration). */
   status: "provisioned" | "pending";
   steps: {
@@ -85,13 +109,15 @@ export interface SignupProvisioningStore {
     dueAt: Date;
   }): Promise<boolean>;
   /**
-   * Merge activation state into tenant_configs. Creates the row as
-   * internal/free only when allowCreate (personal team). Returns
-   * "absent" when no row exists and creation is not allowed.
+   * Merge activation state into tenant_configs. Creates the row at
+   * `tier` only when allowCreate (personal team); an existing row's tier
+   * is never changed here. Returns "absent" when no row exists and
+   * creation is not allowed.
    */
   upsertTenantActivation(input: {
     teamId: number;
     userId: number;
+    tier: TenantTier;
     allowCreate: boolean;
     merge: (existing: unknown) => Record<string, unknown>;
   }): Promise<"created" | "existing" | "absent">;
@@ -104,6 +130,46 @@ export function normalizeProgramSlug(raw: unknown): string | null {
   const slug = raw.trim().toLowerCase();
   if (!slug) return null;
   return seedProgram(slug)?.slug ?? null;
+}
+
+export interface SignupTierDecision {
+  tier: TenantTier;
+  billing: SignupBilling;
+  monthlyPriceUsd: number;
+  billingStatus: BillingStatus;
+  internalReason: string | null;
+}
+
+/** Fail-closed tier decision for a ?program= signup. Internal/free only
+ *  with explicit evidence: joined via a team invite, admin/super-admin,
+ *  or a caller-verified internal flag (e.g. @oceanluxe.org email). Every
+ *  other program signup — including one that merely presented a generic
+ *  employee/access code — is external $50/mo per program with billing
+ *  pending (not_configured; no charge is made here). */
+export function decideSignupTier(input: {
+  internal?: boolean;
+  joinedViaInvite?: boolean;
+  isAdmin?: boolean;
+  internalReason?: string | null;
+}): SignupTierDecision {
+  const reason = input.joinedViaInvite
+    ? "team_invite"
+    : input.isAdmin
+      ? "admin"
+      : input.internal
+        ? (String(input.internalReason || "").trim() || "internal_flag")
+        : null;
+  if (reason) {
+    return {
+      tier: "internal", billing: "none", monthlyPriceUsd: 0,
+      billingStatus: "internal_free", internalReason: reason,
+    };
+  }
+  return {
+    tier: "external", billing: "pending_billing",
+    monthlyPriceUsd: EXTERNAL_PROGRAM_MONTHLY_PRICE_USD,
+    billingStatus: "not_configured", internalReason: null,
+  };
 }
 
 export function starterTasksForProgram(programSlug: string, programName: string): StarterTaskDef[] {
@@ -181,6 +247,14 @@ export async function provisionSignupOnboarding(
     /** Team the user already joined (invite) or was assigned, if any. */
     teamId?: number | null;
     programSlug: unknown;
+    /** Caller-verified internal evidence (e.g. @oceanluxe.org email).
+     *  A generic employee/access code alone must NOT set this. */
+    internal?: boolean;
+    internalReason?: string | null;
+    /** User joined an existing team through a validated invite code. */
+    joinedViaInvite?: boolean;
+    /** New user is an admin/super-admin. */
+    isAdmin?: boolean;
   },
   store: SignupProvisioningStore,
   opts: { now?: Date; logger?: Pick<Console, "warn" | "error"> } = {},
@@ -191,12 +265,17 @@ export async function provisionSignupOnboarding(
   const now = opts.now ?? new Date();
   const logger = opts.logger ?? console;
 
+  const decision = decideSignupTier(input);
   const result: SignupProvisioningResult = {
     programSlug,
     programName: program.name,
     teamId: input.teamId ?? null,
     createdTeam: false,
-    tier: "internal",
+    tier: decision.tier,
+    billing: decision.billing,
+    monthlyPriceUsd: decision.monthlyPriceUsd,
+    billingStatus: decision.billingStatus,
+    internalReason: decision.internalReason,
     status: "pending",
     steps: {
       team: "skipped",
@@ -276,8 +355,11 @@ export async function provisionSignupOnboarding(
       const onboarding: OnboardingState = {
         programSlug,
         programName: program.name,
-        tier: "internal",
-        billing: "none",
+        tier: decision.tier,
+        billing: decision.billing,
+        monthlyPriceUsd: decision.monthlyPriceUsd,
+        billingStatus: decision.billingStatus,
+        internalReason: decision.internalReason,
         status: incomplete() ? "pending" : "provisioned",
         starterTaskKeys: tasks.map((t) => t.key),
         source: "signup",
@@ -286,6 +368,7 @@ export async function provisionSignupOnboarding(
       const outcome = await store.upsertTenantActivation({
         teamId,
         userId: input.userId,
+        tier: decision.tier,
         allowCreate: result.createdTeam,
         merge: (existing) => mergeOnboardingActivation(existing, onboarding),
       });
@@ -381,7 +464,7 @@ export function createDbSignupProvisioningStore(execute: SqlExecutor): SignupPro
       }
     },
 
-    async upsertTenantActivation({ teamId, userId, allowCreate, merge }) {
+    async upsertTenantActivation({ teamId, userId, tier, allowCreate, merge }) {
       const row = rowsOf(
         await execute(sql`SELECT activation FROM tenant_configs WHERE team_id = ${teamId} LIMIT 1`),
       )[0];
@@ -398,7 +481,7 @@ export function createDbSignupProvisioningStore(execute: SqlExecutor): SignupPro
       const inserted = rowsOf(
         await execute(sql`
           INSERT INTO tenant_configs (team_id, tier, branding, activation, updated_by)
-          VALUES (${teamId}, 'internal', '{}'::jsonb, ${JSON.stringify(activation)}::jsonb, ${userId})
+          VALUES (${teamId}, ${tier}, '{}'::jsonb, ${JSON.stringify(activation)}::jsonb, ${userId})
           ON CONFLICT (team_id) DO NOTHING
           RETURNING id`),
       );
@@ -428,7 +511,10 @@ export function createDbSignupProvisioningStore(execute: SqlExecutor): SignupPro
             teamId: result.teamId,
             createdTeam: result.createdTeam,
             tier: result.tier,
-            billing: "none",
+            billing: result.billing,
+            monthlyPriceUsd: result.monthlyPriceUsd,
+            billingStatus: result.billingStatus,
+            internalReason: result.internalReason,
             status: result.status,
             steps: result.steps,
             starterTasksCreated: result.starterTasksCreated,

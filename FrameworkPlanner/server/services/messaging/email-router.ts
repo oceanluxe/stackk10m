@@ -27,7 +27,34 @@ export type SendEmailInput = {
   /** Optional override; provider default is used when omitted. */
   from?: string | null;
   idempotencyKey?: string | null;
+  /** Custom message headers (e.g. List-Unsubscribe / List-Unsubscribe-Post
+   *  from withUnsubscribeFooter). Forwarded to both providers: Telnyx
+   *  `headers` body field, Resend `headers` field. Sanitized first. */
+  headers?: Record<string, string> | null;
 };
+
+const RESERVED_EMAIL_HEADERS = new Set([
+  "authorization", "content-type", "content-length", "host",
+  "from", "to", "cc", "bcc", "subject", "idempotency-key",
+]);
+
+/** Drop header-injection attempts and transport/auth headers a caller must
+ *  never set; keep ordinary custom headers (List-Unsubscribe, Reply-To…). */
+export function sanitizeEmailHeaders(
+  headers: Record<string, string> | null | undefined,
+): Record<string, string> | undefined {
+  if (!headers || typeof headers !== "object") return undefined;
+  const out: Record<string, string> = {};
+  for (const [rawName, rawValue] of Object.entries(headers)) {
+    const name = String(rawName || "").trim();
+    if (!/^[A-Za-z0-9-]+$/.test(name)) continue;
+    if (RESERVED_EMAIL_HEADERS.has(name.toLowerCase())) continue;
+    const value = String(rawValue ?? "").replace(/[\r\n]+/g, " ").trim();
+    if (!value) continue;
+    out[name] = value;
+  }
+  return Object.keys(out).length ? out : undefined;
+}
 
 export type SentEmail = {
   id: string;
@@ -168,6 +195,7 @@ export async function sendEmail(input: SendEmailInput): Promise<SentEmail> {
         html: input.html ?? null,
         from: plan.from,
         idempotencyKey: input.idempotencyKey ?? null,
+        headers: sanitizeEmailHeaders(input.headers),
       });
       return { id: out.id, provider: "telnyx", status: out.status, replayed: out.replayed };
     } catch (e) {
@@ -196,6 +224,7 @@ export async function sendEmail(input: SendEmailInput): Promise<SentEmail> {
       text: input.text ?? null,
       html: input.html ?? null,
       from,
+      headers: sanitizeEmailHeaders(input.headers),
     });
   }
   return { id: last?.id || "", provider: "resend", status: "sent" };
