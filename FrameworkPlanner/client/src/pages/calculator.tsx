@@ -11,7 +11,7 @@ import { computeDealMath, computeRepairTotal, computeUnderwritingOutputs, makeEm
 
 export default function Calculator() {
   const { toast } = useToast();
-  const { program: activeProgram, garden } = useActiveProgramConfig();
+  const { program: activeProgram, slug: activeSlug, garden } = useActiveProgramConfig();
   const formulaKey = activeProgram?.calculator?.formulaKey || "mao";
   const params = new URLSearchParams(window.location.search);
   const propertyIdRaw = params.get("propertyId");
@@ -61,7 +61,7 @@ export default function Calculator() {
   // solar estimate, repair quote, margin, project quote, bonus estimate)
   // instead of the wholesaling MAO page under a service label. Wholesaling
   // (and the garden view) keep the full underwriting calculator unchanged.
-  if (!garden && formulaKey !== "mao") {
+  if (!garden && activeSlug !== "all" && formulaKey !== "mao") {
     return (
       <Layout>
         <div className="space-y-1 mb-6">

@@ -53,7 +53,12 @@ export function publicProgramSummary(p: ProgramConfig) {
     pipelineStages: p.pipelineStages,
     intake: {
       requiredFields: depth ? [...depth.intake.requiredFields] : [],
+      dedupeKey: depth ? depth.intake.dedupeKey : null,
     },
+    // Pipeline/lane stage keys only (e.g. SoFi's 8 lanes) — no gates,
+    // documents or approval internals from depth.
+    pipelines: depth ? depth.pipelines.map(pl => ({ key: pl.key, label: pl.label, kind: pl.kind,
+      stages: pl.stages.map(st => st.key) })) : [],
     calculator: p.calculator
       ? {
           formulaKey: p.calculator.formulaKey,

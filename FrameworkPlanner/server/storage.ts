@@ -34,8 +34,9 @@ import {
 // PARKED-COLUMNS-HOTFIX: prod-existing column subsets (see parked-columns-hotfix.ts)
 import {
   leadsProd, propertiesProd, campaignsProd, contractsProd, tasksProd, buyersProd,
-  fillParkedFields, fillParkedRows, stripParkedFields, parkedProgramSlugWhere,
+  fillParkedFields, fillParkedRows, stripParkedFields, parkedProgramSlugWhere, parkedLeadProgramWhere,
 } from "./parked-columns-hotfix.js";
+import { hydrateProgramRow, hydrateProgramRows } from "../shared/program-intake.js";
 import { 
   type Lead, type InsertLead, 
   type LeadNote, type InsertLeadNote,
@@ -972,7 +973,7 @@ export class DatabaseStorage implements IStorage {
   async getLeads(limit?: number, offset: number = 0): Promise<Lead[]> {
     let q: any = db.select().from(leadsProd);
     if (typeof limit === "number") q = q.limit(limit).offset(offset);
-    return fillParkedRows("leads", await q) as unknown as Lead[]; // PARKED-COLUMNS-HOTFIX
+    return hydrateProgramRows(fillParkedRows("leads", await q)) as unknown as Lead[]; // PARKED-COLUMNS-HOTFIX
   }
 
   async listLeads(input: {
@@ -1045,7 +1046,7 @@ export class DatabaseStorage implements IStorage {
     }
 
     const programSlug = String((input as any).programSlug || "").trim();
-    if (programSlug) whereParts.push(parkedProgramSlugWhere(programSlug)); // PARKED-COLUMNS-HOTFIX
+    if (programSlug) whereParts.push(parkedLeadProgramWhere(programSlug)); // PARKED-COLUMNS-HOTFIX
     const zip = String(input.zip || "").trim();
     if (zip) whereParts.push(eq(leads.zipCode, zip));
 
@@ -1155,7 +1156,7 @@ export class DatabaseStorage implements IStorage {
     let q: any = db.select().from(leadsProd);
     if (whereClause) q = q.where(whereClause);
     q = q.orderBy(...orderByParts).limit(limit).offset(offset);
-    const items = fillParkedRows("leads", await q) as unknown as Lead[]; // PARKED-COLUMNS-HOTFIX
+    const items = hydrateProgramRows(fillParkedRows("leads", await q)) as unknown as Lead[]; // PARKED-COLUMNS-HOTFIX
 
     let cq: any = db.select({ count: sql<number>`count(*)::int` }).from(leads);
     if (whereClause) cq = cq.where(whereClause);
@@ -1189,7 +1190,7 @@ export class DatabaseStorage implements IStorage {
   }
   async getLeadById(id: number): Promise<Lead | undefined> {
     const result = await db.select().from(leadsProd).where(eq(leads.id, id)).limit(1);
-    return result[0] ? fillParkedFields("leads", result[0]) : result[0]; // PARKED-COLUMNS-HOTFIX
+    return result[0] ? hydrateProgramRow(fillParkedFields("leads", result[0])) : result[0]; // PARKED-COLUMNS-HOTFIX
   }
 
   async createLead(lead: InsertLead): Promise<Lead> {
@@ -1199,7 +1200,7 @@ export class DatabaseStorage implements IStorage {
     const dedupeKey = propertyIdentityKey(lead as any);
     const result = await db.insert(leadsProd).values(stripParkedFields("leads", { ...(lead as any), ...patch, ...(dedupeKey ? { dedupeKey } : {}) })).returning(); // PARKED-COLUMNS-HOTFIX
     if (result[0]) await snapshotRelasScore("lead", result[0].id, patch, null);
-    return result[0] ? fillParkedFields("leads", result[0]) : result[0]; // PARKED-COLUMNS-HOTFIX
+    return result[0] ? hydrateProgramRow(fillParkedFields("leads", result[0])) : result[0]; // PARKED-COLUMNS-HOTFIX
   }
 
   async updateLead(id: number, lead: Partial<InsertLead>): Promise<Lead> {
@@ -1217,7 +1218,7 @@ export class DatabaseStorage implements IStorage {
     }
     const result = await db.update(leadsProd).set(stripParkedFields("leads", { ...(lead as any), ...patch, ...stamp })).where(eq(leads.id, id)).returning(); // PARKED-COLUMNS-HOTFIX
     if (result[0]) await snapshotRelasScore("lead", id, patch, (before as any)?.relasScore ?? null);
-    return result[0] ? fillParkedFields("leads", result[0]) : result[0]; // PARKED-COLUMNS-HOTFIX
+    return result[0] ? hydrateProgramRow(fillParkedFields("leads", result[0])) : result[0]; // PARKED-COLUMNS-HOTFIX
   }
 
   async deleteLead(id: number): Promise<void> {
@@ -1779,17 +1780,17 @@ export class DatabaseStorage implements IStorage {
     let q: any = db.select().from(propertiesProd);
     if (typeof assignedTo === "number" && Number.isFinite(assignedTo)) q = q.where(eq(properties.assignedTo, assignedTo));
     if (typeof limit === "number") q = q.limit(limit).offset(offset);
-    return fillParkedRows("properties", await q) as unknown as Property[]; // PARKED-COLUMNS-HOTFIX
+    return hydrateProgramRows(fillParkedRows("properties", await q)) as unknown as Property[]; // PARKED-COLUMNS-HOTFIX
   }
 
   async getPropertyById(id: number): Promise<Property | undefined> {
     const result = await db.select().from(propertiesProd).where(eq(properties.id, id)).limit(1);
-    return result[0] ? fillParkedFields("properties", result[0]) : result[0]; // PARKED-COLUMNS-HOTFIX
+    return result[0] ? hydrateProgramRow(fillParkedFields("properties", result[0])) : result[0]; // PARKED-COLUMNS-HOTFIX
   }
 
   async getPropertyBySourceLeadId(sourceLeadId: number): Promise<Property | undefined> {
     const result = await db.select().from(propertiesProd).where(eq(properties.sourceLeadId, sourceLeadId)).limit(1);
-    return result[0] ? fillParkedFields("properties", result[0]) : result[0]; // PARKED-COLUMNS-HOTFIX
+    return result[0] ? hydrateProgramRow(fillParkedFields("properties", result[0])) : result[0]; // PARKED-COLUMNS-HOTFIX
   }
 
   async getPropertiesBySourceLeadIds(sourceLeadIds: number[]): Promise<Array<{ id: number; sourceLeadId: number }>> {
@@ -1810,7 +1811,7 @@ export class DatabaseStorage implements IStorage {
     const dedupeKey = propertyIdentityKey({ ...(sourceLead as any), ...(property as any) });
     const result = await db.insert(propertiesProd).values(stripParkedFields("properties", { ...(property as any), ...patch, ...(dedupeKey ? { dedupeKey } : {}) })).returning(); // PARKED-COLUMNS-HOTFIX
     if (result[0]) await snapshotRelasScore("opportunity", result[0].id, patch, null);
-    return result[0] ? fillParkedFields("properties", result[0]) : result[0]; // PARKED-COLUMNS-HOTFIX
+    return result[0] ? hydrateProgramRow(fillParkedFields("properties", result[0])) : result[0]; // PARKED-COLUMNS-HOTFIX
   }
 
   async updateProperty(id: number, property: Partial<InsertProperty>): Promise<Property> {
@@ -1833,7 +1834,7 @@ export class DatabaseStorage implements IStorage {
       const creator = Number(result[0]?.assignedTo || (before as any)?.assignedTo || 0);
       if (fu && creator > 0) await db.insert(tasksProd).values({ title: fu.title, type: fu.type, dueAt: fu.dueAt, status: "open", relatedEntityType: "opportunity", relatedEntityId: id, assignedToUserId: creator, createdBy: creator } as any);
     } catch {}
-    return result[0] ? fillParkedFields("properties", result[0]) : result[0]; // PARKED-COLUMNS-HOTFIX
+    return result[0] ? hydrateProgramRow(fillParkedFields("properties", result[0])) : result[0]; // PARKED-COLUMNS-HOTFIX
   }
 
   async deleteProperty(id: number): Promise<void> {

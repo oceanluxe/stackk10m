@@ -3,6 +3,8 @@ import { Layout } from "@/components/layout/Layout";
 import { useActiveProgram } from "@/lib/activeProgram";
 import { useActiveProgramConfig } from "@/lib/programConfig";
 import { CustomFields } from "@/components/crm/CustomFields";
+import { depthForProgram, mapLegacyStage } from "@shared/program-depth";
+import { INTAKE_FIELD_META, boardStagesForProgram, firstStageForProgram } from "@shared/program-intake";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import {
@@ -313,6 +315,9 @@ export default function Leads() {
     status: "new",
     assignedTo: ""
   });
+
+  const [newLeadCustomFields, setNewLeadCustomFields] = useState<Record<string, unknown>>({});
+  const [newLeadProgramFields, setNewLeadProgramFields] = useState<Record<string, unknown>>({});
 
   // Address autocomplete for the Add Lead dialog. Purely an accelerator: the
   // Address/City/Zip inputs stay fully manual so brand-new addresses that
@@ -778,23 +783,31 @@ export default function Leads() {
   });
 
   const pipelineColumns = useMemo(() => {
+    // Per-program board: depth pipeline stages for the active program
+    // (SoFi boards on the union of its 8 lanes); garden keeps canonical.
+    if (activeProgram && activeProgram !== "all") {
+      const stages = boardStagesForProgram(activeProgram);
+      if (stages.length) return stages.map(st => ({ value: st.key, label: st.label }));
+    }
     const cols = (leadPipelineConfig as any)?.columns;
     if (Array.isArray(cols) && cols.length) {
       return cols.map((c: any) => ({ value: String(c.value || ""), label: String(c.label || "") })).filter((c: any) => c.value && c.label);
     }
     return statusOptions;
-  }, [leadPipelineConfig]);
+  }, [leadPipelineConfig, activeProgram]);
 
   const missingPipelineStatuses = useMemo(() => {
     const shown = new Set((pipelineColumns || []).map((c: any) => String(c.value || "")));
     const missing = new Set<string>();
+    const depth = activeProgram && activeProgram !== "all" ? depthForProgram(activeProgram) : null;
     for (const l of leads) {
-      const s = String(l?.status || "").trim();
-      if (!s) continue;
+      const raw = String(l?.status || "").trim();
+      if (!raw) continue;
+      const s = depth ? (mapLegacyStage(depth, raw) || raw) : raw;
       if (!shown.has(s)) missing.add(s);
     }
     return Array.from(missing);
-  }, [leads, pipelineColumns]);
+  }, [leads, pipelineColumns, activeProgram]);
 
   const pipelineColumnsWithMissing = useMemo(() => {
     if (!missingPipelineStatuses.length) return pipelineColumns;
@@ -863,6 +876,8 @@ export default function Leads() {
         ...lead,
         estimatedValue: lead.estimatedValue ? parseFloat(lead.estimatedValue) : null,
         programSlug: activeProgram === "all" ? undefined : activeProgram,
+        customFields: newLeadCustomFields,
+        programFields: newLeadProgramFields,
       };
       const res = await apiRequest("POST", "/api/leads", payload);
       return await res.json();
@@ -870,6 +885,8 @@ export default function Leads() {
     onSuccess: (created: any) => {
       queryClient.invalidateQueries({ queryKey: ["leads"] });
       setNewLead({ address: "", city: "", state: "FL", zipCode: "", ownerName: "", ownerPhone: "", ownerEmail: "", estimatedValue: "", source: "", status: "new", assignedTo: "" });
+      setNewLeadCustomFields({});
+      setNewLeadProgramFields({});
       setNewLeadOtherSource("");
       setIsAddDialogOpen(false);
       toast(created?.duplicate
@@ -1022,8 +1039,13 @@ export default function Leads() {
   });
 
   const handleAddLead = async () => {
-    if (!newLead.address || !newLead.city || !newLead.zipCode || !newLead.ownerName) {
+    const isWholesaling = !activeProgram || activeProgram === "all" || activeProgram === "wholesaling";
+    if (isWholesaling && (!newLead.address || !newLead.city || !newLead.zipCode || !newLead.ownerName)) {
       toast({ title: "Missing required fields", variant: "destructive" });
+      return;
+    }
+    if (!isWholesaling && !newLead.ownerName && !newLead.address) {
+      toast({ title: `Missing ${activeProgramConfig.labels.contact} name/title`, variant: "destructive" });
       return;
     }
 
@@ -1036,7 +1058,10 @@ export default function Leads() {
 
     const assignedTo =
       newLead.assignedTo && newLead.assignedTo !== "__unassigned__" ? parseInt(String(newLead.assignedTo), 10) : null;
-    createMutation.mutate({ ...newLead, source, assignedTo: Number.isFinite(assignedTo as any) ? assignedTo : null });
+    const status = newLead.status && newLead.status !== "new"
+      ? newLead.status
+      : (activeProgram && activeProgram !== "all" ? firstStageForProgram(activeProgram) : newLead.status);
+    createMutation.mutate({ ...newLead, status, source, assignedTo: Number.isFinite(assignedTo as any) ? assignedTo : null });
   };
 
   const handleUpdateLead = async () => {
@@ -1960,13 +1985,15 @@ export default function Leads() {
             <DialogTrigger asChild>
               <Button size="default" className="bg-[#D4AF37] hover:bg-[#D4AF37]/90 text-black font-semibold shadow-lg" data-testid="button-add-lead">
                 <Plus className="mr-2 h-4 w-4" />
-                Add Lead
+                Add {activeProgramConfig.labels.lead}
               </Button>
             </DialogTrigger>
             <DialogContent className="sm:max-w-[425px]">
               <DialogHeader>
-                <DialogTitle>Add New Lead</DialogTitle>
-                <DialogDescription>Enter property details to create a new lead.</DialogDescription>
+                <DialogTitle>Add {activeProgramConfig.labels.lead}</DialogTitle>
+                <DialogDescription>
+                  {activeProgramConfig.name} intake — required fields match this program's pipeline.
+                </DialogDescription>
               </DialogHeader>
               <div className="grid gap-4 py-4">
                 <div className="grid grid-cols-4 items-center gap-4">
@@ -2013,7 +2040,7 @@ export default function Leads() {
                   </div>
                 </div>
                 <div className="grid grid-cols-4 items-center gap-4">
-                  <Label htmlFor="address" className="text-right">Address</Label>
+                  <Label htmlFor="address" className="text-right">{activeProgram === "wholesaling" || activeProgram === "all" ? "Address" : "Address (if any)"}</Label>
                   <Input id="address" placeholder="123 Main St" className="col-span-3" value={newLead.address} onChange={(e) => setNewLead({...newLead, address: e.target.value})} data-testid="input-lead-address" />
                 </div>
                 <div className="grid grid-cols-4 items-center gap-4">
@@ -2025,7 +2052,7 @@ export default function Leads() {
                   <Input id="zipCode" placeholder="32801" className="col-span-3" value={newLead.zipCode} onChange={(e) => setNewLead({...newLead, zipCode: e.target.value})} data-testid="input-lead-zip" />
                 </div>
                 <div className="grid grid-cols-4 items-center gap-4">
-                  <Label htmlFor="owner" className="text-right">Owner</Label>
+                  <Label htmlFor="owner" className="text-right">{activeProgramConfig.labels.contact}</Label>
                   <Input id="owner" placeholder="John Doe" className="col-span-3" value={newLead.ownerName} onChange={(e) => setNewLead({...newLead, ownerName: e.target.value})} data-testid="input-lead-owner" />
                 </div>
                 <div className="grid grid-cols-4 items-center gap-4">
@@ -2068,7 +2095,7 @@ export default function Leads() {
                   </div>
                 )}
                 <div className="grid grid-cols-4 items-center gap-4">
-                  <Label htmlFor="estimatedValue" className="text-right">Est. Value</Label>
+                  <Label htmlFor="estimatedValue" className="text-right">{activeProgramConfig.labels.value}</Label>
                   <Input id="estimatedValue" type="number" min="0" step="1000" placeholder="250000" className="col-span-3" value={newLead.estimatedValue} onChange={(e) => setNewLead({...newLead, estimatedValue: e.target.value})} data-testid="input-lead-value" />
                 </div>
                 <div className="grid grid-cols-4 items-center gap-4">
@@ -2084,6 +2111,54 @@ export default function Leads() {
                     </SelectContent>
                   </Select>
                 </div>
+                {(() => {
+                  // Program intake fields not already covered by the base
+                  // form or custom fields (server enforces the full set).
+                  const depth = activeProgram && activeProgram !== "all" ? depthForProgram(activeProgram) : null;
+                  if (!depth) return null;
+                  const baseCovered = new Set(["address", "city", "state", "zipCode", "ownerName",
+                    "homeownerName", "friendName", "merchantIdentity", "businessName", "contact", "source"]);
+                  const customKeys = new Set((activeProgramConfig.customFields || [])
+                    .filter((d: any) => d.entity === "lead").map((d: any) => d.key));
+                  const aliasOf: Record<string, string[]> = {
+                    monthlyBill: ["utility_bill"], productFit: ["product_interest"],
+                    deviceModel: ["device_model"], currentWebPresence: ["current_site"],
+                    serviceArea: ["service_area"],
+                  };
+                  const fields = depth.intake.requiredFields.filter(f =>
+                    !baseCovered.has(f) && !customKeys.has(f)
+                    && !(aliasOf[f] || []).some(a => customKeys.has(a)));
+                  if (!fields.length) return null;
+                  return fields.map(f => {
+                    const meta = INTAKE_FIELD_META[f] || { label: f, kind: "text" as const };
+                    return (
+                      <div key={f} className="grid grid-cols-4 items-center gap-4">
+                        <Label htmlFor={`pf-${f}`} className="text-right">{meta.label} *</Label>
+                        {meta.kind === "boolean" ? (
+                          <Checkbox id={`pf-${f}`} className="col-span-3"
+                            checked={Boolean(newLeadProgramFields[f])}
+                            onCheckedChange={(c) => setNewLeadProgramFields({ ...newLeadProgramFields, [f]: Boolean(c) })}
+                            data-testid={`input-program-field-${f}`} />
+                        ) : (
+                          <Input id={`pf-${f}`} className="col-span-3"
+                            type={meta.kind === "number" ? "number" : "text"}
+                            value={String(newLeadProgramFields[f] ?? "")}
+                            onChange={(e) => setNewLeadProgramFields({ ...newLeadProgramFields, [f]: e.target.value })}
+                            data-testid={`input-program-field-${f}`} />
+                        )}
+                      </div>
+                    );
+                  });
+                })()}
+                {(activeProgramConfig.customFields || []).some((d: any) => d.entity === "lead") && (
+                  <div className="grid grid-cols-4 items-start gap-4">
+                    <Label className="text-right pt-1">{activeProgramConfig.name} Fields</Label>
+                    <div className="col-span-3">
+                      <CustomFields defs={activeProgramConfig.customFields} entity="lead"
+                        values={newLeadCustomFields} onChange={setNewLeadCustomFields} />
+                    </div>
+                  </div>
+                )}
                 <div className="grid grid-cols-4 items-center gap-4">
                   <Label htmlFor="assignedTo" className="text-right">Assigned To</Label>
                   <Select value={newLead.assignedTo} onValueChange={(value) => setNewLead({ ...newLead, assignedTo: value })}>
@@ -2508,7 +2583,10 @@ export default function Leads() {
             columnCounts={leadsUnfiltered ? truthful?.leadsByStatus ?? null : null}
             items={filteredLeads}
             getId={(lead: any) => lead.id}
-            getStatus={(lead: any) => lead.status}
+            getStatus={(lead: any) => {
+              const depth = activeProgram && activeProgram !== "all" ? depthForProgram(activeProgram) : null;
+              return depth ? (mapLegacyStage(depth, lead.status) || lead.status) : lead.status;
+            }}
             emptyText="No leads"
             onMoveItem={(lead: any, status) => updateMutation.mutate({ id: lead.id, data: { status } })}
             renderItem={(lead: any) => (
@@ -2585,6 +2663,16 @@ export default function Leads() {
                     onClick={saveLeadCustomFields}>
                     {savingCustomFields ? "Saving…" : "Save program fields"}
                   </Button>
+                </div>
+              )}
+              {(selectedLead as any).programFields && Object.keys((selectedLead as any).programFields).length > 0 && (
+                <div className="grid grid-cols-2 gap-3 text-sm" data-testid="lead-program-fields">
+                  {Object.entries((selectedLead as any).programFields).map(([k, v]) => (
+                    <div key={k} className="min-w-0">
+                      <div className="text-xs text-muted-foreground">{INTAKE_FIELD_META[k]?.label || k}</div>
+                      <div className="font-medium break-words">{String(v)}</div>
+                    </div>
+                  ))}
                 </div>
               )}
               <div className="grid grid-cols-2 gap-3 text-sm">

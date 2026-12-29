@@ -6,7 +6,11 @@ import { depthForProgram, findStage, validateStageAdvance } from "../shared/prog
 import { SEED_PROGRAM_DEFINITIONS } from "../shared/program-definitions";
 import { parkedProgramStageCountQueries } from "../server/parked-columns-hotfix";
 import { publicProgramSummary } from "../server/program-public";
-import { buildIntakeLead, missingIntakeFields } from "../server/intake-lead";
+import {
+  collectProgramFields, fillCustomFieldsFromProgramFields, firstStageForProgram,
+  leadIdentityForProgram, missingRequiredIntakeFields, readProgramEnvelope,
+  withProgramEnvelope, withProgramTag,
+} from "../shared/program-intake";
 import { sanitizeEmailHeaders, sendEmail } from "../server/services/messaging/email-router";
 import { sendTelnyxEmail } from "../server/services/messaging/telnyx-email";
 
@@ -26,11 +30,20 @@ describe("1) programPipelineCounts program scoping (parked program_slug)", () =>
     }
   });
 
-  it("matches existing program-scoped queries: wholesaling = all prod rows, others = none yet", () => {
-    expect(render(parkedProgramStageCountQueries("wholesaling").leads)).toContain("WHERE true");
-    expect(render(parkedProgramStageCountQueries("wholesaling").properties)).toContain("WHERE true");
-    expect(render(parkedProgramStageCountQueries("solar").leads)).toContain("WHERE false");
-    expect(render(parkedProgramStageCountQueries("solar").properties)).toContain("WHERE false");
+  it("evidence filters: non-wholesaling intake rows count in their own pipeline", () => {
+    // Merged with intake matching: tag/envelope/dedupe identify the row,
+    // so wholesaling excludes other-program evidence and solar matches it
+    // (previously true/false: solar counted zero, wholesaling counted all).
+    const params = (q: any) => dialect.sqlToQuery(q).params.join(" ");
+    const wholesale = parkedProgramStageCountQueries("wholesaling");
+    expect(render(wholesale.leads)).toContain("programIntake");
+    expect(render(wholesale.leads)).toContain("program:%");
+    expect(render(wholesale.properties)).toContain("programIntake");
+    const solar = parkedProgramStageCountQueries("solar");
+    expect(params(solar.leads)).toContain("program:solar");
+    expect(params(solar.leads)).toContain("intake:solar:%");
+    expect(params(solar.properties)).toContain("intake:solar:%");
+    expect(render(solar.leads)).not.toContain("WHERE false");
   });
 });
 
@@ -160,67 +173,69 @@ describe("5) List-Unsubscribe headers through the email router", () => {
 });
 
 describe("6) intake API persists program fields, no fabricated identity, entry status", () => {
-  const base = { source: "radar", externalId: "post-1", dedupeKey: "intake:x" };
-
-  it("solar: utility/monthlyBill persist in customFields + notes envelope; status door_lead", () => {
+  // Canonical intake module is shared/program-intake.ts (intake matching);
+  // recheck persistence/placeholder rules are asserted against it + route.
+  it("solar: utility/monthlyBill persist in envelope + alias-filled customFields; status door_lead", () => {
     const body = { homeownerName: "Ada Homeowner", address: "1 Palm St", utility: "Duke", monthlyBill: 210 };
-    expect(missingIntakeFields("solar", body)).toEqual([]);
-    const lead = buildIntakeLead({ ...base, programSlug: "solar", body });
-    expect(lead.status).toBe("door_lead");
-    expect(lead.ownerName).toBe("Ada Homeowner");
-    expect(lead.customFields).toMatchObject({ homeownerName: "Ada Homeowner", utility: "Duke", monthlyBill: 210 });
-    const notes = JSON.parse(lead.notes);
-    expect(notes.programFields).toMatchObject({ utility: "Duke", monthlyBill: 210 });
-    // Unknown city/state/zip stay empty — never Unknown/FL/00000.
-    expect(lead.city).toBe("");
-    expect(lead.state).toBe("");
-    expect(lead.zipCode).toBe("");
-    expect(notes.placeholders).toEqual(expect.arrayContaining(["city", "state", "zipCode"]));
+    expect(missingRequiredIntakeFields("solar", body)).toEqual([]);
+    const fields = collectProgramFields("solar", body);
+    expect(fields).toMatchObject({ utility: "Duke", monthlyBill: 210 });
+    const cf = fillCustomFieldsFromProgramFields(
+      seedProgram("solar")!.customFields, "lead", {}, body, fields);
+    expect(cf).toMatchObject({ utility: "Duke", utility_bill: 210 });
+    const identity = leadIdentityForProgram("solar", body, fields);
+    expect(firstStageForProgram("solar")).toBe("door_lead");
+    expect(identity.ownerName).toBe("Ada Homeowner");
+    // Unknown city/state/zip are explicit markers — never Unknown/FL/00000.
+    expect(identity.city).toBe("Not provided");
+    expect(identity.state).toBe("--");
+    expect(identity.zipCode).toBe("n/a");
+    const notes = withProgramEnvelope(null, {
+      programSlug: "solar", fields, customFields: cf, intake: true,
+      placeholders: ["city", "state", "zipCode"],
+    });
+    const env = readProgramEnvelope({ notes, tags: withProgramTag([], "solar") });
+    expect(env?.fields).toMatchObject({ utility: "Duke", monthlyBill: 210 });
+    expect(env?.placeholders).toEqual(["city", "state", "zipCode"]);
   });
 
   it("sofi: disclosure persists; status is entry stage, identity from friendName", () => {
     const body = {
       friendName: "Sam Friend", directRelationshipBasis: "cousin", productFit: "Banking",
-      disclosureGiven: true, existingSofiProductCheck: "none",
+      disclosureGiven: true, existingSofiProductCheck: false,
     };
-    expect(missingIntakeFields("sofi-referrals", body)).toEqual([]);
-    const lead = buildIntakeLead({ ...base, programSlug: "sofi-referrals", body });
-    expect(lead.status).toBe("lead");
-    expect(lead.ownerName).toBe("Sam Friend");
-    expect(lead.customFields).toMatchObject({ disclosureGiven: true, directRelationshipBasis: "cousin" });
-    expect(JSON.parse(lead.notes).programFields.disclosureGiven).toBe(true);
-    expect(lead.address).toContain("no address supplied");
+    expect(missingRequiredIntakeFields("sofi-referrals", body)).toEqual([]);
+    expect(missingRequiredIntakeFields("sofi-referrals", { ...body, disclosureGiven: false }))
+      .toEqual(["disclosureGiven"]);
+    const fields = collectProgramFields("sofi-referrals", body);
+    const cf = fillCustomFieldsFromProgramFields(
+      seedProgram("sofi-referrals")!.customFields, "lead", {}, body, fields);
+    expect(cf).toMatchObject({
+      product_interest: "Banking", direct_relationship_basis: "cousin",
+      disclosure_given: true, existing_sofi_product_check: false,
+    });
+    expect(firstStageForProgram("sofi-referrals")).toBe("lead");
+    const identity = leadIdentityForProgram("sofi-referrals", body, fields);
+    expect(identity.ownerName).toBe("Sam Friend");
+    expect(identity.address).toBe("[SoFi Referral intake] Sam Friend");
+    expect(identity.hasRealAddress).toBe(false);
   });
 
   it("tech/working-pros/wholesaling entry statuses and fallbacks", () => {
-    const tech = buildIntakeLead({
-      ...base, programSlug: "tech-devices",
-      body: { deviceModel: "iPhone 13", issue: "cracked screen", contact: "555-0100" },
-    });
-    expect(tech.status).toBe("inquiry");
-    expect(tech.customFields).toMatchObject({ deviceModel: "iPhone 13", issue: "cracked screen" });
-    expect(tech.ownerName).toBe("tech-devices intake post-1"); // label, not invented person
-
-    const wp = buildIntakeLead({
-      ...base, programSlug: "working-pros",
-      body: { source: "radar", trade: "plumbing", serviceArea: "Providence RI", permalink: "https://example.test/p/1" },
-    });
-    expect(wp.status).toBe("new"); // working-pros entry stage is "new" by definition
-    expect(wp.address).toBe("Providence RI");
-    expect(wp.customFields).toMatchObject({ trade: "plumbing", permalink: "https://example.test/p/1" });
-
-    const wholesale = buildIntakeLead({
-      ...base, programSlug: "wholesaling",
-      body: { address: "2 Oak Ave", city: "Orlando", state: "fl", zipCode: "32801", ownerName: "Olive Owner" },
-    });
-    expect(wholesale.status).toBe("new"); // legacy wholesaling lead status
-    expect(wholesale).toMatchObject({ city: "Orlando", state: "FL", zipCode: "32801" });
-    expect(JSON.parse(wholesale.notes).placeholders).toBeUndefined();
+    expect(firstStageForProgram("tech-devices")).toBe("inquiry");
+    expect(firstStageForProgram("working-pros")).toBe("new");
+    const wpBody = { source: "radar", trade: "plumbing", serviceArea: "Providence RI", permalink: "https://example.test/p/1" };
+    const wpFields = collectProgramFields("working-pros", wpBody);
+    expect(wpFields).toMatchObject({ trade: "plumbing", permalink: "https://example.test/p/1" });
+    const wholesaleBody = { address: "2 Oak Ave", city: "Orlando", state: "fl", zipCode: "32801", ownerName: "Olive Owner" };
+    const identity = leadIdentityForProgram("wholesaling", wholesaleBody, collectProgramFields("wholesaling", wholesaleBody));
+    expect(identity).toMatchObject({ city: "Orlando", state: "FL", zipCode: "32801", hasRealAddress: true });
   });
 
-  it("missing required fields still reported; route uses the builder", () => {
-    expect(missingIntakeFields("solar", { homeownerName: "Ada" })).toEqual(["address", "utility", "monthlyBill"]);
-    expect(routes).toContain("buildIntakeLead({ programSlug, source, externalId, dedupeKey, body");
+  it("missing required fields still reported; route uses envelope + placeholders", () => {
+    expect(missingRequiredIntakeFields("solar", { homeownerName: "Ada" })).toEqual(["address", "utility", "monthlyBill"]);
+    expect(routes).toContain("withProgramEnvelope(body.notes");
+    expect(routes).toContain("placeholders");
     expect(routes).not.toContain('city: String(body.city || "Unknown")');
     expect(routes).not.toContain('body.zip || "00000"');
   });

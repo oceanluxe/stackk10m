@@ -125,6 +125,8 @@ describe("P0 slice 4: create-tagging over HTTP", () => {
   const leadBody = {
     address: "1 Sun St", city: "Orlando", state: "FL", zipCode: "32805",
     ownerName: "Owner", source: "referral",
+    // Solar intake required fields (enforced on manual create Dec 29, 2026)
+    utility: "Duke", monthlyBill: 210,
   };
   const oppBody = { address: "1 Sun St", city: "Orlando", state: "FL", zipCode: "32805" };
 

@@ -21,6 +21,8 @@ import { useTruthfulCounts } from "@/hooks/useTruthfulCounts";
 import { useActiveProgram } from "@/lib/activeProgram";
 import { useActiveProgramConfig } from "@/lib/programConfig";
 import { boardColumnsForProgram, normalizeStage } from "@shared/programs";
+import { CustomFields } from "@/components/crm/CustomFields";
+import { boardStagesForProgram, firstStageForProgram } from "@shared/program-intake";
 import { OpportunityPipelineCard } from "@/components/pipeline/OpportunityPipelineCard";
 import { EntityActivity } from "@/components/activity/EntityActivity";
 import { CrmImportExportDialog } from "@/components/crm/CrmImportExportDialog";
@@ -166,19 +168,24 @@ async function optimizeImageEntry(entry: string): Promise<string> {
   }
 }
 
-function PropertyForm({ 
-  property, 
+function PropertyForm({
+  property,
   statusOptions,
   users,
-  onClose, 
-  onSubmit 
-}: { 
-  property?: Property; 
+  onClose,
+  onSubmit
+}: {
+  property?: Property;
   statusOptions: Array<{ value: string; label: string }>;
   users: Array<any>;
-  onClose: () => void; 
+  onClose: () => void;
   onSubmit: (data: any) => void;
 }) {
+  const { program: formProgram, slug: formProgramSlug } = useActiveProgramConfig();
+  const [customFields, setCustomFields] = useState<Record<string, unknown>>(
+    () => ((property as any)?.customFields && typeof (property as any).customFields === "object")
+      ? (property as any).customFields : {});
+  const isWholesalingForm = !formProgramSlug || formProgramSlug === "all" || formProgramSlug === "wholesaling";
   const [formData, setFormData] = useState({
     address: property?.address || "",
     city: property?.city || "",
@@ -188,7 +195,8 @@ function PropertyForm({
     baths: property?.baths?.toString() || "",
     sqft: property?.sqft?.toString() || "",
     price: property?.price?.toString() || "",
-    status: property?.status || "active",
+    status: (property as any)?.stage || property?.status || statusOptions[0]?.value
+      || (formProgramSlug && formProgramSlug !== "all" ? firstStageForProgram(formProgramSlug) : "lead"),
     apn: property?.apn || "",
     yearBuilt: property?.yearBuilt?.toString() || "",
     lotSize: property?.lotSize || "",
@@ -288,6 +296,8 @@ function PropertyForm({
         sqft: formData.sqft ? parseInt(formData.sqft) : null,
         price: formData.price || null,
         status: formData.status,
+        stage: formData.status,
+        customFields,
         apn: formData.apn || null,
         yearBuilt: formData.yearBuilt ? parseInt(formData.yearBuilt) : null,
         lotSize: formData.lotSize || null,
@@ -394,52 +404,52 @@ function PropertyForm({
           )}
         </div>
         <div className="col-span-2 space-y-2">
-          <Label htmlFor="address">Address *</Label>
+          <Label htmlFor="address">{isWholesalingForm ? "Address *" : `${formProgram.labels.asset} / Title`}</Label>
           <Input
             id="address"
             value={formData.address}
             onChange={(e) => setFormData({ ...formData, address: e.target.value })}
-            required
+            required={isWholesalingForm}
             data-testid="input-property-address"
           />
         </div>
 
         <div className="space-y-2">
-          <Label htmlFor="city">City *</Label>
+          <Label htmlFor="city">{isWholesalingForm ? "City *" : "City"}</Label>
           <Input
             id="city"
             value={formData.city}
             onChange={(e) => setFormData({ ...formData, city: e.target.value })}
-            required
+            required={isWholesalingForm}
             data-testid="input-property-city"
           />
         </div>
 
         <div className="space-y-2">
-          <Label htmlFor="state">State *</Label>
+          <Label htmlFor="state">{isWholesalingForm ? "State *" : "State"}</Label>
           <Input
             id="state"
             value={formData.state}
             onChange={(e) => setFormData({ ...formData, state: e.target.value.toUpperCase().slice(0, 2) })}
             maxLength={2}
-            required
+            required={isWholesalingForm}
             data-testid="input-property-state"
           />
         </div>
 
         <div className="space-y-2">
-          <Label htmlFor="zipCode">Zip Code *</Label>
+          <Label htmlFor="zipCode">{isWholesalingForm ? "Zip Code *" : "Zip Code"}</Label>
           <Input
             id="zipCode"
             value={formData.zipCode}
             onChange={(e) => setFormData({ ...formData, zipCode: e.target.value })}
-            required
+            required={isWholesalingForm}
             data-testid="input-property-zip"
           />
         </div>
 
         <div className="space-y-2">
-          <Label htmlFor="status">Status</Label>
+          <Label htmlFor="status">Stage</Label>
           <Select value={formData.status} onValueChange={(value) => setFormData({ ...formData, status: value })}>
             <SelectTrigger data-testid="select-property-status">
               <SelectValue />
@@ -472,7 +482,7 @@ function PropertyForm({
         </div>
 
         <div className="space-y-2">
-          <Label htmlFor="price">Asking Price ($)</Label>
+          <Label htmlFor="price">{formProgram.labels.value} ($)</Label>
           <Input
             id="price"
             type="number"
@@ -695,12 +705,20 @@ function PropertyForm({
         </div>
       )}
 
+      {(formProgram.customFields || []).some((d: any) => d.entity === "opportunity") && (
+        <div className="space-y-2">
+          <h3 className="font-semibold text-sm">{formProgram.name} Fields</h3>
+          <CustomFields defs={formProgram.customFields} entity="opportunity"
+            values={customFields} onChange={setCustomFields} />
+        </div>
+      )}
+
       <div className="flex justify-end gap-2 pt-4 border-t">
         <Button type="button" variant="outline" onClick={onClose} data-testid="button-cancel-property">
           Cancel
         </Button>
         <Button type="submit" data-testid="button-save-property">
-          {property ? "Update Property" : "Add Property"}
+          {property ? `Update ${formProgram.labels.opportunity}` : `Add ${formProgram.labels.opportunity}`}
         </Button>
       </div>
     </form>
@@ -803,7 +821,9 @@ export default function Opportunities() {
     // stages (entry/exit gates in program config), not wholesaling columns.
     if (activeProgram && activeProgram !== "wholesaling" && activeProgram !== "all") {
       const depth = depthForProgram(activeProgram);
-      if (depth) return mainPipeline(depth).stages.map(st => ({ value: st.key, label: st.label }));
+      if (depth && depth.pipelines.some(pl => pl.kind === "main"))
+        return mainPipeline(depth).stages.map(st => ({ value: st.key, label: st.label }));
+      if (depth) return boardStagesForProgram(activeProgram).map(st => ({ value: st.key, label: st.label }));
     }
     const cols = (opportunityPipelineConfig as any)?.columns;
     if (Array.isArray(cols) && cols.length) {
@@ -1082,12 +1102,12 @@ export default function Opportunities() {
           }}>
             <DialogTrigger asChild>
               <Button size="sm" onClick={openNewDialog} data-testid="button-add-opportunity">
-                <Plus className="mr-2 h-4 w-4" /> Add Opportunity
+                <Plus className="mr-2 h-4 w-4" /> Add {activeProgramConfig.labels.opportunity}
               </Button>
             </DialogTrigger>
             <DialogContent className="max-w-2xl">
               <DialogHeader>
-                <DialogTitle>{editingProperty ? "Edit Opportunity" : "Add New Opportunity"}</DialogTitle>
+                <DialogTitle>{editingProperty ? `Edit ${activeProgramConfig.labels.opportunity}` : `Add ${activeProgramConfig.labels.opportunity}`}</DialogTitle>
               </DialogHeader>
               <PropertyForm
                 property={editingProperty || undefined}
@@ -1259,7 +1279,7 @@ export default function Opportunities() {
               </p>
               {!searchQuery && statusFilter === "all" && (
                 <Button onClick={openNewDialog} data-testid="button-add-first-opportunity">
-                  <Plus className="mr-2 h-4 w-4" /> Add Opportunity
+                  <Plus className="mr-2 h-4 w-4" /> Add {activeProgramConfig.labels.opportunity}
                 </Button>
               )}
             </div>
