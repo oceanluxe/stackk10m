@@ -626,6 +626,16 @@ export function depthForProgram(slug: string): ProgramDepth | null {
 export function mainPipeline(depth: ProgramDepth): SubPipeline {
   return depth.pipelines.find(p => p.kind === "main") || depth.pipelines[0];
 }
+/** Board stages: main pipeline; a program with no main pipeline (SoFi's
+ *  8 lanes) boards on the union of lane stages so no lane is hidden. */
+export function boardStages(depth: ProgramDepth): StageDef[] {
+  if (depth.pipelines.some(p => p.kind === "main")) return mainPipeline(depth).stages;
+  const seen = new Set<string>(); const out: StageDef[] = [];
+  for (const pipeline of depth.pipelines)
+    for (const st of pipeline.stages)
+      if (!seen.has(st.key)) { seen.add(st.key); out.push(st); }
+  return out;
+}
 export function allStageKeys(depth: ProgramDepth): string[] {
   return [...new Set(depth.pipelines.flatMap(p => p.stages.map(st => st.key)))];
 }
@@ -640,7 +650,7 @@ export function findStage(depth: ProgramDepth, stageKey: string): { pipeline: Su
 export function mapLegacyStage(depth: ProgramDepth, raw: string | null | undefined): string | null {
   const v = String(raw || "").trim().toLowerCase();
   if (!v) return null;
-  if (mainPipeline(depth).stages.some(st => st.key === v)) return v;
+  if (boardStages(depth).some(st => st.key === v)) return v;
   return depth.legacyStageMap[v] || null;
 }
 
@@ -688,7 +698,7 @@ export function countByProgramStage(slug: string, rawStages: Array<string | null
   const counts: Record<string, number> = {};
   const unmapped: Record<string, number> = {};
   if (!depth) return { counts, unmapped, total: rawStages.length };
-  for (const st of mainPipeline(depth).stages) counts[st.key] = 0;
+  for (const st of boardStages(depth)) counts[st.key] = 0;
   for (const raw of rawStages) {
     const mapped = mapLegacyStage(depth, raw);
     if (mapped && mapped in counts) counts[mapped]++;

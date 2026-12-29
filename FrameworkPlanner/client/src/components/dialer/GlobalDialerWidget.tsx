@@ -9,6 +9,7 @@ import { Badge } from "@/components/ui/badge";
 import { useQuery } from "@tanstack/react-query";
 import { apiRequest } from "@/lib/queryClient";
 import { toast } from "sonner";
+import { useActiveProgram } from "@/lib/activeProgram";
 
 function timeAgo(iso: string | null | undefined): string {
   if (!iso) return "";
@@ -34,6 +35,7 @@ export function GlobalDialerWidget() {
   const [number, setNumber] = useState("");
   const [tab, setTab] = useState<"dialpad" | "queue">("dialpad");
   const [, navigate] = useLocation();
+  const activeProgram = useActiveProgram();
 
   const keys = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "*", "0", "#"];
 
@@ -72,7 +74,11 @@ export function GlobalDialerWidget() {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         credentials: "include",
-        body: JSON.stringify({ phone: number.trim(), source: "dialer-widget" }),
+        body: JSON.stringify({
+          phone: number.trim(), ownerPhone: number.trim(), source: "dialer-widget",
+          quickAdd: true,
+          programSlug: activeProgram === "all" ? undefined : activeProgram,
+        }),
       });
       const json = await res.json().catch(() => ({}));
       if (res.status === 409 && json?.existingLeadId) {

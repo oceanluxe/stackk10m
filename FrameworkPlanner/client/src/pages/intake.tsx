@@ -13,7 +13,11 @@
  * POST /api/leads/bulk-assign, POST /api/leads/:id/skip-trace.
  * Canonical stages from @shared/pipeline-stages — no duplicate taxonomy.
  */
-import { LEAD_STAGES, LEAD_STAGE_LABELS } from "@shared/pipeline-stages";
+import { LEAD_STAGE_LABELS } from "@shared/pipeline-stages";
+import { useActiveProgram } from "@/lib/activeProgram";
+import { useActiveProgramConfig } from "@/lib/programConfig";
+import { depthForProgram, mapLegacyStage } from "@shared/program-depth";
+import { INTAKE_FIELD_META, boardStagesForProgram } from "@shared/program-intake";
 import { Layout } from "@/components/layout/Layout";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -59,8 +63,22 @@ import {
   CheckCircle2,
 } from "lucide-react";
 
-// Pipeline progression surfaced in Intake (subset of canonical LEAD_STAGES).
+// Pipeline progression surfaced in Intake: the active program's depth
+// stages (open stages only); garden falls back to canonical lead stages.
 const INTAKE_STAGES = ["new", "contacted", "qualified", "negotiation", "under_contract"] as const;
+function intakeStagesForProgram(slug: string): Array<{ value: string; label: string }> {
+  if (slug && slug !== "all") {
+    const stages = boardStagesForProgram(slug).filter(st => (st.kind || "open") === "open");
+    if (stages.length) return stages.map(st => ({ value: st.key, label: st.label }));
+  }
+  return INTAKE_STAGES.map(s => ({ value: s, label: (LEAD_STAGE_LABELS as any)[s] || s }));
+}
+function stageLabelFor(slug: string, status: string): string {
+  const depth = slug && slug !== "all" ? depthForProgram(slug) : null;
+  const mapped = depth ? (mapLegacyStage(depth, status) || status) : status;
+  const found = boardStagesForProgram(slug).find(st => st.key === mapped);
+  return found?.label || (LEAD_STAGE_LABELS as any)[status] || status;
+}
 
 const CALL_OUTCOMES = [
   { value: "called", label: "Called", icon: Phone, note: "Call: Attempted — no outcome recorded" },
@@ -86,6 +104,9 @@ function contactLevel(lead: any): "both" | "phone" | "email" | "none" {
 
 export default function Intake() {
   const { toast } = useToast();
+  const activeProgram = useActiveProgram();
+  const { program: activeProgramConfig } = useActiveProgramConfig();
+  const programStages = intakeStagesForProgram(activeProgram);
   const queryClient = useQueryClient();
 
   // ── Filters ────────────────────────────────────────────────────────────
@@ -101,8 +122,8 @@ export default function Intake() {
   const [assignUserId, setAssignUserId] = useState("");
 
   const filtersKey = useMemo(
-    () => ["intake", { query, source, county, assignedTo, contact, status }],
-    [query, source, county, assignedTo, contact, status]
+    () => ["intake", { query, source, county, assignedTo, contact, status, program: activeProgram }],
+    [query, source, county, assignedTo, contact, status, activeProgram]
   );
 
   const pageSize = 100;
@@ -117,6 +138,7 @@ export default function Intake() {
     initialPageParam: 0,
     queryFn: async ({ pageParam }) => {
       const p = new URLSearchParams();
+      p.set("program", activeProgram);
       p.set("limit", String(pageSize));
       p.set("offset", String(pageParam || 0));
       p.set("sortKey", "highest_score"); // distress-score leads first by default
@@ -264,9 +286,9 @@ export default function Intake() {
         {/* Header */}
         <div className="flex items-center justify-between mb-4">
           <div>
-            <h1 className="text-2xl font-semibold">Lead Intake</h1>
+            <h1 className="text-2xl font-semibold">{activeProgramConfig.labels.leads} Intake</h1>
             <p className="text-sm text-muted-foreground mt-0.5">
-              One work queue: filter → assign → call → qualify → offer. Distress-score leads first.
+              {activeProgramConfig.name} work queue: filter → assign → work → advance through this program's stages.
             </p>
           </div>
           <Badge variant="secondary" className="text-sm">
@@ -330,9 +352,9 @@ export default function Intake() {
             <SelectTrigger className="w-40"><SelectValue placeholder="Status" /></SelectTrigger>
             <SelectContent>
               <SelectItem value="all">All statuses</SelectItem>
-              {(LEAD_STAGES as readonly string[]).map((s) => (
-                <SelectItem key={s} value={s}>
-                  {LEAD_STAGE_LABELS[s as keyof typeof LEAD_STAGE_LABELS] || s}
+              {programStages.map((s) => (
+                <SelectItem key={s.value} value={s.value}>
+                  {s.label}
                 </SelectItem>
               ))}
             </SelectContent>
@@ -434,7 +456,7 @@ export default function Intake() {
                     <TableCell className="text-sm">{lead.assignedTo ? userName(lead.assignedTo) : <span className="text-muted-foreground">Unassigned</span>}</TableCell>
                     <TableCell>
                       <Badge variant="secondary" className="text-[11px]">
-                        {(LEAD_STAGE_LABELS as any)[lead.status] || lead.status}
+                        {stageLabelFor(activeProgram, lead.status)}
                       </Badge>
                     </TableCell>
                     <TableCell><ChevronRight className="h-4 w-4 text-muted-foreground" /></TableCell>
@@ -476,7 +498,7 @@ export default function Intake() {
                     <Badge variant="outline" className="text-[10px]">{lead.source || "—"}</Badge>
                     {contactBadges(lead)}
                     <Badge variant="secondary" className="text-[10px]">
-                      {(LEAD_STAGE_LABELS as any)[lead.status] || lead.status}
+                      {stageLabelFor(activeProgram, lead.status)}
                     </Badge>
                   </div>
                 </div>
@@ -500,6 +522,7 @@ export default function Intake() {
 
         {/* Detail drawer */}
         <LeadIntakeDrawer
+          programSlug={activeProgram}
           lead={detailLead}
           open={detailId !== null}
           onClose={() => setDetailId(null)}
@@ -518,6 +541,7 @@ export default function Intake() {
 
 /* ── Lead detail drawer: work one lead end-to-end ─────────────────────────── */
 function LeadIntakeDrawer({
+  programSlug,
   lead,
   open,
   onClose,
@@ -529,6 +553,7 @@ function LeadIntakeDrawer({
   runSkipTrace,
   skipTracing,
 }: {
+  programSlug: string;
   lead: any | null;
   open: boolean;
   onClose: () => void;
@@ -554,7 +579,10 @@ function LeadIntakeDrawer({
 
   if (!lead) return null;
 
-  const stageIdx = INTAKE_STAGES.indexOf(lead.status as any);
+  const drawerStages = intakeStagesForProgram(programSlug);
+  const depth = programSlug && programSlug !== "all" ? depthForProgram(programSlug) : null;
+  const mappedStatus = depth ? (mapLegacyStage(depth, lead.status) || lead.status) : lead.status;
+  const stageIdx = drawerStages.findIndex(s => s.value === mappedStatus);
   const arvNum = Number(arv);
   const repairNum = Number(repairs);
   const maxOffer =
@@ -587,8 +615,9 @@ function LeadIntakeDrawer({
               Pipeline stage
             </h3>
             <div className="flex items-center gap-1 flex-wrap">
-              {INTAKE_STAGES.map((s, i) => {
-                const active = lead.status === s;
+              {drawerStages.map((stage, i) => {
+                const s = stage.value;
+                const active = mappedStatus === s;
                 const done = stageIdx > -1 && i < stageIdx;
                 return (
                   <div key={s} className="flex items-center gap-1">
@@ -599,9 +628,9 @@ function LeadIntakeDrawer({
                       onClick={() => patchLead({ status: s })}
                       className="text-xs"
                     >
-                      {(LEAD_STAGE_LABELS as any)[s]}
+                      {stage.label}
                     </Button>
-                    {i < INTAKE_STAGES.length - 1 && (
+                    {i < drawerStages.length - 1 && (
                       <ChevronRight className="h-3 w-3 text-muted-foreground" />
                     )}
                   </div>
@@ -609,6 +638,22 @@ function LeadIntakeDrawer({
               })}
             </div>
           </section>
+
+          {lead.programFields && Object.keys(lead.programFields).length > 0 && (
+            <section>
+              <h3 className="text-xs font-semibold uppercase tracking-widest text-muted-foreground mb-2">
+                Program intake fields
+              </h3>
+              <div className="grid grid-cols-2 gap-3 text-sm">
+                {Object.entries(lead.programFields).map(([k, v]) => (
+                  <div key={k} className="min-w-0">
+                    <div className="text-xs text-muted-foreground">{INTAKE_FIELD_META[k]?.label || k}</div>
+                    <div className="font-medium break-words">{String(v)}</div>
+                  </div>
+                ))}
+              </div>
+            </section>
+          )}
 
           {/* Call outcomes */}
           <section>
@@ -685,7 +730,8 @@ function LeadIntakeDrawer({
             )}
           </section>
 
-          {/* Comps / ARV */}
+          {/* Comps / ARV — wholesaling deal math only, never relabelled */}
+          {(!programSlug || programSlug === "all" || programSlug === "wholesaling") && (
           <section>
             <h3 className="text-xs font-semibold uppercase tracking-widest text-muted-foreground mb-2">
               <span className="inline-flex items-center gap-1.5">
@@ -737,6 +783,7 @@ function LeadIntakeDrawer({
               (Opportunities → comps). ARV here is the agent's working number.
             </p>
           </section>
+          )}
 
           {/* Meta */}
           <section className="text-xs text-muted-foreground space-y-1 border-t pt-4">

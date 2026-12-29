@@ -176,9 +176,11 @@ import { opportunityAssetToLegacyShape, universalOpportunitiesEnabled, validateA
 import { applyBackfillPlan, createAsset, createUniversalOpportunity, findAssetDuplicate, findUniversalOpportunityDuplicate, getAsset, getUniversalOpportunity, listAssets, listUniversalOpportunities, planBackfillFromDb, updateAsset, updateUniversalOpportunity } from "./services/opportunities/universal-store.js";
 import { partnerToLegacyBuyerShape, scoreWholesalePartnerMatches, universalPartnersEnabled, validatePartnerInput } from "../shared/partner.js";
 import { applyPartnerBackfillPlan, createPartner, getPartner, listPartners, listWholesaleCashBuyerPartners, planPartnerBackfillFromDb, updatePartner } from "./services/partners/partner-store.js";
-import { SEED_PROGRAMS, WIZARD_STEPS, PROGRAM_BUILD_FORBIDDEN, ALL_PROGRAMS, canBuildPrograms, canUseGardenView, isGardenScope, moduleEnabledForProgram, normalizeStage, programFeaturesForTier, scopeByProgram, seedProgram, validateCustomFieldValues, validateProgramConfig } from "../shared/programs.js";
+import { SEED_PROGRAMS, WIZARD_STEPS, PROGRAM_BUILD_FORBIDDEN, ALL_PROGRAMS, canBuildPrograms, canUseGardenView, isGardenScope, moduleEnabledForProgram, normalizeStage, programFeaturesForTier, scopeByProgram, seedProgram, publicProgramPricing, validateCustomFieldValues, validateProgramConfig } from "../shared/programs.js";
 import { buyerIdentityKey, contactIdentityKey, findDuplicate, findDuplicateGroups, isUniqueViolation, mergeRecordFields, mergeRecords, normalizeEmailKey, normalizePhoneKey, propertyIdentityKey } from "./services/intake/dedupe.js";
-import { PROGRAM_DEPTH, SOFI_LANES, countByProgramStage, depthForProgram, mainPipeline, sofiBankingEstimate, validateStageAdvance } from "../shared/program-depth.js";
+import { PROGRAM_DEPTH, SOFI_LANES, boardStages, countByProgramStage, depthForProgram, mainPipeline, sofiBankingEstimate, validateStageAdvance } from "../shared/program-depth.js";
+import { collectProgramFields, firstStageForProgram, hydrateProgramRow, leadIdentityForProgram, missingRequiredIntakeFields, readProgramEnvelope, resolveProgramStage, withProgramEnvelope, withProgramTag } from "../shared/program-intake.js";
+import { computeProgramCalculator } from "../shared/program-calculator.js";
 import { registerWorkingProsRoutes } from "./working-pros-routes.js";
 import { buildPlaybookMarkdown, buildTrainingSheetMarkdown } from "../shared/program-playbooks.js";
 import { INVENTORY_ITEMS, inventoryBySku, inventorySummary, repairQuote, retailPrice, searchInventory } from "../shared/inventory.js";
@@ -792,8 +794,12 @@ async function validateOpportunityPartnerLink(req:any, res:any, programSlug:stri
   }
   return true;
 }
-async function validateRecordCustomFields(req:any, user:any, entity:"lead"|"opportunity"|"partner", programSlug:string, values:any, res:any): Promise<any|null|undefined> {
-  if (values === undefined) return undefined;
+async function validateRecordCustomFields(req:any, user:any, entity:"lead"|"opportunity"|"partner", programSlug:string, values:any, res:any, opts:{enforceRequired?:boolean}={}): Promise<any|null|undefined> {
+  // Create paths enforce required custom fields: absent values are {}
+  // (a required field cannot be dodged by omitting customFields).
+  // PATCH paths keep absent = untouched.
+  if (values === undefined && !opts.enforceRequired) return undefined;
+  if (values === undefined) values = {};
   const teamId = await getOrInitActiveTeamId(req, user.id);
   const program = await getProgram(programSlug || "wholesaling", teamId);
   const checked = validateCustomFieldValues(program?.customFields || [], entity, values);
@@ -6941,19 +6947,38 @@ export async function registerRoutes(
         let out: any = { idempotencyKey: a.idempotencyKey, ok: true };
         try {
           if (a.type === "create_lead") {
-            const leadSchema = insertLeadSchema.extend({ source: z.string().trim().min(1) });
-            const leadInput: any = leadSchema.parse(a.payload || {});
-            if (isClosedStatus(leadInput.status)) throw new Error("Closed status requires a linked payment record (closed = paid)");
-            const syncProgram = await resolveCreateProgram(req, res, user, leadInput.programSlug);
+            const syncBody: any = a.payload || {};
+            const syncProgram = await resolveCreateProgram(req, res, user, syncBody.programSlug);
             if (!syncProgram) throw new Error("Program not available for this user");
-            leadInput.programSlug = syncProgram;
-            const dup = await findLeadDuplicate(leadInput);
+            const syncFields = collectProgramFields(syncProgram, syncBody);
+            const syncMissing = missingRequiredIntakeFields(syncProgram, syncBody);
+            if (syncMissing.length)
+              throw new Error("Missing required intake fields for " + syncProgram + ": " + syncMissing.join(", "));
+            const syncIdentity = leadIdentityForProgram(syncProgram, syncBody, syncFields);
+            const syncStage = resolveProgramStage(syncProgram, syncBody.status);
+            if (!syncStage.ok) throw new Error(syncStage.error);
+            const leadSchema = insertLeadSchema.extend({ source: z.string().trim().min(1) });
+            const leadInput: any = leadSchema.parse({
+              ...syncBody,
+              address: syncIdentity.address, city: syncIdentity.city,
+              state: syncIdentity.state, zipCode: syncIdentity.zipCode,
+              ownerName: syncIdentity.ownerName, status: syncStage.stage,
+              programSlug: syncProgram,
+              customFields: syncBody.customFields ?? {},
+              tags: withProgramTag(syncBody.tags, syncProgram),
+              notes: withProgramEnvelope(syncBody.notes, {
+                programSlug: syncProgram, fields: syncFields,
+                customFields: syncBody.customFields ?? {},
+              }),
+            });
+            if (isClosedStatus(leadInput.status)) throw new Error("Closed status requires a linked payment record (closed = paid)");
+            const dup = syncIdentity.hasRealAddress ? await findLeadDuplicate(leadInput) : null;
             if (dup) {
               const mergedLead = await mergeIntoExistingLead(dup.row, leadInput);
               out = { ...out, leadId: mergedLead?.id ?? dup.row.id, duplicate: true, merged: true, matchType: dup.matchType };
             } else {
               try {
-                const lead = await storage.createLead({ ...leadInput, dedupeKey: computeLeadDedupeKey(leadInput) } as any);
+                const lead = await storage.createLead({ ...leadInput, ...(syncIdentity.hasRealAddress ? { dedupeKey: computeLeadDedupeKey(leadInput) } : {}) } as any);
                 out = { ...out, leadId: lead.id };
               } catch (e: any) {
                 if (!isUniqueViolation(e)) throw e;
@@ -7020,12 +7045,45 @@ export async function registerRoutes(
     try {
       const user = await requireAuth(req, res);
       if (!user) return;
-      const validated = insertLeadSchema.parse(req.body) as InsertLead;
-      const leadProgram = await resolveCreateProgram(req, res, user, (validated as any).programSlug);
+      // Per-program intake (Dec 29, 2026): manual create enforces the
+      // program's depth.intake.requiredFields (aliases accepted from
+      // top-level, programFields, or customFields) for every program —
+      // not just the radar intake API. Address identity is program-aware:
+      // a Solar/SoFi/Tech lead needs its own fields, not an invented
+      // property address (labelled intake title, never Unknown/FL/00000).
+      const body: any = req.body || {};
+      const leadProgram = await resolveCreateProgram(req, res, user, body.programSlug);
       if (!leadProgram) return;
-      (validated as any).programSlug = leadProgram;
+      const quickAdd = body.quickAdd === true;
+      const programFields = collectProgramFields(leadProgram, body);
+      const missing = missingRequiredIntakeFields(leadProgram, body);
+      if (missing.length && !quickAdd) {
+        return res.status(422).json({
+          message: "Missing required intake fields for " + leadProgram + ": " + missing.join(", "),
+          missing,
+        });
+      }
+      const identity = leadIdentityForProgram(leadProgram, body, programFields);
+      const stageCheck = resolveProgramStage(leadProgram, body.status);
+      if (!stageCheck.ok) return res.status(422).json({ message: stageCheck.error });
+      const validated = insertLeadSchema.parse({
+        ...body,
+        address: identity.address, city: identity.city, state: identity.state,
+        zipCode: identity.zipCode, ownerName: identity.ownerName,
+        ownerPhone: body.ownerPhone || body.phone || (typeof programFields.contact === "string" && /[0-9]/.test(programFields.contact) ? programFields.contact : null) || null,
+        ownerEmail: body.ownerEmail || body.email || null,
+        status: stageCheck.stage,
+        programSlug: leadProgram,
+        customFields: body.customFields ?? {},
+        tags: withProgramTag(body.tags, leadProgram),
+        notes: withProgramEnvelope(body.notes, {
+          programSlug: leadProgram, fields: programFields,
+          customFields: body.customFields ?? {},
+          ...(quickAdd && missing.length ? { quickAdd: true, missingRequired: missing } : {}),
+        }),
+      }) as InsertLead;
       if (isClosedStatus((validated as any).status)) return closedRequiresPayment(res);
-      const cfValues = await validateRecordCustomFields(req, user, "lead", leadProgram, (validated as any).customFields, res);
+      const cfValues = await validateRecordCustomFields(req, user, "lead", leadProgram, (validated as any).customFields, res, { enforceRequired: true });
       if (cfValues === null) return; if (cfValues !== undefined) (validated as any).customFields = cfValues;
       const source = String((validated as any).source || "").trim();
       if (!source || source === "__custom__") {
@@ -7036,16 +7094,16 @@ export async function registerRoutes(
         const ok = await requireAssigneeInActiveTeam(req, res, user, assignedTo);
         if (!ok) return;
       }
-      const dedupeKey = computeLeadDedupeKey(validated as any);
-      const dup = await findLeadDuplicate(validated as any);
+      const dedupeKey = identity.hasRealAddress ? computeLeadDedupeKey(validated as any) : null;
+      const dup = identity.hasRealAddress ? await findLeadDuplicate(validated as any) : null;
       if (dup) {
         const mergedLead = await mergeIntoExistingLead(dup.row, validated as any);
-        return res.status(200).json({ ...(mergedLead as any), duplicate: true, merged: true, matchType: dup.matchType,
+        return res.status(200).json({ ...hydrateProgramRow(mergedLead as any), duplicate: true, merged: true, matchType: dup.matchType,
           message: "This property already exists — opened the existing lead and merged in the new details. No duplicate created." });
       }
       let lead: any;
       try {
-        lead = await storage.createLead({ ...(validated as any), dedupeKey } as any);
+        lead = await storage.createLead({ ...(validated as any), ...(dedupeKey ? { dedupeKey } : {}) } as any);
       } catch (e: any) {
         if (!isUniqueViolation(e)) throw e;
         const raced = await findLeadDuplicate(validated as any);
@@ -7250,6 +7308,11 @@ export async function registerRoutes(
         });
       }
       const leadStatus = String((lead as any).status || "").toLowerCase();
+      const convertProgram = String((lead as any).programSlug || "wholesaling");
+      const convertStage = convertProgram === "wholesaling"
+        ? (leadStatus === "under_contract" ? "under_contract" : "negotiating")
+        : (() => { const r = resolveProgramStage(convertProgram, leadStatus);
+            return r.ok ? r.stage : firstStageForProgram(convertProgram); })();
       const propertyData = insertPropertySchema.parse({
         address: lead.address,
         city: lead.city,
@@ -7257,8 +7320,9 @@ export async function registerRoutes(
         zipCode: lead.zipCode,
         price: lead.estimatedValue || null,
         status: "active",
-        stage: leadStatus === "under_contract" ? "under_contract" : "negotiating",
-        programSlug: (lead as any).programSlug || "wholesaling",
+        stage: convertStage,
+        programSlug: convertProgram,
+        customFields: (lead as any).customFields || {},
         assignedTo: (lead as any).assignedTo || null,
         ownerName: (lead as any).ownerName || null,
         sourceLeadId: lead.id,
@@ -7764,9 +7828,18 @@ export async function registerRoutes(
   // BMAD multi-program sales tool: public picker catalog (pre-sign-in),
   // program CRUD/clone (snapshot config-only), setup-wizard import.
   reg("get", "/api/public/programs"); app.get("/api/public/programs", async (_req, res) => {
-    res.json({ programs: SEED_PROGRAMS.map(p => ({ slug:p.slug, name:p.name, sells:p.sells, audience:p.audience,
-      offer:p.offer, monthlyPriceUsd:50, whiteLabel:true, aiAssistantIncluded:true, aiAssistantSetupAtActivation:true,
-      commissionRule:p.commissionRule, pipelineStages:p.pipelineStages })) });
+    res.json({ programs: SEED_PROGRAMS.map(p => { const depth = depthForProgram(p.slug);
+      const pricing = publicProgramPricing(p);
+      return { slug:p.slug, name:p.name, sells:p.sells, audience:p.audience,
+      offer:p.offer, monthlyPriceUsd:pricing.externalMonthlyPriceUsd, whiteLabel:true, aiAssistantIncluded:true, aiAssistantSetupAtActivation:true,
+      commissionRule:p.commissionRule, pipelineStages:p.pipelineStages,
+      labels:p.labels, modules:p.modules, customFields:p.customFields, calculator:p.calculator,
+      scripts:p.scripts.map(sc => ({ ...sc, approved: sc.approved === true })),
+      pricing,
+      intake: depth ? { requiredFields:depth.intake.requiredFields, dedupeKey:depth.intake.dedupeKey } : null,
+      pipelines: depth ? depth.pipelines.map(pl => ({ key:pl.key, label:pl.label, kind:pl.kind,
+        stages:pl.stages.map(st => st.key) })) : [],
+      }; }) });
   });
   reg("get", "/api/programs"); app.get("/api/programs", async (req, res) => {
     try { const user = await requireAuth(req, res); if (!user) return;
@@ -7828,20 +7901,41 @@ export async function registerRoutes(
   // anything unmapped is reported explicitly, never dropped or invented.
   async function programPipelineCounts(slug: string) {
     const depth = depthForProgram(slug);
+    // Row program = program_slug column when it exists, else the notes
+    // envelope / program tag / intake dedupe prefix (parked columns).
+    // Rows with no program evidence are implicitly wholesaling.
+    const rowProgram = (row: any): string => {
+      const col = String(row?.programSlug || "").trim();
+      if (col && col !== "wholesaling") return col;
+      const env = readProgramEnvelope(row);
+      if (env?.programSlug) return env.programSlug;
+      const dedupe = String(row?.dedupeKey || "");
+      if (dedupe.startsWith("intake:")) return dedupe.split(":")[1] || "wholesaling";
+      return col || "wholesaling";
+    };
+    const fetchStages = async (table: "leads" | "properties"): Promise<Array<string|null>> => {
+      const stageCol = table === "leads" ? sql`status` : sql`stage`;
+      const archived = table === "leads" ? sql`WHERE archived_at IS NULL` : sql``;
+      const tbl = table === "leads" ? sql`leads` : sql`properties`;
+      let rows: any[] = [];
+      try {
+        const r: any = await db.execute(sql`SELECT ${stageCol} AS stage, program_slug AS "programSlug", notes, dedupe_key AS "dedupeKey" ${table === "leads" ? sql`, tags` : sql``} FROM ${tbl} ${archived}`);
+        rows = r?.rows || [];
+      } catch {
+        const r: any = await db.execute(sql`SELECT ${stageCol} AS stage, notes, dedupe_key AS "dedupeKey" ${table === "leads" ? sql`, tags` : sql``} FROM ${tbl} ${archived}`);
+        rows = r?.rows || [];
+      }
+      return rows.filter((row: any) => rowProgram(row) === slug).map((row: any) => row.stage);
+    };
     let leadStages: Array<string|null> = []; let oppStages: Array<string|null> = [];
     let leadsAvailable = true; let oppsAvailable = true;
-    try {
-      const r: any = await db.execute(sql`SELECT status FROM leads WHERE ${slug} = 'wholesaling' AND archived_at IS NULL`); // PARKED-COLUMNS-HOTFIX
-      leadStages = (r?.rows || []).map((x: any) => x.status);
-    } catch { leadsAvailable = false; }
-    try {
-      const r: any = await db.execute(sql`SELECT stage FROM properties WHERE ${slug} = 'wholesaling'`); // PARKED-COLUMNS-HOTFIX
-      oppStages = (r?.rows || []).map((x: any) => x.stage);
-    } catch { oppsAvailable = false; }
+    try { leadStages = await fetchStages("leads"); } catch { leadsAvailable = false; }
+    try { oppStages = await fetchStages("properties"); } catch { oppsAvailable = false; }
     return {
       leads: { available: leadsAvailable, ...countByProgramStage(slug, leadStages) },
       opportunities: { available: oppsAvailable, ...countByProgramStage(slug, oppStages) },
       mainStages: depth ? mainPipeline(depth).stages : [],
+      boardStages: depth ? boardStages(depth) : [],
     };
   }
   reg("get", "/api/programs/:slug/pipeline"); app.get("/api/programs/:slug/pipeline", async (req, res) => {
@@ -7883,6 +7977,20 @@ export async function registerRoutes(
         stages:l.pipeline.stages.map(st=>st.key) })),
         capUsdPerYear: 10000, verifiedAt: "2026-11-15",
         warning: "Re-verify current SoFi terms before quoting. Cash/points/SOFID/stock are separate ledgers." });
+    } catch (e:any) { res.status(500).json({ message:e.message }); }
+  });
+  // Per-program calculator: branches on the program's formulaKey
+  // (job_quote/solar_estimate/repair_quote/merchant_margin/project_quote/
+  // referral_bonus/mao). MAO math is wholesaling-only.
+  reg("post", "/api/programs/:slug/calculator"); app.post("/api/programs/:slug/calculator", async (req, res) => {
+    try { const user = await requireAuth(req, res); if (!user) return;
+      const slug = String(req.params.slug);
+      const teamId = await getOrInitActiveTeamId(req, user.id);
+      const program = await getProgram(slug, teamId) || seedProgram(slug);
+      if (!program) return res.status(404).json({ message: "Program not found" });
+      const inputs = (req.body?.inputs && typeof req.body.inputs === "object") ? req.body.inputs : (req.body || {});
+      res.json({ programSlug: slug, calculatorLabel: program.labels?.calculator,
+        ...computeProgramCalculator(program.calculator?.formulaKey || "generic_quote", inputs) });
     } catch (e:any) { res.status(500).json({ message:e.message }); }
   });
   reg("post", "/api/programs/sofi/banking-estimate"); app.post("/api/programs/sofi/banking-estimate", async (req, res) => {
@@ -7994,28 +8102,13 @@ export async function registerRoutes(
         return res.status(422).json({ message: "programSlug must be one of: " + Object.keys(PROGRAM_DEPTH).join(", ") });
       if (!source) return res.status(422).json({ message: "source is required on every intake record" });
       if (!externalId) return res.status(422).json({ message: "externalId (post ID / dedupe key) is required" });
-      const teamId = await getOrInitActiveTeamId(req, user.id);
-      const program = await getProgram(programSlug, teamId);
-      const cf = await validateRecordCustomFields(req, user, "lead", programSlug, body.customFields, res);
+      const cf = await validateRecordCustomFields(req, user, "lead", programSlug, body.customFields ?? {}, res, { enforceRequired: true });
       if (cf === null) return;
-      const depth = depthForProgram(programSlug)!;
-      const provided = new Set([...Object.keys(body), ...Object.keys(cf || {})]);
-      const fieldAliases: Record<string,string[]> = {
-        address:["address"], city:["city"], state:["state"], zipCode:["zipCode","zip"], ownerName:["ownerName","name","title"],
-        trade:["trade"], serviceArea:["serviceArea","area"], permalink:["permalink","url"], homeownerName:["homeownerName","name","title"],
-        utility:["utility"], monthlyBill:["monthlyBill"], friendName:["friendName","name","title"],
-        directRelationshipBasis:["directRelationshipBasis"], productFit:["productFit","product_interest"],
-        disclosureGiven:["disclosureGiven"], existingSofiProductCheck:["existingSofiProductCheck"],
-        deviceModel:["deviceModel","device_model"], issue:["issue"], contact:["contact","ownerPhone","phone","ownerEmail","email"],
-        merchantIdentity:["merchantIdentity","name","title"], category:["category"], inventoryPhotos:["inventoryPhotos","photos"],
-        pricing:["pricing","price"], fulfilmentMethod:["fulfilmentMethod"], photos:["photos","inventoryPhotos"],
-        size:["size"], grade:["grade"], price:["price","pricing"], authenticityEvidence:["authenticityEvidence"],
-        scope:["scope"], area:["area","serviceArea"], timeline:["timeline"], budget:["budget"],
-        businessName:["businessName","name","title"], decisionMaker:["decisionMaker"],
-        currentWebPresence:["currentWebPresence","current_site"], need:["need"], budgetSignal:["budgetSignal","budget"],
-      };
-      const missing = depth.intake.requiredFields.filter(f =>
-        !(fieldAliases[f] || [f]).some(a => provided.has(a) && String(body[a] ?? (cf || {})[a] ?? "").trim() !== ""));
+      // Program fields are validated AND persisted (customFields column
+      // when present + notes envelope while columns are parked) — a SoFi
+      // disclosure or Solar utility bill is never dropped at the door.
+      const programFields = collectProgramFields(programSlug, body, cf || {});
+      const missing = missingRequiredIntakeFields(programSlug, body, cf || {});
       if (missing.length)
         return res.status(422).json({ message: "Missing required intake fields for " + programSlug + ": " + missing.join(", "), missing });
       const dedupeKey = "intake:" + programSlug + ":" + source + ":" + externalId;
@@ -8024,22 +8117,29 @@ export async function registerRoutes(
         if ((dup as any).rows?.length)
           return res.status(409).json({ message: "Duplicate intake lead", leadId: (dup as any).rows[0].id, dedupeKey });
       } catch {}
+      const identity = leadIdentityForProgram(programSlug, body, programFields);
+      const status = firstStageForProgram(programSlug);
       const lead = await storage.createLead({
-        address: String(body.address || body.title || body.name || "Intake lead (no address supplied)").slice(0, 255),
-        city: String(body.city || "Unknown").slice(0, 100),
-        state: String(body.state || "FL").slice(0, 2).toUpperCase(),
-        zipCode: String(body.zipCode || body.zip || "00000").slice(0, 10),
-        ownerName: String(body.ownerName || body.name || body.title || "Unknown").slice(0, 255),
+        address: identity.address,
+        city: identity.city,
+        state: identity.state,
+        zipCode: identity.zipCode,
+        ownerName: identity.ownerName,
         ownerPhone: body.ownerPhone || body.phone || null,
         ownerEmail: body.ownerEmail || body.email || null,
         source, programSlug, dedupeKey,
-        status: "new",
+        status,
         customFields: cf || {},
-        notes: JSON.stringify({ intake: true, externalId, permalink: body.permalink || body.url || null,
-          score: body.score ?? null, programSlug, source }),
+        tags: withProgramTag(body.tags, programSlug),
+        notes: withProgramEnvelope(body.notes, {
+          programSlug, fields: programFields, customFields: cf || {},
+          intake: true, source, externalId,
+          permalink: body.permalink || body.url || programFields.permalink || null,
+          score: body.score ?? null,
+        }),
       } as any);
       res.status(201).json({ leadId: lead.id, programSlug, source, externalId, dedupeKey,
-        sharedLeadId: lead.id, autoContacted: false });
+        status, programFields, sharedLeadId: lead.id, autoContacted: false });
     } catch (e:any) { res.status(500).json({ message:e.message }); }
   });
   // Gap 4: queue a mailer (manual send only — nothing sends here). Enrollment
@@ -8667,22 +8767,41 @@ export async function registerRoutes(
     try {
       const user = await requireAuth(req, res);
       if (!user) return;
-      const validated = insertPropertySchema.parse(req.body);
-      if ((validated as any).stage) (validated as any).stage = normalizeStage((validated as any).stage);
-      const oppProgram = await resolveCreateProgram(req, res, user, (validated as any).programSlug);
+      const oppBody: any = req.body || {};
+      const oppProgram = await resolveCreateProgram(req, res, user, oppBody.programSlug);
       if (!oppProgram) return;
-      (validated as any).programSlug = oppProgram;
+      // Stage must belong to the program's pipelines (any lane/sub-pipeline);
+      // absent defaults to the program's first stage, legacy keys map.
+      const oppStage = resolveProgramStage(oppProgram, normalizeStage(oppBody.stage || ""));
+      if (!oppStage.ok) return res.status(422).json({ message: oppStage.error });
+      const oppProgramFields = collectProgramFields(oppProgram, oppBody);
+      // Non-property programs (repair ticket, order, referral, project)
+      // are not forced to invent a property address: labelled intake
+      // title + not-provided markers, same honesty rule as leads.
+      const oppIdentity = leadIdentityForProgram(oppProgram, oppBody, oppProgramFields);
+      const validated = insertPropertySchema.parse({
+        ...oppBody,
+        address: oppIdentity.address, city: oppIdentity.city,
+        state: oppIdentity.state, zipCode: oppIdentity.zipCode,
+        stage: oppStage.stage,
+        programSlug: oppProgram,
+        customFields: oppBody.customFields ?? {},
+        notes: withProgramEnvelope(oppBody.notes, {
+          programSlug: oppProgram, fields: oppProgramFields,
+          customFields: oppBody.customFields ?? {},
+        }),
+      });
       if (isClosedStage((validated as any).stage) || isClosedStatus((validated as any).opportunityStatus) || isClosedStatus((validated as any).status))
         return closedRequiresPayment(res);
-      const cfValues = await validateRecordCustomFields(req, user, "opportunity", oppProgram, (validated as any).customFields, res);
+      const cfValues = await validateRecordCustomFields(req, user, "opportunity", oppProgram, (validated as any).customFields, res, { enforceRequired: true });
       if (cfValues === null) return; if (cfValues !== undefined) (validated as any).customFields = cfValues;
-      const dedupeKey = computeOpportunityDedupeKey(validated as any);
+      const dedupeKey = oppIdentity.hasRealAddress ? computeOpportunityDedupeKey(validated as any) : null;
       const assignedTo = (validated as any).assignedTo;
       if (typeof assignedTo === "number") {
         const ok = await requireAssigneeInActiveTeam(req, res, user, assignedTo);
         if (!ok) return;
       }
-      const dup = await findOpportunityDuplicate(validated as any);
+      const dup = oppIdentity.hasRealAddress ? await findOpportunityDuplicate(validated as any) : null;
       if (dup) {
         const mergedOpp = await mergeIntoExistingOpportunity(dup.row, validated as any);
         return res.status(200).json({ ...(mergedOpp as any), duplicate: true, merged: true, matchType: dup.matchType,
@@ -8690,7 +8809,7 @@ export async function registerRoutes(
       }
       let property: any;
       try {
-        property = await storage.createProperty({ ...(validated as any), dedupeKey } as any);
+        property = await storage.createProperty({ ...(validated as any), ...(dedupeKey ? { dedupeKey } : {}) } as any);
       } catch (e: any) {
         if (!isUniqueViolation(e)) throw e;
         const raced = await findOpportunityDuplicate(validated as any);
@@ -10146,22 +10265,44 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
       `);
       let items = result.rows || [];
       let seedScripts = false;
-      // Day-1 structure: an empty scripts table must not leave a new
-      // employee improvising. Serve the program's seed scripts, clearly
-      // DRAFT/unapproved (Benji approval required before use as final),
-      // without writing them into the team's table.
-      if (!items.length && !category && !search && !showArchived) {
-        const programSlug = typeof req.query.program === "string" && req.query.program.trim()
-          ? req.query.program.trim() : "wholesaling";
+      // Program filter (?program=<slug>): DB scripts tagged/categorized
+      // for the program, plus the program's DRAFT seed structure when no
+      // DB script covers that key yet. DRAFT = structure only,
+      // approved:false — Benji approves exact wording before final use.
+      // Seed rows are served, never written into the team's table.
+      const programSlug = typeof req.query.program === "string" && req.query.program.trim()
+        ? req.query.program.trim() : "";
+      if (programSlug && programSlug !== "all" && !showArchived) {
+        items = items.filter((it: any) =>
+          it.category === programSlug
+          || (Array.isArray(it.tags) && (it.tags.includes("program:" + programSlug) || it.tags.includes(programSlug))));
         const program = await getProgram(programSlug, teamCtx.teamId).catch(() => null);
+        const scripts = program?.scripts?.length ? program.scripts : (seedProgram(programSlug)?.scripts || []);
+        const covered = new Set(items.flatMap((it: any) => Array.isArray(it.tags) ? it.tags : []));
+        const drafts = scripts.filter((sc: any) => !covered.has(sc.key)).map((sc: any, i: number) => ({
+          id: -(i + 1), name: sc.label, content: sc.body,
+          description: "DRAFT — structure only. Benji approval required before using as a final script.",
+          category: programSlug, tags: ["draft", "seed", sc.key, "program:" + programSlug],
+          isDefault: false, isArchived: false, draft: true, approved: sc.approved === true, seed: true,
+          programSlug,
+        }));
+        if (drafts.length) seedScripts = true;
+        items = [...items.map((it: any) => ({ ...it, programSlug })), ...drafts];
+        if (search) {
+          const q = search.toLowerCase();
+          items = items.filter((it: any) => String(it.name || "").toLowerCase().includes(q)
+            || String(it.content || "").toLowerCase().includes(q));
+        }
+      } else if (!items.length && !category && !search && !showArchived) {
+        const program = await getProgram("wholesaling", teamCtx.teamId).catch(() => null);
         const scripts = program?.scripts || seedProgram("wholesaling")?.scripts || [];
         if (scripts.length) {
           seedScripts = true;
           items = scripts.map((sc: any, i: number) => ({
             id: -(i + 1), name: sc.label, content: sc.body,
             description: "DRAFT — structure only. Benji approval required before using as a final script.",
-            category: programSlug, tags: ["draft", "seed", sc.key],
-            isDefault: i === 0, isArchived: false, draft: true, approved: false, seed: true,
+            category: "wholesaling", tags: ["draft", "seed", sc.key],
+            isDefault: i === 0, isArchived: false, draft: true, approved: sc.approved === true, seed: true,
           }));
         }
       }
@@ -10351,7 +10492,7 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
       ];
       let orderBy: any = sql`l.created_at DESC`;
       if (listId === "new") {
-        conditions.push(sql`COALESCE(l.status, '') = 'new'`);
+        conditions.push(sql`COALESCE(l.status, '') IN ('new','lead','door_lead','inquiry','placed','listed','job_lead')`); // program first stages
         orderBy = sql`l.created_at DESC`;
       } else if (listId === "followups_due") {
         conditions.push(sql`l.next_follow_up_at IS NOT NULL`);
@@ -13003,14 +13144,29 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
     try {
       const actor = await requireAuth(req, res);
       if (!actor) return;
-      const validated = insertPropertySchema.parse(req.body);
-      const propProgram = await resolveCreateProgram(req, res, actor, (validated as any).programSlug);
+      const propBody: any = req.body || {};
+      const propProgram = await resolveCreateProgram(req, res, actor, propBody.programSlug);
       if (!propProgram) return;
-      (validated as any).programSlug = propProgram;
+      const propStage = resolveProgramStage(propProgram, normalizeStage(propBody.stage || ""));
+      if (!propStage.ok) return res.status(422).json({ message: propStage.error });
+      const propFields = collectProgramFields(propProgram, propBody);
+      const propIdentity = leadIdentityForProgram(propProgram, propBody, propFields);
+      const validated = insertPropertySchema.parse({
+        ...propBody,
+        address: propIdentity.address, city: propIdentity.city,
+        state: propIdentity.state, zipCode: propIdentity.zipCode,
+        stage: propStage.stage, programSlug: propProgram,
+        customFields: propBody.customFields ?? {},
+        notes: withProgramEnvelope(propBody.notes, {
+          programSlug: propProgram, fields: propFields,
+          customFields: propBody.customFields ?? {},
+        }),
+      });
       if (isClosedStage((validated as any).stage) || isClosedStatus((validated as any).opportunityStatus) || isClosedStatus((validated as any).status))
         return closedRequiresPayment(res);
-      if ((validated as any).stage) (validated as any).stage = normalizeStage((validated as any).stage);
-      const dup = await findOpportunityDuplicate(validated as any);
+      const propCf = await validateRecordCustomFields(req, actor, "opportunity", propProgram, (validated as any).customFields, res, { enforceRequired: true });
+      if (propCf === null) return; if (propCf !== undefined) (validated as any).customFields = propCf;
+      const dup = propIdentity.hasRealAddress ? await findOpportunityDuplicate(validated as any) : null;
       if (dup) {
         const mergedOpp = await mergeIntoExistingOpportunity(dup.row, validated as any);
         return res.status(200).json({ ...(mergedOpp as any), duplicate: true, merged: true, matchType: dup.matchType,

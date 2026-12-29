@@ -5,9 +5,13 @@ import { useQuery } from "@tanstack/react-query";
 import { Link } from "wouter";
 import { useToast } from "@/hooks/use-toast";
 import { computeDealMath, computeRepairTotal, computeUnderwritingOutputs, makeEmptyUnderwritingV1, underwritingSchemaV1 } from "@shared/underwriting";
+import { useActiveProgramConfig } from "@/lib/programConfig";
+import { ProgramCalculator } from "@/components/calculator/ProgramCalculator";
 
 export default function Calculator() {
   const { toast } = useToast();
+  const { program: activeProgram, slug: activeSlug } = useActiveProgramConfig();
+  const formulaKey = activeProgram.calculator?.formulaKey || "mao";
   const params = new URLSearchParams(window.location.search);
   const propertyIdRaw = params.get("propertyId");
   const propertyId = propertyIdRaw ? parseInt(propertyIdRaw, 10) : 0;
@@ -83,6 +87,18 @@ export default function Calculator() {
               ? "wholesale"
               : null
       : null;
+
+  if (formulaKey !== "mao" && activeSlug !== "all") {
+    return (
+      <Layout>
+        <div className="space-y-1 mb-6">
+          <h1 className="text-3xl font-bold tracking-tight">{activeProgram.labels.calculator}</h1>
+          <p className="text-muted-foreground">{activeProgram.name} — estimate with stated assumptions, not a quote.</p>
+        </div>
+        <ProgramCalculator formulaKey={formulaKey} title={activeProgram.labels.calculator} />
+      </Layout>
+    );
+  }
 
   return (
     <Layout>

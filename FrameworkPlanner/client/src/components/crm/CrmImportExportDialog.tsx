@@ -15,6 +15,7 @@ import { Switch } from "@/components/ui/switch";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useAuth } from "@/contexts/AuthContext";
 import { useToast } from "@/hooks/use-toast";
+import { useActiveProgram } from "@/lib/activeProgram";
 
 type EntityType = "lead" | "opportunity" | "contact" | "buyer";
 
@@ -42,6 +43,8 @@ export function CrmImportExportDialog({
 }) {
   const { user } = useAuth();
   const { toast } = useToast();
+  const activeProgram = useActiveProgram();
+  const importProgramSlug = activeProgram === "all" ? undefined : activeProgram;
 
   const {
     data: fieldsResp,
@@ -292,6 +295,7 @@ export function CrmImportExportDialog({
       const fd = new FormData();
       fd.append("entityType", entityType);
       fd.append("file", f);
+      if (importProgramSlug) fd.append("programSlug", importProgramSlug);
       const res = await fetch("/api/crm/import/preview", {
         method: "POST",
         body: fd,
@@ -368,10 +372,12 @@ export function CrmImportExportDialog({
       const fd = new FormData();
       fd.append("entityType", entityType);
       fd.append("file", file);
+      if (importProgramSlug) fd.append("programSlug", importProgramSlug);
       fd.append("mapping", JSON.stringify(effectiveMapping));
       fd.append(
         "options",
         JSON.stringify({
+          programSlug: importProgramSlug,
           onDuplicate,
           dryRun,
           defaultLeadSource: entityType === "lead" && leadSourceMode === "default" ? defaultLeadSource : undefined,

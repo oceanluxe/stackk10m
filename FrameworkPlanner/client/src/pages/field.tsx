@@ -10,6 +10,8 @@ import { enqueueAction, listActions, removeActions } from "@/lib/offlineQueue";
 import { apiRequest } from "@/lib/queryClient";
 import { useQuery } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { useActiveProgram } from "@/lib/activeProgram";
+import { firstStageForProgram } from "@shared/program-intake";
 
 function randomKey() {
   return `${Date.now()}_${Math.random().toString(16).slice(2)}`;
@@ -27,6 +29,7 @@ async function fileToBase64(file: File) {
 
 export default function FieldModePage() {
   const { toast } = useToast();
+  const activeProgram = useActiveProgram();
   const [queueCount, setQueueCount] = useState(0);
   const syncingRef = useRef(false);
 
@@ -116,7 +119,11 @@ export default function FieldModePage() {
         if (dup) { toast({ title: `Possible duplicate: O-${dup.id} ${dup.address} — not queued`, variant: "destructive" }); return; }
       } catch {}
     }
-    await enqueueAction({ id: randomKey(), type: "create_lead", payload: { ...leadDraft, status: "new" } });
+    await enqueueAction({ id: randomKey(), type: "create_lead", payload: {
+      ...leadDraft,
+      status: activeProgram && activeProgram !== "all" ? firstStageForProgram(activeProgram) : "new",
+      programSlug: activeProgram === "all" ? undefined : activeProgram,
+    } });
     setLeadDraft({ address: "", city: "", state: "FL", zipCode: "", ownerName: "", ownerPhone: "", ownerEmail: "", source: defaultSource || "", tags: [] });
     await refreshQueueCount();
     toast({ title: "Queued lead" });

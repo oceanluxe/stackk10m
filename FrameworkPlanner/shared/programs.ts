@@ -210,7 +210,7 @@ export const PARTNER_TYPES = ["cash_buyer","pro","solar_partner","supplier","mer
 export type PartnerType = typeof PARTNER_TYPES[number];
 export type ProgramConfig = {
   slug: string; name: string; sells: string; audience: string;
-  offer: string; pipelineStages: string[]; scripts: {key:string;label:string;body:string}[];
+  offer: string; pipelineStages: string[]; scripts: {key:string;label:string;body:string;approved?:boolean}[];
   commissionRule: { closedDefinition: string; payPath: string; rateLabel: string };
   relasWeights: Record<string, number>; channels: string[];
   features: Record<string, boolean>; monthlyPriceUsd: number; aiAssistantIncluded: true;
@@ -241,7 +241,7 @@ const SEED_UNIVERSAL: Record<string,{labels?:Partial<ProgramLabels>;modules?:Par
   "working-pros": { labels:{ leads:"Job Leads", pipeline:"Jobs Pipeline", partners:"Pros", documents:"Pro Agreements", calculator:"Job Quote", contacts:"Homeowners",
       lead:"Job Lead", opportunity:"Job", partner:"Pro", asset:"Job Site", contact:"Homeowner", value:"Job Value" },
     modules:{ dialer:true, field_capture:false, listings:false, calculator:true, assets:true, documents:true, campaigns:false, enrichment:true, inventory:false },
-    customFields:[ cf("lead","trade","Trade","text"), cf("lead","job_type","Job Type","text"), cf("opportunity","service_area","Service Area","text"),
+    customFields:[ cf("lead","trade","Trade","text",{required:true}), cf("lead","job_type","Job Type","text"), cf("opportunity","service_area","Service Area","text"),
       cf("partner","trade","Trade","text"), cf("partner","service_area","Service Area","text"), cf("partner","capacity","Capacity","text") ],
     partnerTypes:["pro","generic"],
     calculator:{ formulaKey:"job_quote", inputs:["job_value","lead_fee"], outputs:["quote","pro_payout"] } },
@@ -271,26 +271,26 @@ const SEED_UNIVERSAL: Record<string,{labels?:Partial<ProgramLabels>;modules?:Par
   "merchant-world": { labels:{ leads:"Merchant Leads", pipeline:"Merchant Pipeline", partners:"Merchants", documents:"Merchant Agreements", calculator:"Margin / Commission", contacts:"Customers",
       lead:"Merchant Lead", opportunity:"Order", partner:"Merchant", asset:"Listing", contact:"Customer", value:"Order Value" },
     modules:{ dialer:false, field_capture:false, listings:true, calculator:true, assets:true, documents:true, campaigns:true, enrichment:true, inventory:false },
-    customFields:[ cf("lead","category","Category","text"), cf("opportunity","sku","SKU","text"), cf("opportunity","margin_percent","Margin %","number"),
+    customFields:[ cf("lead","category","Category","text",{required:true}), cf("opportunity","sku","SKU","text"), cf("opportunity","margin_percent","Margin %","number"),
       cf("partner","catalogue","Catalogue","text"), cf("partner","payout_terms","Payout Terms","text") ],
     partnerTypes:["merchant","generic"],
     calculator:{ formulaKey:"merchant_margin", inputs:["sale_price","cost"], outputs:["margin","commission_10pct"] } },
   "wear-goods": { labels:{ leads:"Merchant Leads", pipeline:"Wear & Goods Pipeline", partners:"Merchants", documents:"Merchant Agreements", calculator:"Margin / Commission", contacts:"Customers",
       lead:"Merchant Lead", opportunity:"Order", partner:"Merchant", asset:"Item", contact:"Customer", value:"Order Value" },
     modules:{ dialer:false, field_capture:false, listings:true, calculator:true, assets:true, documents:true, campaigns:true, enrichment:true, inventory:false },
-    customFields:[ cf("lead","category","Category","text"), cf("opportunity","grade","Condition Grade","select",{options:["DS","VNDS","9/10","8/10","Used"]}), cf("opportunity","size","Size","text") ],
+    customFields:[ cf("lead","category","Category","text"), cf("opportunity","grade","Condition Grade","select",{required:true,options:["DS","VNDS","9/10","8/10","Used"]}), cf("opportunity","size","Size","text",{required:true}) ],
     calculator:{ formulaKey:"merchant_margin", inputs:["sale_price","cost"], outputs:["margin","commission_10pct"] } },
   "home-build": { labels:{ leads:"Job Leads", pipeline:"Jobs Pipeline", partners:"Skilled Providers", documents:"Job Agreements", calculator:"Job Quote", contacts:"Homeowners",
       lead:"Job Lead", opportunity:"Job", partner:"Skilled Provider", asset:"Job Site", contact:"Homeowner", value:"Job Value" },
     modules:{ dialer:true, field_capture:true, listings:false, calculator:true, assets:true, documents:true, campaigns:false, enrichment:true, inventory:false },
-    customFields:[ cf("lead","trade","Trade","text"), cf("lead","scope","Scope","text"), cf("opportunity","provider_match","Provider Match","text"),
+    customFields:[ cf("lead","trade","Trade","text",{required:true}), cf("lead","scope","Scope","text",{required:true}), cf("opportunity","provider_match","Provider Match","text"),
       cf("partner","trade","Trade","text"), cf("partner","tools","Tools","text"), cf("partner","service_area","Service Area","text") ],
     partnerTypes:["skilled_provider","contractor","generic"],
     calculator:{ formulaKey:"job_quote", inputs:["job_value","materials"], outputs:["quote","affiliate_split"] } },
   "digital-services": { labels:{ leads:"Business Leads", pipeline:"Projects Pipeline", partners:"Contractors", documents:"Service Agreements", calculator:"Project Quote", contacts:"Clients",
       lead:"Business Lead", opportunity:"Project", partner:"Contractor", asset:"Project / Site", contact:"Client", value:"Project Value" },
     modules:{ dialer:false, field_capture:false, listings:false, calculator:true, assets:true, documents:true, campaigns:false, enrichment:true, inventory:false },
-    customFields:[ cf("lead","current_site","Current Site","text"), cf("lead","need","Need","text"), cf("opportunity","budget","Budget","money"),
+    customFields:[ cf("lead","current_site","Current Site","text"), cf("lead","need","Need","text",{required:true}), cf("opportunity","budget","Budget","money"),
       cf("partner","skill","Skill","text"), cf("partner","rate","Rate","text") ],
     partnerTypes:["contractor","generic"],
     calculator:{ formulaKey:"project_quote", inputs:["base_price","addons"], outputs:["quote","deposit"] } },
@@ -436,10 +436,57 @@ export function validateCustomFieldValues(defs:CustomFieldDef[], entity:CustomFi
   return {ok:true,values:out};
 }
 const baseRelas = { absentee:30, outOfState:10, yearsOwned10Plus:25, yearsOwned5Plus:15, yearsOwned2Plus:5, preForeclosure:20, probate:15, taxDelinquent:15, vacancy:10, highEquity:15, codeViolations:10, distressedSale:10 };
+
+// DRAFT script structure per program (Dec 29, 2026): topics from
+// program-definitions, structure only. approved:false — Benji approves
+// exact wording before any script is used as final. Never invent claims
+// (transport/tools/licence/authenticity/savings/bonus guarantees).
+const draftScripts = (rows: Array<[string,string,string]>) =>
+  rows.map(([key,label,body]) => ({ key, label: `DRAFT ${label}`, body: `DRAFT: ${body}`, approved: false }));
+export const SEED_DRAFT_SCRIPTS: Record<string, {key:string;label:string;body:string;approved:boolean}[]> = {
+  "working-pros": draftScripts([
+    ["homeowner_reply","Homeowner reply","Reply-first response to a homeowner job post: confirm the job, trade and area, ask scope/timing, offer a quote. No invented transport/tools/licence/experience claims."],
+    ["pro_recruitment","Pro recruitment","Invite a pro: trade + service area, vetting (identity/license/COI where applicable), agreement + W-9 before first routed lead, membership terms."],
+    ["quote_followup","Quote follow-up","Follow up a sent quote: price/scope recap, date options, payment method to book. Stop on opt-out."]]),
+  "solar": draftScripts([
+    ["door_opener","Door opener","Door introduction + permission to ask two qualifying questions. Partner-approved script required before use; no-soliciting/permit rules per locality."],
+    ["bill_qualification","Bill qualification","Homeowner/title, both decision-makers, monthly utility bill, roof age, credit band — thresholds are partner-configured, never hardcoded. Never invent savings or eligibility claims."],
+    ["appointment_close","Appointment close","Set date/time/address with both decision-makers present; confirm utility bill will be available."],
+    ["objections","Objections","Price/trust/timing/other-offer responses — admin/partner to approve exact wording."]]),
+  "sofi-referrals": draftScripts([
+    ["warm_intro","Warm intro","Warm/direct contacts only. Explain the product fit for this friend; suitability first, especially loan lanes."],
+    ["disclosure_line","Disclosure line","Disclose the referral connection and that both parties may earn a bonus BEFORE sharing any link; record exact text/channel/date/recipient. No guaranteed-bonus claims; never promise Coach + Banking both pay."],
+    ["funding_steps","Funding steps","Friend funds from their own bank via eligible channels only (P2P/FedNow ineligible for Banking). Never handle friend credentials or money."],
+    ["followup","Follow-up","Check clock status (25d Banking / 60d Coach / 90d Invest / 30d Crypto / loan windows); stop on opt-out."]]),
+  "tech-devices": draftScripts([
+    ["repair_intake","Repair intake","Device model + issue + contact; IMEI/serial and condition photos at booking; passcode never plain-text on ticket."],
+    ["quote","Quote","Model + price: labor $45/hr, screen priced by model (never flat). Parts/labor disclosure (OEM vs aftermarket); customer approves before anything is opened."],
+    ["ready_pickup","Ready for pickup","QC passed, pickup + payment captured, invoice + warranty terms, pickup signature."],
+    ["device_sale","Device sale","Device/parts dropshipped via Logical Wireless, no inventory held; no brand claims beyond authorization on file."]]),
+  "merchant-world": draftScripts([
+    ["merchant_invite","Merchant invite","Merchants are Merchants, never vendors. Invite: category, inventory/photos, pricing, fulfilment method; KYC/KYB + W-9 before first payout; 10% commission, rank hold 7→5→3 days."],
+    ["listing_intake","Listing intake","Photos/price/authenticity evidence per listing; listing approval gate before live."],
+    ["buyer_reply","Buyer reply","Order status, tracking, dispute window; payout released minus 10% after hold."]]),
+  "wear-goods": draftScripts([
+    ["merchant_invite","Merchant invite","Merchant invite with grade vocabulary (DS/VNDS/9-10) and authentication expectations; shared onboarding with Merchant World."],
+    ["listing_intake","Listing intake","Photos/size/grade/price/authenticity evidence required; no authenticity claims beyond merchant/authenticator evidence."],
+    ["buyer_reply","Buyer reply","Offer/payment-held flow, authentication step explained before payment."],
+    ["authentication_update","Authentication update","Pass: ships to buyer. Fail: no forward, no payout, strike — exact wording admin-approved."]]),
+  "home-build": draftScripts([
+    ["homeowner_intake","Homeowner intake","Scope/trade/area/timeline/budget; one canonical trade, residential, current need."],
+    ["provider_dispatch","Provider dispatch","Matched named provider only; never claim transport/tools/licence not verified."],
+    ["quote_followup","Quote follow-up","Scope/price recap, scheduled date + payment method established before work."]]),
+  "digital-services": draftScripts([
+    ["cold_opener","Cold opener","Decision-maker first; current web presence confirmed, not assumed. Demo claims must match the real demo."],
+    ["discovery","Discovery","BANT: budget/authority/need/timeline; website vs AI receptionist vs content scope."],
+    ["proposal_close","Proposal close","Website $50 deposit / $250 full build; agreement signed + deposit before build; no launch before final payment. AI receptionist/content pricing OPEN — never quote invented prices."],
+    ["ai_receptionist_pitch","AI receptionist pitch","Pitch structure only — pricing OPEN, no approved price on file."]]),
+};
+
 function prog(p: Partial<ProgramConfig> & Pick<ProgramConfig,"slug"|"name"|"sells"|"audience"|"offer"|"commissionRule"> & {pipelineStages?:string[]}): ProgramConfig {
   const depth = PROGRAM_DEPTH[p.slug] || null;
   const pipelineStages = depth ? mainPipeline(depth).stages.map(st=>st.key) : (p.pipelineStages || []);
-  const program = { scripts:[], relasWeights:{...baseRelas}, channels:["mailer","campaigns"], features:{...INTERNAL_FEATURES}, monthlyPriceUsd:EXTERNAL_PROGRAM_MONTHLY_PRICE_USD, aiAssistantIncluded:true as const, definition: SEED_PROGRAM_DEFINITIONS[p.slug] ?? tbdProgramDefinition(p.name), ...universalFor(p.slug, p), ...p, pipelineStages } as ProgramConfig;
+  const program = { scripts: SEED_DRAFT_SCRIPTS[p.slug] || [], relasWeights:{...baseRelas}, channels:["mailer","campaigns"], features:{...INTERNAL_FEATURES}, monthlyPriceUsd:EXTERNAL_PROGRAM_MONTHLY_PRICE_USD, aiAssistantIncluded:true as const, definition: SEED_PROGRAM_DEFINITIONS[p.slug] ?? tbdProgramDefinition(p.name), ...universalFor(p.slug, p), ...p, pipelineStages } as ProgramConfig;
   program.pricing = pricingForProgram(program);
   return program;
 }
@@ -448,12 +495,12 @@ export const SEED_PROGRAMS: ProgramConfig[] = [
   prog({ slug:"wholesaling", name:"Wholesaling / Ocean Luxe", sells:"Distressed-property seller deals, assigned to cash buyers", audience:"Wholesalers and acquisition teams",
     offer:"Cash as-is offer, assignment fee at closing", pipelineStages:["lead","contacted","qualified","negotiating","under_contract","in_disposition","reserved","closed_paid","dead"],
     scripts:[
-      {key:"seller_intro",label:"DRAFT Seller intro",body:"DRAFT: Hi, this is Benjamin — I buy houses as-is for cash. Is selling something you'd consider if the number worked?"},
-      {key:"qualification",label:"DRAFT Qualification",body:"DRAFT: What is your timeline, the condition/repairs needed, and the price that would make selling easy?"},
-      {key:"offer",label:"DRAFT Offer",body:"DRAFT: Based on condition and comparable sales, I can offer cash as-is with no repairs. I may assign the contract to a buyer and profit — is that acceptable if the price works?"},
-      {key:"objections",label:"DRAFT Objections",body:"DRAFT: Price/trust/timeline/other-offer responses — admin to approve exact wording."},
-      {key:"buyer_disposition",label:"DRAFT Buyer disposition",body:"DRAFT: Address, beds/baths/sqft, ARV basis, repairs estimate, asking assignment price, closing timeline, proof-of-funds request."},
-      {key:"voicemail_mail",label:"DRAFT Voicemail/mail",body:"DRAFT: Short callback + mailer follow-up referencing cash as-is offer; stop on opt-out."}],
+      {key:"seller_intro",label:"DRAFT Seller intro",approved:false, body:"DRAFT: Hi, this is Benjamin — I buy houses as-is for cash. Is selling something you'd consider if the number worked?"},
+      {key:"qualification",label:"DRAFT Qualification",approved:false,body:"DRAFT: What is your timeline, the condition/repairs needed, and the price that would make selling easy?"},
+      {key:"offer",label:"DRAFT Offer",approved:false,body:"DRAFT: Based on condition and comparable sales, I can offer cash as-is with no repairs. I may assign the contract to a buyer and profit — is that acceptable if the price works?"},
+      {key:"objections",label:"DRAFT Objections",approved:false,body:"DRAFT: Price/trust/timeline/other-offer responses — admin to approve exact wording."},
+      {key:"buyer_disposition",label:"DRAFT Buyer disposition",approved:false,body:"DRAFT: Address, beds/baths/sqft, ARV basis, repairs estimate, asking assignment price, closing timeline, proof-of-funds request."},
+      {key:"voicemail_mail",label:"DRAFT Voicemail/mail",approved:false,body:"DRAFT: Short callback + mailer follow-up referencing cash as-is offer; stop on opt-out."}],
     commissionRule:{closedDefinition:"Assignment fee paid at closing",payPath:"Title company disbursement",rateLabel:"Assignment fee; founding agents 70/30"}, channels:["mailer","campaigns","field_mode","contracts"] }),
   prog({ slug:"working-pros", name:"Working Pros", sells:"Homeowner job leads routed to local pros", audience:"Home-service pros and lead operators",
     offer:"Pro membership $9.99/mo list / lead routing to vetted pros",
