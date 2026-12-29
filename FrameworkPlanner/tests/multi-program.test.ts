@@ -3,8 +3,8 @@ import { readFileSync } from "fs";
 import { PROGRAM_BUILD_FORBIDDEN, SEED_PROGRAMS, canBuildPrograms, cloneProgramConfig, parseWizardImportCsv, programFeaturesForTier, seedProgram, validateProgramConfig } from "../shared/programs";
 
 describe("multi-program sales tool (BMAD)", () => {
-  it("seeds Benji's 8 programs with honest known pricing", () => {
-    expect(SEED_PROGRAMS.map(p=>p.slug)).toEqual(["wholesaling","working-pros","solar","sofi-referrals","tech-devices","merchant-world","home-build","digital-services"]);
+  it("seeds Benji's 9 programs with honest known pricing", () => {
+    expect(SEED_PROGRAMS.map(p=>p.slug)).toEqual(["wholesaling","working-pros","solar","sofi-referrals","tech-devices","merchant-world","wear-goods","home-build","digital-services"]);
     expect(SEED_PROGRAMS.every(p=>p.monthlyPriceUsd===50 && p.aiAssistantIncluded)).toBe(true);
     expect(seedProgram("working-pros")!.commissionRule.rateLabel).toContain("$3");
     expect(seedProgram("tech-devices")!.offer).toContain("$45/hr");
@@ -133,7 +133,7 @@ describe("15-point program definitions + switching scope", () => {
 });
 
 describe("Phase A universal program framework", () => {
-  it("labels come from program config for all 8 programs", async () => {
+  it("labels come from program config for all 9 programs", async () => {
     const { programLabel, UNIVERSAL_PAGES } = await import("../shared/programs");
     expect(UNIVERSAL_PAGES).toContain("partners");
     for (const p of SEED_PROGRAMS) for (const page of UNIVERSAL_PAGES)
@@ -187,7 +187,7 @@ describe("Phase A universal program framework", () => {
     expect(validateCustomFieldValues(defs, "lead", { product_interest:"Banking" }).ok).toBe(true);
     expect(validateCustomFieldValues(defs, "lead", { product_interest:"Nope" }).ok).toBe(false);
     expect(validateCustomFieldValues(defs, "lead", { unknown:1 }).ok).toBe(false);
-    const mig = readFileSync(new URL("../migrations/0078_universal_program_phase_a.sql", import.meta.url), "utf8");
+    const mig = readFileSync(new URL("../migrations/parked-2026-12-15/0116_universal_program_phase_a.sql", import.meta.url), "utf8");
     for (const t of ["buyers","contracts","campaigns"]) expect(mig).toContain(`ALTER TABLE ${t} ADD COLUMN IF NOT EXISTS program_slug`);
     expect(mig).toContain("custom_fields jsonb");
     const builder = readFileSync(new URL("../client/src/pages/programs.tsx", import.meta.url), "utf8");

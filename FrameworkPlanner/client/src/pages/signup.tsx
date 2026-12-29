@@ -11,6 +11,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { PasswordInput } from '@/components/ui/password-input';
 import { Loader2 } from 'lucide-react';
 import { toast } from 'sonner';
+import { seedProgram } from '@shared/programs';
 
 export default function Signup() {
   const [, setLocation] = useLocation();
@@ -24,6 +25,13 @@ export default function Signup() {
   const [teamInviteCode, setTeamInviteCode] = useState('');
   const [isLoading, setIsLoading] = useState(false);
   const [apiError, setApiError] = useState<AuthApiError | null>(null);
+  // ?program=<slug> from the programs picker. Validated against the seed
+  // catalog; unknown slugs are dropped so signup proceeds as a plain
+  // employee signup instead of provisioning a program that doesn't exist.
+  const [program] = useState(() => {
+    const raw = new URLSearchParams(window.location.search).get('program')?.trim().toLowerCase();
+    return raw ? seedProgram(raw) : null;
+  });
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -45,7 +53,7 @@ export default function Signup() {
         return;
       }
 
-      await signup({ firstName, lastName, email, password, employeeCode, teamInviteCode: teamInviteCode.trim() || undefined });
+      await signup({ firstName, lastName, email, password, employeeCode, teamInviteCode: teamInviteCode.trim() || undefined, programSlug: program?.slug });
       toast.success('Account created! Redirecting...');
       setTimeout(() => setLocation('/'), 500);
     } catch (error: any) {
@@ -74,7 +82,9 @@ export default function Signup() {
           </div>
           <CardTitle className="text-3xl font-bold">Join Luxe RM</CardTitle>
           <CardDescription>
-            Create your employee account
+            {program
+              ? `Create your account to start with ${program.name} — your workspace and onboarding tasks will be set up for you.`
+              : 'Create your employee account'}
           </CardDescription>
         </CardHeader>
         <CardContent>

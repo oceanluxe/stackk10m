@@ -196,6 +196,9 @@ describe("P0 slice 5: campaign scheduler gates", () => {
           campaign_user_id: 1, campaign_name: "Test", campaign_status: opts.campaignStatus,
           owner_phone: "+12406935776", owner_email: "seller@example.com",
           assigned_to: 1, do_not_text: false, do_not_email: false, state: opts.state || "FL",
+          // Positive opt-in on file (consent gate, campaigns/consent.ts):
+          // these tests exercise suppression/quiet-hours, not consent absence.
+          sms_consent: true, email_consent: true, do_not_call: false,
         }], rowCount: 1 };
       }
       if (sql.includes("SELECT status FROM campaigns")) {

@@ -1,4 +1,5 @@
 import { FreeWebPublicResearchRunner } from "../freeWeb.js";
+import { CompositePublicResearchRunner } from "./composite.js";
 
 export type PublicResearchEntityType = "lead" | "opportunity";
 
@@ -57,7 +58,8 @@ function parseEnvBool(v: unknown): boolean | null {
 
 export class DefaultPublicResearchRunner implements PublicResearchRunner {
   name = "default";
-  enabled = parseEnvBool(process.env.SKIP_TRACE_PUBLIC_RESEARCH_ENABLED) ?? false;
+  // Always-on like the rest of the free lane; explicit opt-out only.
+  enabled = parseEnvBool(process.env.SKIP_TRACE_PUBLIC_RESEARCH_ENABLED) ?? true;
 
   async run(_input: PublicResearchInput): Promise<PublicResearchOutput> {
     if (!this.enabled) {
@@ -89,10 +91,12 @@ export class DefaultPublicResearchRunner implements PublicResearchRunner {
 
 /**
  * Free agentic public-research runner (no API keys, no per-lookup cost).
- * The DefaultPublicResearchRunner is retained as a disabled-by-default fallback
- * for deployments that explicitly opt out of network research.
+ * Composite runner: free-web research + CourtListener bankruptcy enrichment
+ * (when COURTLISTENER_API_TOKEN is set). The DefaultPublicResearchRunner is
+ * retained as a disabled-by-default fallback for deployments that explicitly
+ * opt out of network research.
  */
 export function getPublicResearchRunner(): PublicResearchRunner {
-  return new FreeWebPublicResearchRunner();
+  return new CompositePublicResearchRunner();
 }
 

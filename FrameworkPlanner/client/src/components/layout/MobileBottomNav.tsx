@@ -1,9 +1,9 @@
-import { Building2, CalendarCheck2, CheckSquare, FileText, Menu, Phone, UserCheck, Users } from "lucide-react";
+import { Building2, CalendarCheck2, CheckSquare, FileText, FlaskConical, Menu, Phone, UserCheck, Users } from "lucide-react";
 import { useLocation, Link } from "wouter";
 import { cn } from "@/lib/utils";
 import { useTenant } from "@/lib/tenant";
 import { useActiveProgramConfig } from "@/lib/programConfig";
-import { mobileBottomNavItems } from "@shared/programs";
+import { mobileBottomNavItems, programNavVisible } from "@shared/programs";
 
 type MobileBottomNavProps = {
   onMore: () => void;
@@ -17,6 +17,7 @@ const ICON_BY_HREF: Record<string, any> = {
   "/buyers": UserCheck,
   "/contracts": FileText,
   "/tasks": CheckSquare,
+  "/playground": FlaskConical,
 };
 
 /** Program-aware bottom nav (P0 slice 6): doors + labels come from the
@@ -27,13 +28,23 @@ export function MobileBottomNav({ onMore }: MobileBottomNavProps) {
   const tenant = useTenant();
   const { program, tier } = useActiveProgramConfig();
 
-  const items = mobileBottomNavItems(program, tier)
+  // Program-aware doors (ours) + Research Lab door (theirs), the latter
+  // gated by the same tenant + program-module visibility as every door.
+  const programItems = mobileBottomNavItems(program, tier)
     .filter((i) => tenant.navVisible(i.href))
     .map((i) => ({ ...i, icon: ICON_BY_HREF[i.href] || Users }));
+  const items = [
+    ...programItems,
+    ...(tenant.navVisible("/playground") &&
+    programNavVisible(program, tier, "/playground") &&
+    !programItems.some((i) => i.href === "/playground")
+      ? [{ label: "Lab", href: "/playground", icon: FlaskConical }]
+      : []),
+  ];
 
   return (
     <nav
-      className="fixed bottom-0 left-0 right-0 z-40 border-t bg-background/95 backdrop-blur supports-[backdrop-filter]:bg-background/70 lg:hidden"
+      className="fixed bottom-0 left-0 right-0 z-40 border-t bg-background/95 backdrop-blur supports-[backdrop-filter]:bg-background/70 lg:hidden lg-bottomnav"
       aria-label="Primary navigation"
       data-testid="mobile-bottom-nav"
     >

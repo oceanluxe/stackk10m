@@ -18,11 +18,14 @@ import {
   properties,
   users,
 } from "../shared-schema.js";
+// PARKED-COLUMNS-HOTFIX: prod-existing column subsets (see parked-columns-hotfix.ts)
+import { leadsProd, propertiesProd, buyersProd } from "../parked-columns-hotfix.js";
 import type { InsertBuyer, InsertContact, InsertLead, InsertProperty } from "../shared-schema.js";
 import {
   buyerIdentityKey, contactIdentityKey, findDuplicate, identityKeys,
   mergeRecordFields, propertyIdentityKey, scrubReport,
 } from "../services/intake/dedupe.js";
+import type { ImportApprovalStatus } from "./import-approval.js";
 
 export type CrmEntityType = "lead" | "opportunity" | "contact" | "buyer";
 export type ImportFileFormat = "csv" | "xlsx";
@@ -948,6 +951,15 @@ export async function ensureAssigneesExist(assignedToIds: number[]) {
   return new Set(rows.map((r) => r.id));
 }
 
+/** Raised when a job must not run because it is not approved. */
+export class ImportNotApprovedError extends Error {
+  code = "IMPORT_NOT_APPROVED";
+  constructor(public approvalStatus: string, public jobId: number) {
+    super(`Import job ${jobId} is not approved (approval status: ${approvalStatus}).`);
+    this.name = "ImportNotApprovedError";
+  }
+}
+
 export async function createImportJob(params: {
   entityType: CrmEntityType;
   createdBy: number;
@@ -956,13 +968,21 @@ export async function createImportJob(params: {
   fileMimeType?: string;
   mapping: Record<string, string>;
   options: ImportOptions;
+  /** Ticket 01: import source identity (see import-approval.ts). */
+  source?: string;
+  approvalStatus?: ImportApprovalStatus;
+  approvedBy?: number | null;
+  approvedAt?: Date | null;
+  importSignature?: string | null;
+  status?: string;
 }) {
+  const approvalStatus: ImportApprovalStatus = params.approvalStatus || "pending";
   const result = await db
     .insert(crmImportJobs)
     .values({
       entityType: params.entityType,
       createdBy: params.createdBy,
-      status: "queued",
+      status: params.status || "queued",
       originalFilename: params.originalFilename || null,
       fileMimeType: params.fileMimeType || null,
       fileBase64: params.fileBase64,
@@ -973,9 +993,36 @@ export async function createImportJob(params: {
       updatedCount: 0,
       skippedCount: 0,
       errorCount: 0,
+      source: params.source || "manual_upload",
+      approvalStatus,
+      approvedBy: typeof params.approvedBy === "number" ? params.approvedBy : null,
+      approvedAt: params.approvedAt || null,
+      importSignature: params.importSignature || null,
     } as any)
     .returning();
   return result[0];
+}
+
+/**
+ * Ticket 01: record an approval or rejection on an import batch. The batch
+ * history (counts, source, timestamps) is never rewritten by ordinary users -
+ * only the approval fields change, and only via a permitted-role route.
+ */
+export async function setImportApproval(
+  jobId: number,
+  patch: { approvalStatus: ImportApprovalStatus; approvedBy?: number | null; rejectionReason?: string | null },
+) {
+  const rows = await db
+    .update(crmImportJobs)
+    .set({
+      approvalStatus: patch.approvalStatus,
+      approvedBy: typeof patch.approvedBy === "number" ? patch.approvedBy : null,
+      approvedAt: patch.approvalStatus === "approved" ? new Date() : null,
+      rejectionReason: patch.rejectionReason ?? null,
+    } as any)
+    .where(eq(crmImportJobs.id, jobId))
+    .returning();
+  return rows[0];
 }
 
 export async function getImportJob(jobId: number) {
@@ -997,6 +1044,12 @@ export async function processImportJob(jobId: number, limits: JobRunLimits = {})
     const jobRows = await tx.select().from(crmImportJobs).where(eq(crmImportJobs.id, jobId)).limit(1);
     const job = jobRows[0];
     if (!job) throw new Error("Import job not found");
+
+    // Ticket 01: an import that has not been approved must never mutate records.
+    const approvalStatus = String((job as any).approvalStatus || "pending");
+    if (approvalStatus !== "approved" && approvalStatus !== "not_required") {
+      throw new ImportNotApprovedError(approvalStatus, jobId);
+    }
 
     const updatedAtMs = toDateMs((job as any).updatedAt);
     const activeWindowMs = limits.resume ? 5_000 : 90_000;
@@ -1160,16 +1213,16 @@ export async function processImportJob(jobId: number, limits: JobRunLimits = {})
 
         if (keys.length) {
           if (entityType === "lead") {
-            const existing = await tx.select().from(leads).where(inArray(leads.dedupeKey, keys));
+            const existing = await tx.select().from(leadsProd).where(inArray(leads.dedupeKey, keys));
             for (const e of existing) existingByKey.set(String(e.dedupeKey || ""), e);
           } else if (entityType === "opportunity") {
-            const existing = await tx.select().from(properties).where(inArray(properties.dedupeKey, keys));
+            const existing = await tx.select().from(propertiesProd).where(inArray(properties.dedupeKey, keys));
             for (const e of existing) existingByKey.set(String(e.dedupeKey || ""), e);
           } else if (entityType === "contact") {
             const existing = await tx.select().from(contacts).where(inArray(contacts.dedupeKey, keys));
             for (const e of existing) existingByKey.set(String((e as any).dedupeKey || ""), e);
           } else {
-            const existing = await tx.select().from(buyers).where(inArray(buyers.dedupeKey, keys));
+            const existing = await tx.select().from(buyersProd).where(inArray(buyers.dedupeKey, keys));
             for (const e of existing) existingByKey.set(String((e as any).dedupeKey || ""), e);
           }
         }
@@ -1193,15 +1246,18 @@ export async function processImportJob(jobId: number, limits: JobRunLimits = {})
           if (!existing) {
             if (!dryRun) {
               if (entityType === "lead" || entityType === "opportunity") {
-                // Concurrent import/create race: the partial unique index
-                // (migration 0085) turns the loser into a no-op instead of
-                // a duplicate row.
+                // Concurrent import/create race: a unique index on the v2
+                // dedupe key turns the loser into a no-op instead of a
+                // duplicate row. Insert via the *Prod clones (parked-columns
+                // hotfix: prod has no program_slug column yet) and use bare
+                // ON CONFLICT DO NOTHING — the v2 key embeds the program,
+                // and referencing program_slug here would fail in prod.
                 const inserted = entityType === "lead"
-                  ? await tx.insert(leads).values({ ...(c.data as any), dedupeKey: c.key } as any)
-                      .onConflictDoNothing({ target: [leads.programSlug, leads.dedupeKey], where: sql`dedupe_key LIKE 'v2:%'` })
+                  ? await tx.insert(leadsProd).values({ ...(c.data as any), dedupeKey: c.key } as any)
+                      .onConflictDoNothing()
                       .returning({ id: leads.id })
-                  : await tx.insert(properties).values({ ...(c.data as any), dedupeKey: c.key } as any)
-                      .onConflictDoNothing({ target: [properties.programSlug, properties.dedupeKey], where: sql`dedupe_key LIKE 'v2:%'` })
+                  : await tx.insert(propertiesProd).values({ ...(c.data as any), dedupeKey: c.key } as any)
+                      .onConflictDoNothing()
                       .returning({ id: properties.id });
                 if (!inserted.length) {
                   // Lost the race: count as merged duplicate, not created.
@@ -1213,8 +1269,8 @@ export async function processImportJob(jobId: number, limits: JobRunLimits = {})
                 await tx.insert(contacts).values({ ...(c.data as any), dedupeKey: c.key } as any)
                   .onConflictDoNothing({ target: [(contacts as any).dedupeKey], where: sql`dedupe_key LIKE 'v2:%'` });
               } else {
-                await tx.insert(buyers).values({ ...(c.data as any), dedupeKey: c.key } as any)
-                  .onConflictDoNothing({ target: [(buyers as any).dedupeKey], where: sql`dedupe_key LIKE 'v2:%'` });
+                await tx.insert(buyersProd).values({ ...(c.data as any), dedupeKey: c.key } as any)
+                  .onConflictDoNothing();
               }
             }
             createdCount += 1;
@@ -1253,13 +1309,13 @@ export async function processImportJob(jobId: number, limits: JobRunLimits = {})
           }
 
           if (entityType === "lead") {
-            await tx.update(leads).set(patch).where(eq(leads.id, existing.id));
+            await tx.update(leadsProd).set(patch).where(eq(leads.id, existing.id));
           } else if (entityType === "opportunity") {
-            await tx.update(properties).set(patch).where(eq(properties.id, existing.id));
+            await tx.update(propertiesProd).set(patch).where(eq(properties.id, existing.id));
           } else if (entityType === "contact") {
             await tx.update(contacts).set(patch).where(eq(contacts.id, existing.id));
           } else {
-            await tx.update(buyers).set(patch).where(eq(buyers.id, existing.id));
+            await tx.update(buyersProd).set(patch).where(eq(buyers.id, existing.id));
           }
           updatedCount += 1;
         }

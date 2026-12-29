@@ -1,30 +1,77 @@
 import { useState } from "react";
 import { Link } from "wouter";
 import { useQuery } from "@tanstack/react-query";
-import { PROGRAM_BUILD_FORBIDDEN, PROGRAM_DEFINITION_POINTS, SEED_PROGRAMS, WIZARD_STEPS, canBuildPrograms, programDefinitionCompleteness, seedProgram } from "@shared/programs";
+import { ENTITLEMENT_LABELS, PROGRAM_BUILD_FORBIDDEN, PROGRAM_DEFINITION_POINTS, PROGRAM_PLANS, SEED_PROGRAMS, WIZARD_STEPS, canBuildPrograms, hasUndefinedPublicMarker, programDefinitionCompleteness, publicProgramPricing, seedProgram } from "@shared/programs";
 import { useAuth } from "@/contexts/AuthContext";
 import { apiRequest } from "@/lib/queryClient";
 
-/** Public program picker — before sign-in. No fake testimonials/counts. */
+/** Public program picker — before sign-in. Pricing truth comes from
+ *  shared/programs PROGRAM_PLANS: external $50/month per program, internal
+ *  free, white label optional, AI assistant included. A program that is
+ *  not defined yet is shown as not yet available with no price presented
+ *  as purchasable and no signup link. No fake testimonials/counts. */
 export default function ProgramsPage() {
   const { data } = useQuery<any>({ queryKey:["/api/public/programs"], retry:false,
     queryFn: async () => (await apiRequest("GET","/api/public/programs")).json() });
   const programs = data?.programs?.length ? data.programs : SEED_PROGRAMS;
+  const external = PROGRAM_PLANS.external;
+  const internal = PROGRAM_PLANS.internal;
+  const includedLabels = (plan: typeof external) =>
+    Object.entries(plan.entitlements).filter(([,v])=>v)
+      .map(([k])=>ENTITLEMENT_LABELS[k as keyof typeof ENTITLEMENT_LABELS] || k).join(", ");
+  const internalOnlyLabels = Object.entries(external.entitlements)
+    .filter(([,v])=>!v)
+    .map(([k])=>ENTITLEMENT_LABELS[k as keyof typeof ENTITLEMENT_LABELS] || k).join(", ");
   return (
-    <main style={{maxWidth:1100,margin:"0 auto",padding:32}}>
+    <main style={{maxWidth:1100,margin:"0 auto",padding:"clamp(16px,4vw,32px)",boxSizing:"border-box",width:"100%"}}>
       <h1>Luxe RM — pick your sales program</h1>
-      <p>One selling foundation, organised by sales program. $50/month per program,
-        white label optional, AI assistant included and set up with you at activation.
-        Closed means paid — every program shows its pay path.</p>
-      <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fill,minmax(260px,1fr))",gap:16}}>
-        {programs.map((p:any)=>(
+      <p>One selling foundation, organised by sales program. External plan:
+        {" "}<strong>${external.monthlyPriceUsd}/month per program</strong>, white label optional,
+        AI assistant included and set up with you at activation. Internal (Ocean Luxe) is free.
+        Closed means paid — every available program shows its pay path.</p>
+      <section aria-label="Plan pricing" style={{display:"grid",gridTemplateColumns:"repeat(auto-fill,minmax(min(300px,100%),1fr))",gap:16,marginBottom:24}}>
+        <article style={{border:"1px solid #ddd",borderRadius:12,padding:16}}>
+          <h2>{external.label} — ${external.monthlyPriceUsd}/month per program</h2>
+          <p>Includes: {includedLabels(external)}.</p>
+          <p>White label optional. AI assistant included.</p>
+          <p>Not included on external: {internalOnlyLabels} (internal only).</p>
+        </article>
+        <article style={{border:"1px solid #ddd",borderRadius:12,padding:16}}>
+          <h2>{internal.label} — free</h2>
+          <p>Includes: {includedLabels(internal)}.</p>
+          <p>White label optional. AI assistant included.</p>
+        </article>
+      </section>
+      <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fill,minmax(min(260px,100%),1fr))",gap:16}}>
+        {programs.map((p:any)=>{
+          const pricing = publicProgramPricing(p);
+          const available = pricing.purchasable;
+          const seed = seedProgram(p.slug);
+          const depth = seed?.depth;
+          const pipelineLabels = depth ? depth.pipelines.map((pl:any)=>pl.label)
+            .filter((label:string)=>!hasUndefinedPublicMarker(label)) : [];
+          const preClosed = depth?.money?.preClosedGate;
+          return (
           <article key={p.slug} style={{border:"1px solid #ddd",borderRadius:12,padding:16}}>
-            <h2>{p.name}</h2><p>{p.sells}</p><p><strong>For:</strong> {p.audience}</p>
-            <p><strong>Offer:</strong> {p.offer}</p>
-            <p><strong>Closed =</strong> {p.commissionRule?.closedDefinition} ({p.commissionRule?.rateLabel})</p>
-            <p><strong>$50/month</strong> · White label optional · AI assistant included</p>
-            <Link href={`/signup?program=${p.slug}`}>Start with {p.name}</Link>
-          </article>))}
+            <h2>{p.name}</h2>
+            {!available && <p><strong>Not yet available</strong></p>}
+            {!hasUndefinedPublicMarker(p.sells) && <p>{p.sells}</p>}
+            {!hasUndefinedPublicMarker(p.audience) && <p><strong>For:</strong> {p.audience}</p>}
+            {available ? <>
+              <p><strong>Offer:</strong> {p.offer}</p>
+              <p><strong>Closed =</strong> {p.commissionRule?.closedDefinition} ({p.commissionRule?.rateLabel})</p>
+              {depth && pipelineLabels.length > 0 && (
+                <p style={{fontSize:13}}><strong>{pipelineLabels.length} pipeline{pipelineLabels.length===1?"":"s"}</strong>
+                  {" · "}{pipelineLabels.join(" · ")}
+                  {preClosed && !hasUndefinedPublicMarker(preClosed) && <><br/><strong>Pre-closed:</strong> {preClosed}</>}
+                  <br/><strong>Modules:</strong> {Object.entries(seed.modules).filter(([,v])=>v).map(([k])=>k.replace(/_/g," ")).join(", ")}</p>)}
+              <p><strong>${pricing.externalMonthlyPriceUsd}/month per program</strong> · White label optional · AI assistant included</p>
+              <Link href={`/signup?program=${p.slug}`}>Start with {p.name}</Link>
+            </> : <>
+              <p>{pricing.availabilityReason}</p>
+              <p>Pricing and signup for this program will be published when it is defined and available.</p>
+            </>}
+          </article>); })}
       </div>
       <p style={{marginTop:24}}>Already have an account? <Link href="/login">Sign in</Link> — then switch programs inside.</p>
     </main>
@@ -91,7 +138,7 @@ export function SetupWizardPage() {
       setResult(await res.json()); } catch(e:any){ setError(e?.message||"Import failed"); }
   }
   return (
-    <main style={{maxWidth:800,margin:"0 auto",padding:32}}>
+    <main style={{maxWidth:800,margin:"0 auto",padding:"clamp(16px,4vw,32px)",boxSizing:"border-box",width:"100%"}}>
       <h1>Set up your sales program</h1>
       <ol>{WIZARD_STEPS.map((s,i)=><li key={s.key} style={{fontWeight:i===step?700:400}}>{s.label}</li>)}</ol>
       {step===0 && <div><label>Program <select value={slug} onChange={e=>setSlug(e.target.value)}>
@@ -114,7 +161,7 @@ export function SetupWizardPage() {
         <h2>Program builder</h2>
         {canBuild ? <div>
           <p>Create, clone, or edit program config (stages, offer, commission, scoring). Admins and super admins only.</p>
-          <label>Program name <input value={buildName} onChange={e=>setBuildName(e.target.value)} placeholder="New program name" /></label>{" "}
+          <label>Program name <input style={{width:"100%",minHeight:44,boxSizing:"border-box"}} value={buildName} onChange={e=>setBuildName(e.target.value)} placeholder="New program name" /></label>{" "}
           <label>Sells <input value={buildSells} onChange={e=>setBuildSells(e.target.value)} /></label>{" "}
           <label>Offer <input value={buildOffer} onChange={e=>setBuildOffer(e.target.value)} /></label>{" "}
           <label>Pipeline stages (comma-separated) <input value={buildStages} onChange={e=>setBuildStages(e.target.value)} placeholder="lead, contacted, closed_paid" /></label>

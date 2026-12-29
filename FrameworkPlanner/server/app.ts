@@ -6,12 +6,14 @@ import connectPgSimple from "connect-pg-simple";
 import helmet from "helmet";
 import { pool, databaseUrl } from "./db.js";
 import { registerRoutes } from "./routes.js";
+import { registerEsignRoutes } from "./routes/esign.js";
 import { initSentry, Sentry } from "./sentry.js";
 import crypto from "node:crypto";
 import { httpRequestsTotal, httpErrorsTotal, metricsText } from "./metrics.js";
 import { getSchemaReadiness, schemaFixInstructions } from "./schema-readiness.js";
 import { getDatabaseUrlMissing, getSessionSecretMissing } from "./auth/config.js";
 import { getRequestIdFromRes, sendAuthError } from "./auth/errors.js";
+import { assertEnvSafe, formatEnvIssues, logEnvValidation, validateEnv } from "./env.js";
 
 export function log(message: string, source = "express") {
   const formattedTime = new Date().toLocaleTimeString("en-US", {
@@ -27,6 +29,15 @@ export function log(message: string, source = "express") {
 export const app = express();
 
 log(`[Startup] Server initializing... (Commit: 90e785a)`);
+
+// Ticket 03: validate environment at startup. Outside production this only logs;
+// in production an unsafe/mixed configuration refuses to start.
+const envValidation = validateEnv();
+logEnvValidation(envValidation);
+if (envValidation.appEnv === "production" && !envValidation.ok) {
+  throw new Error(`Refusing to start with unsafe production configuration — ${formatEnvIssues(envValidation)}`);
+}
+assertEnvSafe(process.env);
 
 initSentry();
 // Sentry v8+ auto-instruments Express; request handler is no longer required
@@ -283,6 +294,7 @@ app.use((req, res, next) => {
 });
 
 import { startAutomationWorker } from "./cron/lead-automation.js";
+import { startJobWorker } from "./jobs/worker.js";
 import { startCampaignScheduler } from "./cron/campaign-scheduler.js";
 import { startRvmPoller } from "./cron/rvm-poller.js";
 import { startTaskReminders } from "./cron/task-reminders.js";
@@ -372,6 +384,32 @@ export default async function runApp(
     await pool.query(`CREATE INDEX IF NOT EXISTS idx_crm_sms_messages_buyer ON crm_sms_messages (buyer_id, created_at);`);
     await pool.query(`ALTER TABLE buyers ADD COLUMN IF NOT EXISTS do_not_call boolean NOT NULL DEFAULT false;`);
     await pool.query(`ALTER TABLE buyers ADD COLUMN IF NOT EXISTS dnc_updated_at timestamptz;`);
+    // Buyer pipeline + calling (migration 0074) — idempotent fallback.
+    await pool.query(`
+      ALTER TABLE buyers
+        ADD COLUMN IF NOT EXISTS buyer_status varchar(32) NOT NULL DEFAULT 'new',
+        ADD COLUMN IF NOT EXISTS owner_user_id integer,
+        ADD COLUMN IF NOT EXISTS next_action text,
+        ADD COLUMN IF NOT EXISTS next_action_at timestamptz,
+        ADD COLUMN IF NOT EXISTS last_call_disposition varchar(50),
+        ADD COLUMN IF NOT EXISTS interest_level varchar(20),
+        ADD COLUMN IF NOT EXISTS call_consent boolean,
+        ADD COLUMN IF NOT EXISTS sms_consent boolean,
+        ADD COLUMN IF NOT EXISTS email_consent boolean,
+        ADD COLUMN IF NOT EXISTS consent_source varchar(120),
+        ADD COLUMN IF NOT EXISTS consent_at timestamptz;
+    `);
+    await pool.query(`UPDATE buyers SET buyer_status = 'do_not_contact' WHERE do_not_call IS TRUE;`);
+    await pool.query(`UPDATE buyers SET buyer_status = 'qualified' WHERE buyer_status = 'new' AND proof_of_funds IS TRUE;`);
+    await pool.query(`UPDATE buyers SET buyer_status = 'contacted' WHERE buyer_status = 'new' AND last_contact_date IS NOT NULL;`);
+    await pool.query(`CREATE INDEX IF NOT EXISTS idx_buyers_buyer_status ON buyers (buyer_status);`);
+    await pool.query(`CREATE INDEX IF NOT EXISTS idx_buyers_owner ON buyers (owner_user_id);`);
+    await pool.query(`CREATE INDEX IF NOT EXISTS idx_buyers_next_action ON buyers (next_action_at);`);
+    await pool.query(`ALTER TABLE crm_call_sessions ADD COLUMN IF NOT EXISTS buyer_id integer;`);
+    await pool.query(`ALTER TABLE crm_call_sessions ADD COLUMN IF NOT EXISTS session_source varchar(24) NOT NULL DEFAULT 'crm_dialer';`);
+    await pool.query(`ALTER TABLE crm_call_sessions ADD COLUMN IF NOT EXISTS session_provider varchar(24);`);
+    await pool.query(`ALTER TABLE crm_call_sessions ADD COLUMN IF NOT EXISTS occurred_at timestamptz;`);
+    await pool.query(`CREATE INDEX IF NOT EXISTS idx_crm_call_sessions_buyer ON crm_call_sessions (buyer_id, created_at);`);
     // Two-legged call sessions (migration 0056 fallback)
     await pool.query(`
       CREATE TABLE IF NOT EXISTS crm_call_sessions (
@@ -412,6 +450,9 @@ export default async function runApp(
         updated_at timestamptz NOT NULL DEFAULT now()
       );
     `);
+    // Ticket 8: per-user caller ID + recording (idempotent for older DBs).
+    await pool.query(`ALTER TABLE crm_agent_phone_settings ADD COLUMN IF NOT EXISTS caller_id_e164 varchar(20);`);
+    await pool.query(`ALTER TABLE crm_agent_phone_settings ADD COLUMN IF NOT EXISTS recording_enabled boolean NOT NULL DEFAULT true;`);
     await pool.query(`
       CREATE TABLE IF NOT EXISTS crm_call_dispositions (
         id serial PRIMARY KEY,
@@ -419,6 +460,16 @@ export default async function runApp(
         confidence varchar(20), source varchar(20) NOT NULL DEFAULT 'agent',
         note text, review_task_id integer, actor_user_id integer,
         created_at timestamptz NOT NULL DEFAULT now()
+      );
+    `);
+    // 0082: per-user dialer widget layouts (idempotent for older DBs).
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS user_widget_layouts (
+        user_id integer NOT NULL,
+        page varchar(64) NOT NULL,
+        layout jsonb NOT NULL,
+        updated_at timestamptz NOT NULL DEFAULT now(),
+        PRIMARY KEY (user_id, page)
       );
     `);
     await pool.query(`
@@ -500,6 +551,98 @@ await pool.query(`
   const server = await registerRoutes(app, { mode: "server" });
   if (!server) throw new Error("registerRoutes returned null in server mode");
 
+  // Investor portal (Phase 2): mounted on its own module so server/routes.ts
+  // stays untouched. Fully gated by INVESTOR_PORTAL_ENABLED (default off).
+  try {
+    const { registerInvestorRoutes } = await import("./investor/router.js");
+    await registerInvestorRoutes(app);
+    log("[Startup] Investor portal routes mounted (flag-gated)", "investor");
+  } catch (e) {
+    console.error("Failed to mount investor portal routes:", e);
+  }
+  // Idempotent DDL fallback for migration 0080 (mirrors the pattern above).
+  try {
+    await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS investor_status varchar(20) NOT NULL DEFAULT 'pending';`);
+    await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS investor_rejected_reason text;`);
+    await pool.query(`ALTER TABLE buyers ADD COLUMN IF NOT EXISTS user_id integer;`);
+    await pool.query(`
+      ALTER TABLE buyer_profiles
+        ADD COLUMN IF NOT EXISTS property_types text[],
+        ADD COLUMN IF NOT EXISTS price_min numeric(12, 2),
+        ADD COLUMN IF NOT EXISTS price_max numeric(12, 2),
+        ADD COLUMN IF NOT EXISTS min_beds integer,
+        ADD COLUMN IF NOT EXISTS max_beds integer,
+        ADD COLUMN IF NOT EXISTS notify_prefs jsonb NOT NULL DEFAULT '{"mode":"digest"}'::jsonb;
+    `);
+    await pool.query(`ALTER TABLE properties ADD COLUMN IF NOT EXISTS investor_visibility varchar(24) NOT NULL DEFAULT 'off_market';`);
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS investor_deal_interactions (
+        id serial PRIMARY KEY,
+        investor_user_id integer NOT NULL,
+        property_id integer NOT NULL,
+        action varchar(16) NOT NULL,
+        created_at timestamptz NOT NULL DEFAULT now(),
+        CONSTRAINT uq_investor_deal_interaction UNIQUE (investor_user_id, property_id),
+        CONSTRAINT chk_investor_deal_action CHECK (action IN ('interested', 'pass'))
+      );
+      CREATE TABLE IF NOT EXISTS investor_offers (
+        id serial PRIMARY KEY,
+        investor_user_id integer NOT NULL,
+        buyer_id integer,
+        property_id integer NOT NULL,
+        offer_amount numeric(12, 2) NOT NULL,
+        earnest_money numeric(12, 2),
+        closing_timeline_days integer,
+        contingencies text[],
+        special_terms text,
+        status varchar(32) NOT NULL DEFAULT 'submitted',
+        loi_id integer,
+        created_at timestamptz NOT NULL DEFAULT now(),
+        updated_at timestamptz NOT NULL DEFAULT now(),
+        CONSTRAINT chk_investor_offer_status CHECK (
+          status IN ('submitted', 'under_review', 'accepted', 'countered', 'dead'))
+      );
+      CREATE TABLE IF NOT EXISTS investor_pof_documents (
+        id serial PRIMARY KEY,
+        investor_user_id integer NOT NULL,
+        original_filename text NOT NULL,
+        mime_type text NOT NULL,
+        size_bytes bigint NOT NULL,
+        sha256 text,
+        data bytea NOT NULL,
+        created_at timestamptz NOT NULL DEFAULT now()
+      );
+    `);
+    log("[Startup] Verified investor portal tables (0080 fallback)", "investor");
+  } catch (e) {
+    console.error("Failed to ensure investor portal tables:", e);
+  }
+  // Self-built e-sign module (v2): mounted from its own router module so
+  // server/routes.ts stays untouched. See server/routes/esign.ts.
+  registerEsignRoutes(app);
+  // DISPO-PHASE1-START (feat/dispo-phase1): Disposition workspace routes.
+  // Mounted outside registerRoutes (server/routes.ts) to avoid conflicts
+  // with the unmerged freebuff/batch0-p0 branch (PR #25). After PR #25
+  // merges, move this mount inside registerRoutes().
+  const { registerDispositionRoutes } = await import("./routes/dispo.js");
+  registerDispositionRoutes(app);
+  // DISPO-PHASE1-END
+  // TICKET-14 (feat/ticket-14-followup-sequences): Follow-up sequence routes.
+  // Mounted outside registerRoutes (server/routes.ts) to avoid conflicts
+  // with parallel ticket work. See server/routes/sequences.ts.
+  const { registerSequenceRoutes } = await import("./routes/sequences.js");
+  registerSequenceRoutes(app);
+  // TICKET-14-END
+  // SIGNALS-PHASE1 (municipal distress-signal ingestion): parcel timeline API.
+  // Mounted outside registerRoutes to avoid conflicts with parallel work.
+  const { registerSignalRoutes } = await import("./routes/signals.js");
+  registerSignalRoutes(app);
+  // SIGNALS-PHASE1-END
+  // AUTOMATION-PHASE2 (n8n bridge): inbound v1 API + outbound webhooks.
+  const { registerAutomationRoutes } = await import("./routes/automation.js");
+  registerAutomationRoutes(app);
+  // AUTOMATION-PHASE2-END
+
   const isServerless = Boolean(process.env.VERCEL) || Boolean(process.env.VERCEL_ENV);
 
   // Start background automation worker
@@ -510,6 +653,10 @@ await pool.query(`
   if (enableAutomationWorker) {
     startAutomationWorker(60000); // Run every minute
     startSkipTraceWorker(15000);
+    // TICKET-09: durable background job queue worker (follow-ups, sequences, imports).
+    if (process.env.JOB_WORKER_ENABLED !== "false" && process.env.JOB_WORKER_ENABLED !== "0") {
+      startJobWorker(10000);
+    }
   }
 
   const enableCampaignScheduler = String(process.env.FEATURE_CAMPAIGNS || "").trim().toLowerCase() === "true";

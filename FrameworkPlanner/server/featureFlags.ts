@@ -10,6 +10,7 @@ export const featureEnvVars = {
   public_listings: "FEATURE_PUBLIC_LISTINGS",
   mailer: "FEATURE_MAILER",
   ai_enrichment: "FEATURE_AI_ENRICHMENT",
+  billing: "FEATURE_BILLING",
 } as const;
 
 export type FeatureFlagKey = keyof typeof featureEnvVars;

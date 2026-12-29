@@ -1,3 +1,4 @@
+import { sendEmail } from "../messaging/email-router.js";
 import { sendResendEmail } from "../messaging/resend.js";
 
 export type SendContractEmailInput = {
@@ -68,7 +69,7 @@ export async function sendContractSigningEmail(input: SendContractEmailInput) {
     </div>
   `;
 
-  return sendResendEmail({
+  return sendEmail({
     to: input.to,
     subject,
     html,
@@ -97,7 +98,7 @@ export async function sendContractReminderEmail(input: SendContractEmailInput) {
     </div>
   `;
 
-  return sendResendEmail({
+  return sendEmail({
     to: input.to,
     subject,
     html,

@@ -1,8 +1,9 @@
 import { pool } from "../db.js";
 import { telnyx } from "../services/telecom/telnyx-client.js";
-import { sendResendEmail } from "../services/messaging/resend.js";
+import { sendEmail as sendEmailViaRouter } from "../services/messaging/email-router.js";
 import { storage } from "../storage.js";
 import { onCampaignCompleted } from "../services/tasks/task-service.js";
+import { evaluateCampaignRecipient } from "../services/campaigns/consent.js";
 import {
   campaignCanSend,
   checkEmailContactable,
@@ -22,9 +23,10 @@ import {
 //   3. quiet hours for SMS — 8am–9pm recipient local (lead state timezone;
 //      unknown = conservative all-US intersection), rescheduling instead
 //      of sending at 2am (C-P0-3).
-// Campaign email always carries a signed unsubscribe footer +
-// List-Unsubscribe headers, and fails closed if one cannot be built
-// (C-P0-4). Mail steps stay manual-only: queued for a human, never sent.
+// Campaign email always carries a signed unsubscribe footer and fails
+// closed if one cannot be built (C-P0-4); List-Unsubscribe headers are
+// built but not yet forwarded by the email router (see sendEmail below).
+// Mail steps stay manual-only: queued for a human, never sent.
 
 function parseHHMM(v: any): { h: number; m: number } | null {
   const s = String(v || "").trim();
@@ -75,7 +77,12 @@ export type CampaignSchedulerDeps = {
 export async function runCampaignSchedulerTick(deps: CampaignSchedulerDeps = {}): Promise<void> {
   const query: QueryFn = deps.query || ((text, params) => pool.query(text, params as any) as any);
   const sendSms = deps.sendSms || ((input) => telnyx.sendSms(input));
-  const sendEmail = deps.sendEmail || ((input) => sendResendEmail(input));
+  const sendEmail = deps.sendEmail || ((input) =>
+    // Email router (Telnyx/Resend selection) has no custom-header support
+    // yet: List-Unsubscribe headers are dropped here, the signed
+    // unsubscribe link in the footer body still ships. Follow-up: add
+    // headers to email-router SendEmailInput and forward input.headers.
+    sendEmailViaRouter({ to: input.to, subject: input.subject, text: input.text, html: input.html }));
   const nowFn = deps.now || outreachNow;
 
   const due = await query(
@@ -84,7 +91,8 @@ export async function runCampaignSchedulerTick(deps: CampaignSchedulerDeps = {})
        ce.status AS enrollment_status, ce.started_at,
        ce.next_step_order, ce.next_run_at,
        c.user_id AS campaign_user_id, c.name AS campaign_name, c.status AS campaign_status,
-       l.owner_phone, l.owner_email, l.assigned_to, l.do_not_text, l.do_not_email, l.state
+       l.owner_phone, l.owner_email, l.assigned_to, l.do_not_call, l.do_not_text, l.do_not_email,
+       l.sms_consent, l.email_consent, l.state
      FROM campaign_enrollments ce
      JOIN campaigns c ON c.id = ce.campaign_id
      JOIN leads l ON l.id = ce.lead_id
@@ -180,7 +188,27 @@ export async function runCampaignSchedulerTick(deps: CampaignSchedulerDeps = {})
     let suppressed = false;
     let holdForRetry = false;
 
-    if (channel === "sms") {
+    // Consent gate (campaigns/consent.ts): positive opt-in required,
+    // do_not_call hard-suppresses every channel. Runs in addition to the
+    // suppression-registry + quiet-hours checks below, never instead of.
+    const consentGate = channel === "sms" || channel === "email"
+      ? evaluateCampaignRecipient(channel, {
+          ownerPhone: r.owner_phone,
+          ownerEmail: r.owner_email,
+          smsConsent: r.sms_consent,
+          emailConsent: r.email_consent,
+          doNotCall: r.do_not_call,
+          doNotText: r.do_not_text,
+          doNotEmail: r.do_not_email,
+        })
+      : null;
+
+    if (consentGate && !consentGate.allowed) {
+      deliveryStatus = "failed";
+      error = `${consentGate.code}: ${consentGate.reason}`;
+      // DNC opt-outs stop the enrollment; missing consent just fails the step.
+      suppressed = consentGate.code.startsWith("DNC_");
+    } else if (channel === "sms") {
       const to = String(r.owner_phone || "").trim();
       if (!to) {
         error = "Missing lead phone";

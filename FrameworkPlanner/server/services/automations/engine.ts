@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import { storage } from "../../storage.js";
 import { createTask } from "../tasks/task-service.js";
-import { sendResendEmail } from "../messaging/resend.js";
+import { sendEmail } from "../messaging/email-router.js";
 import { telnyx } from "../telecom/telnyx-client.js";
 import {
   checkEmailContactable, checkPhoneContactable, minimizeEventForStorage,
@@ -179,13 +179,16 @@ async function executeAction(event: AutomationEvent, automationName: string, act
         const email = String((u as any)?.email || "").trim();
         if (email) {
           // Automation email respects unsubscribe suppression and carries a
-          // signed unsubscribe footer (P0 slice 5); fail closed.
+          // signed unsubscribe footer (P0 slice 5); fail closed. Sent via
+          // the email router (provider selection); the router has no
+          // custom-header support yet, so List-Unsubscribe headers are not
+          // forwarded — the signed link in the footer body still ships.
           const decision = await checkEmailContactable(email);
           if (!decision.allowed) {
             delivery.email = { ok: false, skipped: true, error: decision.message, code: decision.code };
           } else {
             const footered = withUnsubscribeFooter({ to: email, text: description || "" });
-            const sent = await sendResendEmail({ to: email, subject: title, text: footered.text, html: footered.html, headers: footered.headers });
+            const sent = await sendEmail({ to: email, subject: title, text: footered.text, html: footered.html });
             delivery.email = { ok: true, id: sent.id };
           }
         } else {

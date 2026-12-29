@@ -149,8 +149,8 @@ export default function Campaigns() {
             ) : campaigns.length === 0 ? (
               <Card><CardContent className="py-12 text-center"><Users className="h-8 w-8 mx-auto text-muted-foreground mb-2" /><p className="font-medium">No campaigns yet</p><p className="text-sm text-muted-foreground mt-1">Create your first campaign to start drip outreach.</p></CardContent></Card>
             ) : (
-              <div className="rounded-md border">
-                <table className="w-full text-sm">
+              <div className="rounded-md border overflow-x-auto">
+                <table className="w-full text-sm min-w-[600px]">
                   <thead><tr className="border-b bg-muted/50"><th className="p-3 text-left font-medium">Name</th><th className="p-3 text-left font-medium">Type</th><th className="p-3 text-left font-medium">Status</th><th className="p-3 text-right font-medium">Actions</th></tr></thead>
                   <tbody>
                     {campaigns.map((c) => { const st = STATUSES[c.status] || STATUSES.draft; return (
@@ -254,16 +254,290 @@ function CampaignDetail({ campaign, steps, stats }: { campaign: CampaignRow; ste
       </Card>
       <Tabs value={tab} onValueChange={setTab}>
         <TabsList>
+          <TabsTrigger value="broadcast">Broadcast</TabsTrigger>
           <TabsTrigger value="steps">Steps</TabsTrigger>
           <TabsTrigger value="audience">Audience</TabsTrigger>
           <TabsTrigger value="ab">A/B Test</TabsTrigger>
           <TabsTrigger value="compliance">Compliance</TabsTrigger>
         </TabsList>
+        <TabsContent value="broadcast"><BroadcastPanel campaignId={campaign.id} campaign={campaign} /></TabsContent>
         <TabsContent value="steps"><StepsEditor campaignId={campaign.id} steps={steps} status={campaign.status} /></TabsContent>
         <TabsContent value="audience"><AudienceBuilder campaignId={campaign.id} status={campaign.status} /></TabsContent>
         <TabsContent value="ab"><ABTestPanel campaignId={campaign.id} status={campaign.status} /></TabsContent>
         <TabsContent value="compliance"><CompliancePanel type={campaign.type || "sms"} status={campaign.status} /></TabsContent>
       </Tabs>
+    </div>
+  );
+}
+
+type BroadcastRecipient = {
+  id: number; recipient_type: string; lead_id: number | null; buyer_id: number | null;
+  name: string; phone: string | null; email: string | null;
+  status: string; sent_at: string | null; error: string | null; cost_cents: number;
+};
+type BroadcastPreview = {
+  recipients: { recipientType: string; leadId: number | null; buyerId: number | null; name: string; phone: string | null; email: string | null; excluded: boolean; exclusionReason: string | null }[];
+  total: number; eligible: number; excluded: number; exclusions: Record<string, number>;
+  persisted: number; cost: { perMessageCents: number; totalCents: number };
+};
+
+// Ticket 15: one-shot broadcast builder — exact-recipient preview, cost
+// exposure, scheduling, pilot mode, and immediate pause/stop.
+function BroadcastPanel({ campaignId, campaign }: { campaignId: number; campaign: CampaignRow }) {
+  const qc = useQueryClient();
+  const [channel, setChannel] = useState<"sms" | "email">("sms");
+  const [audience, setAudience] = useState<"leads" | "buyers" | "both">("leads");
+  const [filters, setFilters] = useState<{ field: string; value: string }[]>([]);
+  const [newField, setNewField] = useState("source");
+  const [newValue, setNewValue] = useState("");
+  const [subject, setSubject] = useState("");
+  const [body, setBody] = useState("");
+  const [pilotMode, setPilotMode] = useState(false);
+  const [pilotLimit, setPilotLimit] = useState(10);
+  const [scheduleAt, setScheduleAt] = useState("");
+  const [preview, setPreview] = useState<BroadcastPreview | null>(null);
+  const [showRecipients, setShowRecipients] = useState(false);
+  const [confirmSend, setConfirmSend] = useState(false);
+
+  const { data: stats, refetch: refetchStats } = useQuery<any>({
+    queryKey: ["/api/campaigns", campaignId, "stats"],
+    queryFn: async () => { const res = await apiRequest("GET", `/api/campaigns/${campaignId}/stats`); return await res.json(); },
+    refetchInterval: campaign.status === "sending" ? 3000 : false,
+  });
+  const broadcast = stats?.broadcast || { recipients: 0, sent: 0, failed: 0, excluded: 0, pending: 0, costCents: 0 };
+
+  const previewMutation = useMutation({
+    mutationFn: async () => {
+      const res = await apiRequest("POST", `/api/campaigns/${campaignId}/audience/preview`, { channel, audience, filters });
+      return await res.json();
+    },
+    onSuccess: (data: BroadcastPreview) => { setPreview(data); setShowRecipients(true); toast.success(`Preview ready: ${data.eligible} eligible of ${data.total}`); },
+    onError: (e: any) => toast.error(String(e?.message || "Preview failed")),
+  });
+
+  const saveMessageMutation = useMutation({
+    mutationFn: async () => {
+      const res = await apiRequest("PUT", `/api/campaigns/${campaignId}/message`, { subject: subject || null, body });
+      return await res.json();
+    },
+    onSuccess: () => toast.success("Message saved"),
+    onError: (e: any) => toast.error(String(e?.message || "Save failed")),
+  });
+
+  const actionMutation = useMutation({
+    mutationFn: async (action: "send" | "pause" | "resume" | "cancel" | "schedule") => {
+      const payload = action === "schedule" ? { scheduledAt: scheduleAt } : {};
+      const res = await apiRequest("POST", `/api/campaigns/${campaignId}/${action}`, payload);
+      return await res.json();
+    },
+    onSuccess: async (_, action) => {
+      toast.success(action === "send" ? "Broadcast started" : action === "schedule" ? "Scheduled" : `Campaign ${action}d`);
+      await qc.invalidateQueries({ queryKey: ["/api/campaigns"] });
+      await refetchStats();
+      setConfirmSend(false);
+    },
+    onError: (e: any) => toast.error(String(e?.message || "Action failed")),
+  });
+
+  const addFilter = () => {
+    if (!newValue.trim()) return toast.error("Enter a value");
+    setFilters((p) => [...p, { field: newField, value: newValue.trim() }]);
+    setNewValue("");
+    setPreview(null);
+  };
+
+  const fmtCost = (cents: number) => `$${(cents / 100).toFixed(2)}`;
+  const isSending = campaign.status === "sending";
+  const isPaused = campaign.status === "paused";
+  const progress = broadcast.recipients > 0 ? Math.round(((broadcast.sent + broadcast.failed + broadcast.excluded) / broadcast.recipients) * 100) : 0;
+
+  return (
+    <div className="space-y-4">
+      {/* Progress */}
+      {(isSending || isPaused || broadcast.sent > 0) && (
+        <Card>
+          <CardHeader><CardTitle className="text-base">Send Progress</CardTitle></CardHeader>
+          <CardContent className="space-y-3">
+            <div className="h-2 rounded-full bg-muted overflow-hidden">
+              <div className="h-full bg-primary transition-all" style={{ width: `${progress}%` }} />
+            </div>
+            <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-sm">
+              <div className="border rounded-md p-2"><div className="text-xs text-muted-foreground">Sent</div><div className="font-semibold text-green-600">{broadcast.sent}</div></div>
+              <div className="border rounded-md p-2"><div className="text-xs text-muted-foreground">Failed</div><div className="font-semibold text-destructive">{broadcast.failed}</div></div>
+              <div className="border rounded-md p-2"><div className="text-xs text-muted-foreground">Excluded</div><div className="font-semibold">{broadcast.excluded}</div></div>
+              <div className="border rounded-md p-2"><div className="text-xs text-muted-foreground">Pending</div><div className="font-semibold">{broadcast.pending}</div></div>
+              <div className="border rounded-md p-2"><div className="text-xs text-muted-foreground">Cost</div><div className="font-semibold">{fmtCost(broadcast.costCents)}</div></div>
+            </div>
+            <div className="flex gap-2">
+              {isSending && (
+                <>
+                  <Button size="sm" variant="outline" onClick={() => actionMutation.mutate("pause")} disabled={actionMutation.isPending}>
+                    Pause Now
+                  </Button>
+                  <Button size="sm" variant="destructive" onClick={() => { if (window.confirm("Cancel this campaign? Pending messages will not send.")) actionMutation.mutate("cancel"); }} disabled={actionMutation.isPending}>
+                    Cancel
+                  </Button>
+                </>
+              )}
+              {isPaused && (
+                <>
+                  <Button size="sm" onClick={() => actionMutation.mutate("resume")} disabled={actionMutation.isPending}>Resume</Button>
+                  <Button size="sm" variant="destructive" onClick={() => { if (window.confirm("Cancel this campaign?")) actionMutation.mutate("cancel"); }} disabled={actionMutation.isPending}>Cancel</Button>
+                </>
+              )}
+            </div>
+          </CardContent>
+        </Card>
+      )}
+
+      {/* Message composer */}
+      <Card>
+        <CardHeader><CardTitle className="text-base">Message</CardTitle></CardHeader>
+        <CardContent className="space-y-3">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div className="space-y-1">
+              <Label className="text-xs">Channel</Label>
+              <Select value={channel} onValueChange={(v: "sms" | "email") => { setChannel(v); setPreview(null); }}>
+                <SelectTrigger><SelectValue /></SelectTrigger>
+                <SelectContent><SelectItem value="sms">SMS</SelectItem><SelectItem value="email">Email</SelectItem></SelectContent>
+              </Select>
+            </div>
+            <div className="space-y-1">
+              <Label className="text-xs">Audience</Label>
+              <Select value={audience} onValueChange={(v: "leads" | "buyers" | "both") => { setAudience(v); setPreview(null); }}>
+                <SelectTrigger><SelectValue /></SelectTrigger>
+                <SelectContent><SelectItem value="leads">Leads</SelectItem><SelectItem value="buyers">Buyers</SelectItem><SelectItem value="both">Both</SelectItem></SelectContent>
+              </Select>
+            </div>
+          </div>
+          {channel === "email" && (
+            <div className="space-y-1"><Label className="text-xs">Subject</Label><Input value={subject} onChange={(e) => setSubject(e.target.value)} placeholder="Email subject" /></div>
+          )}
+          <div className="space-y-1">
+            <Label className="text-xs">Message {channel === "sms" && <span className="text-muted-foreground">({body.length} chars ~ {Math.max(1, Math.ceil(body.length / 160))} segment(s))</span>}</Label>
+            <Textarea value={body} onChange={(e) => setBody(e.target.value)} placeholder={channel === "sms" ? "Write your SMS..." : "Write your email..."} rows={4} />
+          </div>
+          <Button size="sm" variant="outline" onClick={() => saveMessageMutation.mutate()} disabled={!body.trim() || saveMessageMutation.isPending}>
+            {saveMessageMutation.isPending && <Loader2 className="h-4 w-4 animate-spin mr-1" />}Save Message
+          </Button>
+        </CardContent>
+      </Card>
+
+      {/* Audience filters */}
+      <Card>
+        <CardHeader><CardTitle className="text-base flex items-center gap-2"><Filter className="h-4 w-4" />Audience Filters</CardTitle></CardHeader>
+        <CardContent className="space-y-3">
+          {filters.length > 0 && (
+            <div className="flex flex-wrap gap-2">
+              {filters.map((f, i) => (
+                <Badge key={i} variant="secondary" className="gap-1">{f.field}: {f.value}
+                  <button onClick={() => { setFilters((p) => p.filter((_, j) => j !== i)); setPreview(null); }} className="ml-1 hover:text-destructive"><XCircle className="h-3 w-3" /></button>
+                </Badge>
+              ))}
+            </div>
+          )}
+          <div className="flex flex-wrap items-end gap-2">
+            <div className="space-y-1"><Label className="text-xs">Field</Label>
+              <Select value={newField} onValueChange={setNewField}><SelectTrigger className="w-40"><SelectValue /></SelectTrigger>
+                <SelectContent>{LEAD_FILTER_FIELDS.map((f) => <SelectItem key={f.value} value={f.value}>{f.label}</SelectItem>)}</SelectContent></Select>
+            </div>
+            <div className="space-y-1 flex-1 min-w-32"><Label className="text-xs">Value</Label><Input value={newValue} onChange={(e) => setNewValue(e.target.value)} placeholder="e.g. FL, Cash Buyer" /></div>
+            <Button variant="outline" size="sm" onClick={addFilter}>Add</Button>
+          </div>
+          <div className="rounded-md bg-amber-50 border border-amber-200 p-3 text-sm text-amber-800 flex items-start gap-2">
+            <AlertTriangle className="h-4 w-4 mt-0.5 shrink-0" />
+            <span>DNC/opt-out contacts are automatically excluded. Preview shows exactly who will receive the message.</span>
+          </div>
+        </CardContent>
+      </Card>
+
+      {/* Exact-recipient preview */}
+      <Card>
+        <CardHeader>
+          <div className="flex items-center justify-between">
+            <CardTitle className="text-base">Exact-Recipient Preview</CardTitle>
+            <Button size="sm" onClick={() => previewMutation.mutate()} disabled={previewMutation.isPending}>
+              {previewMutation.isPending ? <Loader2 className="h-4 w-4 animate-spin mr-1" /> : <Users className="h-4 w-4 mr-1" />}
+              Preview Recipients
+            </Button>
+          </div>
+        </CardHeader>
+        <CardContent className="space-y-3">
+          {!preview ? (
+            <p className="text-sm text-muted-foreground text-center py-4">Run a preview to see exactly who will receive this broadcast. Nothing sends until you confirm.</p>
+          ) : (
+            <>
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-sm">
+                <div className="border rounded-md p-2"><div className="text-xs text-muted-foreground">Eligible</div><div className="font-semibold text-green-600">{preview.eligible}</div></div>
+                <div className="border rounded-md p-2"><div className="text-xs text-muted-foreground">Excluded</div><div className="font-semibold text-amber-600">{preview.excluded}</div></div>
+                <div className="border rounded-md p-2"><div className="text-xs text-muted-foreground">Est. Cost</div><div className="font-semibold">{fmtCost(preview.cost.totalCents)}</div></div>
+                <div className="border rounded-md p-2"><div className="text-xs text-muted-foreground">Per Msg</div><div className="font-semibold">{fmtCost(preview.cost.perMessageCents)}</div></div>
+              </div>
+              {Object.keys(preview.exclusions).length > 0 && (
+                <p className="text-xs text-muted-foreground">Exclusions: {Object.entries(preview.exclusions).map(([k, v]) => `${v} ${k.toLowerCase()}`).join(" · ")}</p>
+              )}
+              {showRecipients && (
+                <div className="border rounded-md max-h-64 overflow-auto">
+                  <table className="w-full text-sm min-w-[500px]">
+                    <thead className="sticky top-0 bg-muted/80 backdrop-blur"><tr><th className="p-2 text-left font-medium">Name</th><th className="p-2 text-left font-medium">Type</th><th className="p-2 text-left font-medium">Contact</th><th className="p-2 text-left font-medium">Status</th></tr></thead>
+                    <tbody>
+                      {preview.recipients.slice(0, 200).map((r, i) => (
+                        <tr key={i} className="border-t">
+                          <td className="p-2">{r.name}</td>
+                          <td className="p-2 capitalize text-muted-foreground">{r.recipientType}</td>
+                          <td className="p-2 text-muted-foreground">{channel === "sms" ? (r.phone || "—") : (r.email || "—")}</td>
+                          <td className="p-2">{r.excluded ? <Badge variant="outline" className="text-amber-700 border-amber-300">{r.exclusionReason}</Badge> : <Badge className="bg-green-100 text-green-700">Will receive</Badge>}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                  {preview.recipients.length > 200 && <p className="p-2 text-xs text-muted-foreground text-center">Showing 200 of {preview.recipients.length}</p>}
+                </div>
+              )}
+            </>
+          )}
+        </CardContent>
+      </Card>
+
+      {/* Pilot mode + scheduling + send */}
+      <Card>
+        <CardHeader><CardTitle className="text-base">Send Controls</CardTitle></CardHeader>
+        <CardContent className="space-y-4">
+          <div className="flex items-center gap-3">
+            <Switch checked={pilotMode} onCheckedChange={setPilotMode} id="pilot-mode" />
+            <Label htmlFor="pilot-mode" className="text-sm">Pilot mode — send to a small test group first</Label>
+            {pilotMode && <Input type="number" value={pilotLimit} onChange={(e) => setPilotLimit(Math.max(1, Math.min(500, parseInt(e.target.value) || 10)))} className="w-20" min={1} max={500} />}
+          </div>
+          <div className="flex flex-wrap items-end gap-2">
+            <div className="space-y-1"><Label className="text-xs">Schedule for later (optional)</Label><Input type="datetime-local" value={scheduleAt} onChange={(e) => setScheduleAt(e.target.value)} className="w-56" /></div>
+            <Button variant="outline" size="sm" onClick={() => actionMutation.mutate("schedule")} disabled={!scheduleAt || actionMutation.isPending}>Schedule</Button>
+          </div>
+          {!confirmSend ? (
+            <Button
+              onClick={() => {
+                if (!preview) return toast.error("Run a recipient preview first");
+                if (!body.trim()) return toast.error("Write a message first");
+                setConfirmSend(true);
+              }}
+              disabled={isSending || isPaused}
+              className="w-full sm:w-auto"
+            >
+              <Send className="h-4 w-4 mr-1" />{pilotMode ? `Send Pilot (${pilotLimit})` : "Send Broadcast"}
+            </Button>
+          ) : (
+            <div className="rounded-md border border-destructive/40 bg-destructive/5 p-3 space-y-2">
+              <p className="text-sm font-medium">Confirm send to {preview?.eligible ?? 0} recipients{pilotMode ? ` (pilot: first ${pilotLimit})` : ""}?</p>
+              <p className="text-xs text-muted-foreground">Estimated cost: {preview ? fmtCost(preview.cost.totalCents) : "—"}. DNC contacts are excluded. You can pause or cancel mid-send.</p>
+              <div className="flex gap-2">
+                <Button variant="destructive" size="sm" onClick={() => actionMutation.mutate("send")} disabled={actionMutation.isPending}>
+                  {actionMutation.isPending && <Loader2 className="h-4 w-4 animate-spin mr-1" />}Yes, Send Now
+                </Button>
+                <Button variant="outline" size="sm" onClick={() => setConfirmSend(false)}>Back</Button>
+              </div>
+            </div>
+          )}
+        </CardContent>
+      </Card>
     </div>
   );
 }
@@ -288,7 +562,7 @@ function StepsEditor({ campaignId, steps, status }: { campaignId: number; steps:
             <div className="flex items-center justify-between"><span className="text-sm font-medium">Step {idx + 1} <Badge variant="outline" className="capitalize">{s.channel}</Badge> Day {s.offsetDays}</span>
               <Button variant="ghost" size="sm" className="text-destructive" onClick={() => setDraftSteps((p) => p.filter((_, j) => j !== idx))} disabled={status === "archived"}>Remove</Button>
             </div>
-            <div className="grid grid-cols-3 gap-2">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
               <div><Label className="text-xs">Channel</Label><Select value={s.channel} onValueChange={(v) => setDraftSteps((p) => p.map((x, i) => i === idx ? { ...x, channel: v } : x))}><SelectTrigger><SelectValue /></SelectTrigger><SelectContent>{CHANNELS.filter((c) => ["sms", "email", "task", "notification"].includes(c.value)).map((c) => <SelectItem key={c.value} value={c.value}>{c.label}</SelectItem>)}</SelectContent></Select></div>
               <div><Label className="text-xs">Offset (days)</Label><Input type="number" value={s.offsetDays} onChange={(e) => setDraftSteps((p) => p.map((x, i) => i === idx ? { ...x, offsetDays: parseInt(e.target.value) || 0 } : x))} /></div>
               <div><Label className="text-xs">Window</Label><div className="flex gap-1"><Input value={s.sendWindowStart} onChange={(e) => setDraftSteps((p) => p.map((x, i) => i === idx ? { ...x, sendWindowStart: e.target.value } : x))} className="text-xs" /><Input value={s.sendWindowEnd} onChange={(e) => setDraftSteps((p) => p.map((x, i) => i === idx ? { ...x, sendWindowEnd: e.target.value } : x))} className="text-xs" /></div></div>
@@ -308,10 +582,11 @@ function AudienceBuilder({ campaignId, status }: { campaignId: number; status: s
   const [testMode, setTestMode] = useState(false);
   const [enrollLeadIds, setEnrollLeadIds] = useState("");
   const filterPayload = useMemo(() => ({ filters, excludeDnc: true, testMode }), [filters, testMode]);
-  const { data: audiencePreview, isFetching: previewLoading } = useQuery<{ count: number; excluded: number }>({
+  const { data: audiencePreview, isFetching: previewLoading, isError: previewError } = useQuery<{ count: number; excluded: number; eligible: number; dncExcluded: number; noConsentExcluded: number }>({
     queryKey: ["/api/campaigns", campaignId, "audience-preview", filterPayload],
     enabled: !!campaignId && filters.length > 0,
-    queryFn: async () => { try { const res = await apiRequest("POST", "/api/campaigns/" + campaignId + "/audience-preview", filterPayload); return await res.json(); } catch { return { count: Math.max(0, 150 - filters.length * 12), excluded: filters.length * 3 }; } },
+    queryFn: async () => { const res = await apiRequest("POST", "/api/campaigns/" + campaignId + "/audience-preview", filterPayload); return await res.json(); },
+    retry: false,
   });
   const enrollMutation = useMutation({
     mutationFn: async () => { const ids = enrollLeadIds.split(",").map((s) => parseInt(s.trim(), 10)).filter((n) => Number.isFinite(n)); if (ids.length === 0) throw new Error("Enter at least one Lead ID"); const res = await apiRequest("POST", "/api/campaigns/" + campaignId + "/enroll", { leadIds: ids }); return await res.json(); },
@@ -330,7 +605,7 @@ function AudienceBuilder({ campaignId, status }: { campaignId: number; status: s
           <div className="space-y-1 flex-1 min-w-32"><Label className="text-xs">Value</Label><Input value={newValue} onChange={(e) => setNewValue(e.target.value)} placeholder="e.g. Zillow, FL" /></div>
           <Button variant="outline" size="sm" onClick={addFilter}>Add Filter</Button>
         </div>
-        {filters.length > 0 && (<div className="border rounded-md p-3 text-sm"><div className="flex items-center gap-2"><Users className="h-4 w-4" /><span className="font-medium">Estimated audience:</span>{previewLoading ? <Loader2 className="h-4 w-4 animate-spin" /> : <span>{audiencePreview?.count ?? "---"}</span>}</div>{(audiencePreview?.excluded ?? 0) > 0 && <p className="text-xs text-muted-foreground mt-1">{audiencePreview?.excluded} record(s) excluded (DNC/opt-out)</p>}{testMode && <Badge className="mt-2 bg-amber-100 text-amber-700">Test Mode</Badge>}</div>)}
+        {filters.length > 0 && (<div className="border rounded-md p-3 text-sm"><div className="flex items-center gap-2"><Users className="h-4 w-4" /><span className="font-medium">Estimated audience:</span>{previewLoading ? <Loader2 className="h-4 w-4 animate-spin" /> : previewError ? <span className="text-destructive">Preview unavailable</span> : <span>{audiencePreview?.eligible ?? "---"} eligible of {audiencePreview?.count ?? "---"}</span>}</div>{!previewError && (audiencePreview?.excluded ?? 0) > 0 && <p className="text-xs text-muted-foreground mt-1">{audiencePreview?.dncExcluded ?? 0} excluded (DNC/opt-out) · {audiencePreview?.noConsentExcluded ?? 0} excluded (no consent on file)</p>}{testMode && <Badge className="mt-2 bg-amber-100 text-amber-700">Test Mode</Badge>}</div>)}
         <div className="border-t pt-4"><Label className="text-sm font-medium">Enroll Leads (comma-separated IDs)</Label><div className="flex gap-2 mt-1"><Input value={enrollLeadIds} onChange={(e) => setEnrollLeadIds(e.target.value)} placeholder="e.g. 1, 5, 12" className="flex-1" /><Button onClick={() => enrollMutation.mutate()} disabled={enrollMutation.isPending || status === "archived"}>{enrollMutation.isPending && <Loader2 className="h-4 w-4 animate-spin mr-1" />}Enroll</Button></div></div>
       </CardContent></Card>
   );
@@ -372,10 +647,12 @@ function CompliancePanel({ type, status }: { type: string; status: string }) {
   const isRvm = type === "rvm";
   const isSms = type === "sms";
   const isEmail = type === "email";
+  const { readiness, smsConfigured } = useSmsReady();
+  const emailReady = Boolean(readiness?.email?.configured) && !readiness?.email?.blocker;
   const providers = [
-    { name: "Telnyx SMS", ready: false, required: isSms },
-    { name: "Telnyx RVM", ready: false, required: isRvm },
-    { name: "Email Provider", ready: false, required: isEmail },
+    { name: "Telnyx SMS", ready: smsConfigured, required: isSms, hint: smsConfigured ? null : "Set TELNYX_API_KEY + messaging profile (Settings → System)." },
+    { name: "Telnyx RVM", ready: false, required: isRvm, hint: "RVM is disabled in production by owner decision." },
+    { name: "Email Provider", ready: emailReady, required: isEmail, hint: (readiness?.email?.blocker as string) || null },
   ];
   const allReady = providers.filter((p) => p.required).every((p) => p.ready);
   const allAcknowledged = consentConfirmed && dncAcknowledged && sendingHours;
@@ -383,11 +660,11 @@ function CompliancePanel({ type, status }: { type: string; status: string }) {
     <Card><CardHeader><CardTitle className="flex items-center gap-2"><AlertTriangle className="h-5 w-5" />Compliance and Provider Readiness</CardTitle></CardHeader>
       <CardContent className="space-y-4">
         <div className="space-y-2"><Label className="text-sm font-medium">Provider Status</Label>
-          {providers.filter((p) => p.required).map((p) => (<div key={p.name} className="flex items-center justify-between border rounded-md p-2 text-sm"><span>{p.name}</span><Badge className={p.ready ? "bg-green-100 text-green-700" : "bg-red-100 text-red-700"}>{p.ready ? "Ready" : "Not Configured"}</Badge></div>))}
+          {providers.filter((p) => p.required).map((p) => (<div key={p.name} className="border rounded-md p-2 text-sm"><div className="flex items-center justify-between"><span>{p.name}</span><Badge className={p.ready ? "bg-green-100 text-green-700" : "bg-red-100 text-red-700"}>{p.ready ? "Ready" : "Not Configured"}</Badge></div>{!p.ready && p.hint && <p className="text-xs text-muted-foreground mt-1">{p.hint}</p>}</div>))}
           {!allReady && <p className="text-xs text-muted-foreground">Campaign will not activate until required providers are configured.</p>}
         </div>
         <div className="space-y-3 border-t pt-4"><Label className="text-sm font-medium">Compliance Acknowledgment</Label>
-          <div className="flex items-start gap-2"><input type="checkbox" checked={consentConfirmed} onChange={(e) => setConsentConfirmed(e.target.checked)} className="mt-1" id="consent" /><Label htmlFor="consent" className="text-sm">I confirm all contacts have provided consent to receive messages.</Label></div>
+          <div className="flex items-start gap-2"><input type="checkbox" checked={consentConfirmed} onChange={(e) => setConsentConfirmed(e.target.checked)} className="mt-1" id="consent" /><Label htmlFor="consent" className="text-sm">I confirm all contacts have provided consent to receive messages. (Enforced server-side: only opted-in recipients are sent to; Do Not Call is hard-suppressed.)</Label></div>
           <div className="flex items-start gap-2"><input type="checkbox" checked={dncAcknowledged} onChange={(e) => setDncAcknowledged(e.target.checked)} className="mt-1" id="dnc" /><Label htmlFor="dnc" className="text-sm">I acknowledge DNC/opted-out contacts are automatically excluded.</Label></div>
           <div className="flex items-start gap-2"><input type="checkbox" checked={sendingHours} onChange={(e) => setSendingHours(e.target.checked)} className="mt-1" id="hours" /><Label htmlFor="hours" className="text-sm">Messages will only be sent during permitted hours (8 AM - 9 PM local).</Label></div>
         </div>

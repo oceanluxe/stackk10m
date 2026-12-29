@@ -68,10 +68,15 @@ export async function wizardImport(input: { programSlug: string; csv: string; dr
         continue;
       }
       if (!input.dryRun) {
+        // PARKED-COLUMNS-HOTFIX: program_slug column parked in prod, so it
+        // is not written (rows implicitly wholesaling until migrations
+        // 0110-0118 land); the v2 dedupe_key embeds the program, and bare
+        // ON CONFLICT DO NOTHING keeps the race a no-op without
+        // referencing the parked column.
         const res: any = await db.execute(sql`
-          INSERT INTO leads (address, city, state, zip_code, owner_name, owner_phone, owner_email, source, program_slug, dedupe_key)
-          VALUES (${r.address}, ${r.city}, ${r.state}, ${r.zipCode}, ${r.ownerName}, ${r.ownerPhone}, ${r.ownerEmail}, 'setup-wizard-import', ${input.programSlug}, ${key.startsWith("v2:") ? key : null})
-          ON CONFLICT (program_slug, dedupe_key) WHERE dedupe_key LIKE 'v2:%' DO NOTHING
+          INSERT INTO leads (address, city, state, zip_code, owner_name, owner_phone, owner_email, source, dedupe_key)
+          VALUES (${r.address}, ${r.city || "Unknown"}, ${r.state || "FL"}, ${r.zipCode || "00000"}, ${r.ownerName}, ${r.ownerPhone}, ${r.ownerEmail}, 'setup-wizard-import', ${key.startsWith("v2:") ? key : null})
+          ON CONFLICT DO NOTHING
           RETURNING id`);
         if (!(res?.rows || []).length) { merged++; continue; }
       }

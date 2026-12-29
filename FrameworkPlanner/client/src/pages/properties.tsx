@@ -1,4 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
+import { OPPORTUNITY_PIPELINE_COLUMNS } from "@shared/pipeline-stages";
+import { depthForProgram, mainPipeline, mapLegacyStage } from "@shared/program-depth";
 import { Layout } from "@/components/layout/Layout";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -317,7 +319,7 @@ function PropertyForm({
           Property Images
         </h3>
         
-        <div className="grid grid-cols-3 gap-3">
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
           {formData.images.map((img, index) => (
             <div key={index} className="relative group aspect-video">
               <img
@@ -352,7 +354,7 @@ function PropertyForm({
         </div>
       </div>
 
-      <div className="grid grid-cols-2 gap-4">
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
         <div className="col-span-2 space-y-2">
           <Label htmlFor="addressSearch">Address Search</Label>
           <Input
@@ -624,7 +626,7 @@ function PropertyForm({
             <Building2 className="h-4 w-4" />
             Commercial / Income Details
           </h3>
-          <div className="grid grid-cols-2 gap-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div className="space-y-2">
               <Label htmlFor="noi">Net Operating Income ($/yr)</Label>
               <Input
@@ -783,28 +785,54 @@ export default function Opportunities() {
     },
   });
 
-  // P0 slice 4: board columns are the active program's stages (closed_paid
-  // included, no "Other" bucket for it); legacy stage keys still present on
+  // P0 slice 4 + Disposition audit fix #1 / Ticket 7, combined: board
+  // columns are the active program's stages (closed_paid included, no
+  // "Other" bucket) unioned with the canonical opportunity taxonomy from
+  // shared/pipeline-stages.ts (so Move Stage dialog, board, and server
+  // agree, incl. a Closed column); legacy stage keys still present on
   // loaded rows are appended so no card is orphaned. A custom pipeline
-  // config, when set, still wins for column order/labels.
+  // config wins for order/labels only when it speaks a current vocabulary
+  // (canonical or program stages) — a legacy-only config
+  // (active/pending/withdrawn) falls back instead of orphaning real stages.
   const { program: activeProgramConfig } = useActiveProgramConfig();
+  const CANONICAL_OPPORTUNITY_STAGES: Array<{ value: string; label: string }> =
+    OPPORTUNITY_PIPELINE_COLUMNS;
+  const canonicalStageValues = new Set(CANONICAL_OPPORTUNITY_STAGES.map((s) => s.value));
   const pipelineColumns = useMemo(() => {
+    // Deep programs: non-wholesaling programs board on their own pipeline
+    // stages (entry/exit gates in program config), not wholesaling columns.
+    if (activeProgram && activeProgram !== "wholesaling" && activeProgram !== "all") {
+      const depth = depthForProgram(activeProgram);
+      if (depth) return mainPipeline(depth).stages.map(st => ({ value: st.key, label: st.label }));
+    }
     const cols = (opportunityPipelineConfig as any)?.columns;
     if (Array.isArray(cols) && cols.length) {
       const mapped = cols
         .map((c: any) => ({ value: String(c.value || ""), label: String(c.label || "") }))
         .filter((c: any) => c.value && c.label);
-      if (mapped.length) {
+      const speaksCurrentVocabulary = mapped.some(
+        (c: any) =>
+          canonicalStageValues.has(c.value) ||
+          (activeProgramConfig?.pipelineStages || []).includes(c.value),
+      );
+      if (mapped.length && speaksCurrentVocabulary) {
         const present = (properties as any[]).map((prop: any) => prop.stage);
         return boardColumnsForProgram(mapped.map((c: any) => c.value), [...(activeProgramConfig?.pipelineStages || []), ...present])
-          .map((c) => mapped.find((m: any) => m.value === c.value) || c);
+          .map((c) =>
+            mapped.find((m: any) => normalizeStage(m.value) === c.value) ||
+            CANONICAL_OPPORTUNITY_STAGES.find((m) => m.value === c.value) ||
+            c,
+          );
       }
     }
     return boardColumnsForProgram(
-      activeProgramConfig?.pipelineStages,
+      [
+        ...(activeProgramConfig?.pipelineStages || []),
+        ...CANONICAL_OPPORTUNITY_STAGES.map((s) => s.value),
+      ],
       (properties as any[]).map((prop: any) => prop.stage),
-    );
-  }, [opportunityPipelineConfig, activeProgramConfig, properties]);
+    ).map((c) => CANONICAL_OPPORTUNITY_STAGES.find((m) => m.value === c.value) || c);
+  }, [opportunityPipelineConfig, activeProgram, activeProgramConfig, properties]);
   const boardStageValues = useMemo(() => new Set(pipelineColumns.map((c) => c.value)), [pipelineColumns]);
   const statusFilterToStage = (value: string): string | null => {
     const map: Record<string, string> = { active: "lead", negotiation: "negotiating", pending: "in_disposition", withdrawn: "dead" };
@@ -943,10 +971,10 @@ export default function Opportunities() {
   };
 
   const filteredProperties = properties.filter((prop) => {
-    const matchesSearch = 
-      prop.address.toLowerCase().includes(searchQuery.toLowerCase()) ||
-      prop.city.toLowerCase().includes(searchQuery.toLowerCase()) ||
-      prop.state.toLowerCase().includes(searchQuery.toLowerCase());
+    const matchesSearch =
+      String(prop.address || "").toLowerCase().includes(searchQuery.toLowerCase()) ||
+      String(prop.city || "").toLowerCase().includes(searchQuery.toLowerCase()) ||
+      String(prop.state || "").toLowerCase().includes(searchQuery.toLowerCase());
     // Match on the canonical stage (falling back to legacy status aliases) so the
     // filter dropdown and the board speak the same language.
     const propStage = normalizeStage(prop.stage || statusFilterToStage(String(prop.status || "")) || "");
@@ -960,10 +988,12 @@ export default function Opportunities() {
   const getStatusColor = (status: string) => {
     switch (status) {
       case "active": return "bg-green-600 text-white";
+      case "negotiation": return "bg-orange-600 text-white";
       case "under_contract": return "bg-blue-600 text-white";
       case "pending": return "bg-yellow-600 text-white";
       case "sold": return "bg-purple-600 text-white";
       case "withdrawn": return "bg-gray-600 text-white";
+      case "closed": return "bg-emerald-600 text-white";
       default: return "bg-primary text-primary-foreground";
     }
   };
@@ -1135,12 +1165,12 @@ export default function Opportunities() {
                   <p className="text-sm text-muted-foreground">{prop.city}, {prop.state} {prop.zipCode}</p>
                 </CardHeader>
                 <CardContent className="space-y-4">
-                  <div className="flex justify-between items-center">
-                    <div className="text-2xl font-bold text-primary">
+                  <div className="flex justify-between items-center gap-3 min-w-0">
+                    <div className="text-2xl font-bold text-primary min-w-0 truncate" title={prop.price ? `$${parseInt(prop.price).toLocaleString()}` : undefined}>
                       ${prop.price ? parseInt(prop.price).toLocaleString() : "—"}
                     </div>
                     {prop.arv && (
-                      <div className="text-right">
+                      <div className="text-right shrink-0">
                         <p className="text-xs text-muted-foreground">ARV</p>
                         <p className="text-sm font-semibold text-green-600">
                           ${parseInt(prop.arv).toLocaleString()}
@@ -1170,7 +1200,7 @@ export default function Opportunities() {
                       ) : null}
                     </div>
                   )}
-                  <div className="grid grid-cols-3 gap-2 text-sm">
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-sm">
                     <div>
                       <p className="text-muted-foreground">Beds</p>
                       <p className="font-medium">{prop.beds || "—"}</p>
@@ -1239,10 +1269,16 @@ export default function Opportunities() {
         <TabsContent value="pipeline" className="mt-4">
           <PipelineBoard
             columns={pipelineColumns}
-            columnCounts={!searchQuery && statusFilter === "all" && statusInFilter.length === 0 && dealTypeFilter === "all" ? truthful?.opportunitiesByStage ?? null : null}
+            columnCounts={activeProgram === "wholesaling" && !searchQuery && statusFilter === "all" && statusInFilter.length === 0 && dealTypeFilter === "all" ? truthful?.opportunitiesByStage ?? null : null}
             items={filteredProperties}
             getId={(p: any) => p.id}
-            getStatus={(p: any) => (p.stage ? normalizeStage(p.stage) : p.status ? statusFilterToStage(String(p.status)) : null)}
+            getStatus={(p: any) => {
+              if (activeProgram && activeProgram !== "wholesaling" && activeProgram !== "all") {
+                const depth = depthForProgram(activeProgram);
+                if (depth) return mapLegacyStage(depth, p.stage) || mapLegacyStage(depth, p.status);
+              }
+              return p.stage ? normalizeStage(p.stage) : p.status ? statusFilterToStage(String(p.status)) : null;
+            }}
             emptyText="No opportunities"
             onMoveItem={(p: any, stage) => quickUpdatePropertyMutation.mutate({ id: p.id, data: { status: stage } })}
             renderItem={(p: any) => (
