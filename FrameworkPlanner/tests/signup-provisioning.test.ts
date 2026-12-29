@@ -2,6 +2,7 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   createDbSignupProvisioningStore,
+  decideSignupTier,
   isMissingSchemaError,
   mergeOnboardingActivation,
   normalizeProgramSlug,
@@ -20,7 +21,7 @@ function fakeStore(overrides: Partial<SignupProvisioningStore> = {}) {
     ensureProgramMembership: vi.fn(async (i) => { calls.push(["membership", i]); }),
     ensureStarterTask: vi.fn(async (i) => { calls.push(["task", i.task.key]); return true; }),
     upsertTenantActivation: vi.fn(async (i) => {
-      calls.push(["tenant", { teamId: i.teamId, allowCreate: i.allowCreate, activation: i.merge(null) }]);
+      calls.push(["tenant", { teamId: i.teamId, tier: i.tier, allowCreate: i.allowCreate, activation: i.merge(null) }]);
       return i.allowCreate ? "created" as const : "absent" as const;
     }),
     recordState: vi.fn(async (i) => { calls.push(["record", i.result.status, i.result.steps]); }),
@@ -69,6 +70,7 @@ describe("mergeOnboardingActivation", () => {
     };
     const merged: any = mergeOnboardingActivation(existing, {
       programSlug: "solar", programName: "Solar", tier: "internal", billing: "none",
+      monthlyPriceUsd: 0, billingStatus: "internal_free", internalReason: "team_invite",
       status: "provisioned", starterTaskKeys: ["a2p-checklist"], source: "signup",
       updatedAt: NOW.toISOString(),
     });
@@ -88,14 +90,16 @@ describe("provisionSignupOnboarding", () => {
     expect(store.ensurePersonalTeam).not.toHaveBeenCalled();
   });
 
-  it("provisions a personal workspace end to end (internal/free)", async () => {
+  it("provisions a personal workspace end to end as EXTERNAL $50 pending billing by default", async () => {
     const { store, calls } = fakeStore();
     const result = await provisionSignupOnboarding(
       { userId: 7, firstName: "Ada", lastName: "Lo", programSlug: "solar" },
       store, { now: NOW, logger: silent },
     );
     expect(result).toMatchObject({
-      programSlug: "solar", teamId: 42, createdTeam: true, tier: "internal",
+      programSlug: "solar", teamId: 42, createdTeam: true, tier: "external",
+      billing: "pending_billing", monthlyPriceUsd: 50, billingStatus: "not_configured",
+      internalReason: null,
       status: "provisioned", starterTasksCreated: 4, starterTasksTotal: 4, errors: [],
     });
     expect(result!.steps).toEqual({
@@ -106,8 +110,10 @@ describe("provisionSignupOnboarding", () => {
     expect(calls.find((c) => c[0] === "membership")[1]).toMatchObject({ role: "owner", teamId: 42 });
     const tenant = calls.find((c) => c[0] === "tenant")[1];
     expect(tenant.allowCreate).toBe(true);
+    expect(tenant.tier).toBe("external");
     expect(tenant.activation.onboarding).toMatchObject({
-      programSlug: "solar", tier: "internal", billing: "none", status: "provisioned",
+      programSlug: "solar", tier: "external", billing: "pending_billing",
+      monthlyPriceUsd: 50, billingStatus: "not_configured", status: "provisioned",
     });
     expect(calls.filter((c) => c[0] === "task")).toHaveLength(4);
     expect(calls.find((c) => c[0] === "record")[1]).toBe("provisioned");
@@ -123,6 +129,8 @@ describe("provisionSignupOnboarding", () => {
     expect(calls.find((c) => c[0] === "membership")[1]).toMatchObject({ role: "member", teamId: 99 });
     expect(calls.find((c) => c[0] === "tenant")[1].allowCreate).toBe(false);
     // No tenant row on the existing team -> pending, not silently internal.
+    // teamId alone (no invite evidence) does not grant internal either.
+    expect(result!.tier).toBe("external");
     expect(result!.steps.tenantConfig).toBe("pending");
     expect(result!.status).toBe("pending");
     expect(result!.starterTasksCreated).toBe(4);
@@ -170,6 +178,45 @@ describe("provisionSignupOnboarding", () => {
   });
 });
 
+describe("decideSignupTier (fail closed)", () => {
+  it("external $50 pending billing with no internal evidence", () => {
+    expect(decideSignupTier({})).toMatchObject({
+      tier: "external", billing: "pending_billing", monthlyPriceUsd: 50,
+      billingStatus: "not_configured", internalReason: null,
+    });
+    expect(decideSignupTier({ internal: false, joinedViaInvite: false, isAdmin: false }).tier)
+      .toBe("external");
+  });
+  it("internal only via invite, admin, or verified internal flag", () => {
+    expect(decideSignupTier({ joinedViaInvite: true })).toMatchObject({
+      tier: "internal", billing: "none", monthlyPriceUsd: 0, internalReason: "team_invite" });
+    expect(decideSignupTier({ isAdmin: true }).internalReason).toBe("admin");
+    expect(decideSignupTier({ internal: true, internalReason: "oceanluxe_email" }))
+      .toMatchObject({ tier: "internal", internalReason: "oceanluxe_email" });
+    expect(decideSignupTier({ internal: true }).internalReason).toBe("internal_flag");
+  });
+  it("invite into an existing internal team: internal, row never created/flipped", async () => {
+    const { store, calls } = fakeStore();
+    const result = await provisionSignupOnboarding(
+      { userId: 7, teamId: 99, programSlug: "wholesaling", joinedViaInvite: true },
+      store, { now: NOW, logger: silent },
+    );
+    expect(result).toMatchObject({ tier: "internal", billing: "none", internalReason: "team_invite" });
+    const tenant = calls.find((c) => c[0] === "tenant")[1];
+    expect(tenant.allowCreate).toBe(false); // existing team's tier untouched
+    expect(tenant.tier).toBe("internal");
+  });
+  it("internal flag personal workspace stays internal/free", async () => {
+    const { store, calls } = fakeStore();
+    const result = await provisionSignupOnboarding(
+      { userId: 7, programSlug: "solar", internal: true, internalReason: "oceanluxe_email" },
+      store, { now: NOW, logger: silent },
+    );
+    expect(result).toMatchObject({ tier: "internal", monthlyPriceUsd: 0 });
+    expect(calls.find((c) => c[0] === "tenant")[1].tier).toBe("internal");
+  });
+});
+
 describe("isMissingSchemaError", () => {
   it("classifies undefined table/column, not other errors", () => {
     expect(isMissingSchemaError({ code: "42P01" })).toBe(true);
@@ -200,7 +247,7 @@ describe("createDbSignupProvisioningStore (mocked executor)", () => {
     expect(seen[0].params).toEqual(["solar", 7, 42, "owner"]);
   });
 
-  it("tenant create is internal tier; existing team absent row is not created", async () => {
+  it("tenant create uses the decided tier; existing team absent row is not created", async () => {
     const seen: any[] = [];
     const store = createDbSignupProvisioningStore(async (q) => {
       const f = flatten(q); seen.push(f);
@@ -208,15 +255,17 @@ describe("createDbSignupProvisioningStore (mocked executor)", () => {
       return { rows: [{ id: 1 }] };
     });
     const merge = (existing: unknown) => mergeOnboardingActivation(existing, {
-      programSlug: "solar", programName: "Solar", tier: "internal", billing: "none",
+      programSlug: "solar", programName: "Solar", tier: "external", billing: "pending_billing",
+      monthlyPriceUsd: 50, billingStatus: "not_configured", internalReason: null,
       status: "provisioned", starterTaskKeys: [], source: "signup", updatedAt: NOW.toISOString(),
     });
-    expect(await store.upsertTenantActivation({ teamId: 42, userId: 7, allowCreate: false, merge })).toBe("absent");
+    expect(await store.upsertTenantActivation({ teamId: 42, userId: 7, tier: "external", allowCreate: false, merge })).toBe("absent");
     expect(seen.some((s) => s.text.includes("INSERT INTO tenant_configs"))).toBe(false);
 
-    expect(await store.upsertTenantActivation({ teamId: 42, userId: 7, allowCreate: true, merge })).toBe("created");
+    expect(await store.upsertTenantActivation({ teamId: 42, userId: 7, tier: "external", allowCreate: true, merge })).toBe("created");
     const insert = seen.find((s) => s.text.includes("INSERT INTO tenant_configs"));
-    expect(insert.text).toContain("'internal'");
+    expect(insert.text).not.toContain("'internal'");
+    expect(insert.params).toContain("external");
     expect(insert.text).toContain("ON CONFLICT (team_id) DO NOTHING");
   });
 

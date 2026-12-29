@@ -270,3 +270,102 @@ export function agentReadiness(result: TestResult | null, modulesViewed: number,
   if (modulesViewed >= moduleCount && moduleCount > 0) return "in-training";
   return "untrained";
 }
+
+// ── Result persistence via the EXISTING activity API (no migration) ──────
+// POST /api/activity {action, description, metadata} writes a
+// global_activity_logs row for the signed-in user; GET /api/activity
+// returns recent rows with metadataParsed. Training results ride that
+// instead of inventing a schema/table. Limits, stated honestly: the GET
+// is a recent-activity window (not a per-user query), so a result older
+// than the window may not be found on a busy account — localStorage stays
+// as the on-device copy and the page offers a JSON export. Activity rows
+// are company-visible by design, so only score/readiness facts go in,
+// never answers to individual questions.
+export const AI_TRAINING_ACTIVITY_ACTION = "ai_training.test_result";
+
+export interface AiTrainingRecord {
+  result: TestResult;
+  viewedModuleIds: string[];
+}
+
+export function buildAiTrainingActivityPayload(
+  result: TestResult,
+  viewedModuleIds: string[],
+): { action: string; description: string; metadata: Record<string, unknown> } {
+  return {
+    action: AI_TRAINING_ACTIVITY_ACTION,
+    description:
+      `AI Training ${result.programSlug}: ${result.scorePercent}% ` +
+      `(${result.passed ? "passed" : "not passed"}, ${result.correct}/${result.total})`,
+    metadata: {
+      aiTraining: {
+        programSlug: result.programSlug,
+        result,
+        viewedModuleIds: [...new Set(viewedModuleIds)],
+      },
+    },
+  };
+}
+
+function asTestResult(raw: any, programSlug: string): TestResult | null {
+  if (!raw || typeof raw !== "object") return null;
+  if (String(raw.programSlug || "") !== programSlug) return null;
+  const total = Number(raw.total), correct = Number(raw.correct);
+  const scorePercent = Number(raw.scorePercent);
+  if (![total, correct, scorePercent].every(Number.isFinite) || total <= 0) return null;
+  if (typeof raw.passed !== "boolean" || !String(raw.takenAt || "")) return null;
+  return {
+    programSlug,
+    total, correct, scorePercent,
+    passed: raw.passed,
+    criticalMissed: Array.isArray(raw.criticalMissed) ? raw.criticalMissed.map(String) : [],
+    remediation: Array.isArray(raw.remediation)
+      ? raw.remediation
+          .filter((r: any) => r && typeof r === "object")
+          .map((r: any) => ({
+            moduleId: String(r.moduleId || ""),
+            moduleTitle: String(r.moduleTitle || r.moduleId || ""),
+            missed: Number(r.missed) || 0,
+          }))
+      : [],
+    takenAt: String(raw.takenAt),
+  };
+}
+
+/** Newest valid AI-training record for this user+program in activity rows
+ *  (GET /api/activity shape: metadataParsed, or raw metadata JSON). Rows
+ *  from other users/programs and malformed metadata are ignored — the
+ *  activity feed is shared, so ownership filtering happens here. */
+export function parseAiTrainingActivity(
+  rows: unknown,
+  input: { userId?: number | null; programSlug: string },
+): AiTrainingRecord | null {
+  if (!Array.isArray(rows)) return null;
+  let best: AiTrainingRecord | null = null;
+  for (const row of rows as any[]) {
+    if (!row || row.action !== AI_TRAINING_ACTIVITY_ACTION) continue;
+    if (input.userId != null && Number(row.userId) !== Number(input.userId)) continue;
+    let meta = row.metadataParsed;
+    if (!meta && typeof row.metadata === "string") {
+      try { meta = JSON.parse(row.metadata); } catch { meta = null; }
+    }
+    const rec = meta?.aiTraining;
+    const result = asTestResult(rec?.result, input.programSlug);
+    if (!result) continue;
+    if (!best || result.takenAt > best.result.takenAt) {
+      best = {
+        result,
+        viewedModuleIds: Array.isArray(rec.viewedModuleIds)
+          ? rec.viewedModuleIds.map(String) : [],
+      };
+    }
+  }
+  return best;
+}
+
+/** Portable export of a training record (the fail-soft path when the
+ *  activity save/read is unavailable). */
+export function aiTrainingExportJson(record: AiTrainingRecord): string {
+  return JSON.stringify(
+    { kind: "luxe-ai-training-result", version: 1, ...record }, null, 2);
+}

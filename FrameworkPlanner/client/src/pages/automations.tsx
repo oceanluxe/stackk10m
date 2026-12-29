@@ -14,6 +14,7 @@ import {
   AUTOMATION_CONDITION_FIELDS,
   AUTOMATION_TRIGGERS,
   buildAutomationPayload,
+  emptyAutomationForm,
   describeAutomation,
   describeStoredAutomation,
   type WizardAction,
@@ -49,14 +50,9 @@ export function AutomationsContent() {
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<{ id: number; name: string } | null>(null);
 
-  const [form, setForm] = useState({
-    name: "",
-    description: "",
-    enabled: true,
-    trigger: AUTOMATION_TRIGGERS[0].value,
-    conditions: [] as WizardCondition[],
-    actions: [] as WizardAction[],
-  });
+  // Draft by default: enabled=false until the operator explicitly flips
+  // the review-step switch (or enables it later from the list).
+  const [form, setForm] = useState(emptyAutomationForm);
 
   const [newCondition, setNewCondition] = useState<WizardCondition>({ field: "lead.source", op: "eq", value: "" });
   const [pendingActionType, setPendingActionType] = useState<string>(AUTOMATION_ACTIONS[0].value);
@@ -83,10 +79,10 @@ export function AutomationsContent() {
       return await res.json();
     },
     onSuccess: async () => {
-      toast.success("Automation created");
+      toast.success(form.enabled ? "Automation created and enabled" : "Automation created as draft (disabled)");
       setOpen(false);
       setStep("trigger");
-      setForm({ name: "", description: "", enabled: true, trigger: AUTOMATION_TRIGGERS[0].value, conditions: [], actions: [] });
+      setForm(emptyAutomationForm());
       await qc.invalidateQueries({ queryKey: [listKey] });
     },
     onError: (e: any) => toast.error(String(e?.message || e)),
@@ -332,8 +328,14 @@ export function AutomationsContent() {
                       </p>
                     </div>
                     <div className="flex items-center gap-3">
-                      <Switch checked={form.enabled} onCheckedChange={(v) => setForm((p) => ({ ...p, enabled: v }))} />
-                      <div className="text-sm">Enabled immediately after creation</div>
+                      <Switch checked={form.enabled} onCheckedChange={(v) => setForm((p) => ({ ...p, enabled: v }))} data-testid="automation-enable-explicit" />
+                      <div className="text-sm">
+                        Enable immediately after creation
+                        <span className="block text-xs text-muted-foreground">
+                          Off by default — the automation is created as a disabled draft and nothing
+                          fires (no outreach, no webhook) until you explicitly enable it.
+                        </span>
+                      </div>
                     </div>
                     {externalActions.length > 0 && (
                       <div className="flex items-start gap-2 rounded-md border border-amber-500/30 bg-amber-500/5 p-3 text-sm text-amber-700">
@@ -362,7 +364,7 @@ export function AutomationsContent() {
                     {step === "review" && (
                       <Button onClick={() => createMutation.mutate()} disabled={createMutation.isPending} data-testid="button-create-automation">
                         {createMutation.isPending ? <Loader2 className="h-4 w-4 animate-spin" /> : null}
-                        Create automation
+                        {form.enabled ? "Create & enable automation" : "Create draft automation"}
                       </Button>
                     )}
                   </div>

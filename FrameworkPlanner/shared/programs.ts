@@ -699,12 +699,36 @@ export function canBuildPrograms(
 }
 
 // ── P0 slice 6 (mobile): active-program validation + bottom nav ────────────
+/** Programs a caller may see/switch to — FAIL CLOSED (verifier gap,
+ *  2026-12-29): admins see all; a non-admin sees exactly their memberships,
+ *  so zero memberships means NO programs (empty state), never the whole
+ *  catalog. Garden (all programs) likewise requires admin or at least one
+ *  membership on top of the internal-tier flag. */
+export function visibleProgramsForCaller<T extends { slug: string }>(input: {
+  programs: T[]; memberships?: string[] | null; isAdmin?: boolean;
+}): T[] {
+  const programs = input.programs || [];
+  if (input.isAdmin) return [...programs];
+  const memberships = new Set(input.memberships || []);
+  return programs.filter((p) => memberships.has(p.slug));
+}
+export function gardenVisibleForCaller(input: {
+  memberships?: string[] | null; isAdmin?: boolean; gardenViewAvailable?: boolean;
+}): boolean {
+  if (!input.gardenViewAvailable) return false;
+  return Boolean(input.isAdmin) || (input.memberships || []).length > 0;
+}
+export const NO_PROGRAMS_ASSIGNED_MESSAGE =
+  "No programs assigned — ask an admin to add you to a program.";
+
 /** Validate a stored (localStorage) program slug against the programs the
  *  server actually returned and the caller's memberships. A stale slug —
  *  deleted program, membership revoked, garden on an external tenant — must
  *  never silently file phone work under the wrong program: it resolves to
- *  the caller's first membership program (or the default) and reports
- *  `cleared: true` so the client rewrites storage. Mirrors the server's
+ *  the caller's first membership program (or the default, for label
+ *  rendering only) and reports `cleared: true` so the client rewrites
+ *  storage. Fail closed: a non-admin with zero memberships has NO valid
+ *  stored program, garden included. Mirrors the server's
  *  decideProgramScope rules. */
 export function resolveActiveProgramSlug(input: {
   stored?: string | null;
@@ -720,12 +744,12 @@ export function resolveActiveProgramSlug(input: {
   const stored = String(input.stored || "").trim();
   if (!stored) return { slug: fallback, valid: false, cleared: false };
   if (stored === ALL_PROGRAMS) {
-    return input.gardenViewAvailable
+    return gardenVisibleForCaller(input)
       ? { slug: ALL_PROGRAMS, valid: true, cleared: false }
       : { slug: fallback, valid: false, cleared: true };
   }
   if (!slugs.includes(stored)) return { slug: fallback, valid: false, cleared: true };
-  if (!input.isAdmin && memberships.length > 0 && !memberships.includes(stored)) {
+  if (!input.isAdmin && !memberships.includes(stored)) {
     return { slug: fallback, valid: false, cleared: true };
   }
   return { slug: stored, valid: true, cleared: false };

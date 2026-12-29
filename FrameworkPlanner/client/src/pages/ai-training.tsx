@@ -1,10 +1,16 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Layout } from "@/components/layout/Layout";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { trainingProgram, scoreTest, agentReadiness, type TestResult } from "@shared/ai-training";
-import { GraduationCap, ShieldCheck, AlertTriangle, Copy, Check } from "lucide-react";
+import {
+  trainingProgram, scoreTest, agentReadiness,
+  buildAiTrainingActivityPayload, parseAiTrainingActivity, aiTrainingExportJson,
+  type TestResult,
+} from "@shared/ai-training";
+import { useAuth } from "@/contexts/AuthContext";
+import { apiRequest } from "@/lib/queryClient";
+import { GraduationCap, ShieldCheck, AlertTriangle, Copy, Check, Download } from "lucide-react";
 import { toast } from "sonner";
 
 const RESULT_KEY = "luxe-ai-training-result-wholesaling";
@@ -15,12 +21,56 @@ function load<T>(key: string, fallback: T): T {
 }
 
 export default function AiTrainingPage() {
+  const { user } = useAuth();
   const program = trainingProgram("wholesaling");
   const [openModule, setOpenModule] = useState<string | null>(program.modules[0]?.id ?? null);
   const [viewed, setViewed] = useState<string[]>(() => load(VIEWED_KEY, []));
   const [answers, setAnswers] = useState<Record<string, number>>({});
   const [result, setResult] = useState<TestResult | null>(() => load(RESULT_KEY, null));
   const [copied, setCopied] = useState<string | null>(null);
+  // Where the shown result is durably recorded: server activity log,
+  // this device only, or not yet checked. Never claim server persistence
+  // that did not happen.
+  const [recordState, setRecordState] = useState<"checking" | "server" | "local-only">("checking");
+
+  // Load the newest server-recorded result via the existing activity API
+  // (no migration). Fail-soft: any error leaves the localStorage copy.
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await apiRequest("GET", "/api/activity?limit=200");
+        const rows = await res.json().catch(() => []);
+        const rec = parseAiTrainingActivity(rows, {
+          userId: (user as any)?.id ?? null, programSlug: program.slug,
+        });
+        if (cancelled) return;
+        if (rec) {
+          setResult((local) => {
+            if (!local || rec.result.takenAt > local.takenAt) {
+              localStorage.setItem(RESULT_KEY, JSON.stringify(rec.result));
+              return rec.result;
+            }
+            return local;
+          });
+          if (rec.viewedModuleIds.length) {
+            setViewed((local) => {
+              const merged = [...new Set([...local, ...rec.viewedModuleIds])];
+              localStorage.setItem(VIEWED_KEY, JSON.stringify(merged));
+              return merged;
+            });
+          }
+          setRecordState("server");
+        } else {
+          setRecordState("local-only");
+        }
+      } catch {
+        if (!cancelled) setRecordState("local-only");
+      }
+    })();
+    return () => { cancelled = true; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [(user as any)?.id]);
 
   const readiness = useMemo(() => agentReadiness(result, viewed.length, program.modules.length), [result, viewed, program.modules.length]);
   const answered = Object.keys(answers).length;
@@ -39,11 +89,33 @@ export default function AiTrainingPage() {
     catch { toast.error("Copy failed — select the text manually"); }
   };
 
-  const submit = () => {
+  const submit = async () => {
     const r = scoreTest(program, answers);
     setResult(r);
     localStorage.setItem(RESULT_KEY, JSON.stringify(r));
     toast[r.passed ? "success" : "error"](r.passed ? `Passed — ${r.scorePercent}%` : `Not yet — ${r.scorePercent}% (need ${program.passThreshold}% and zero critical misses)`);
+    // Persist via the existing activity API; fail-soft to local-only with
+    // an export path — a failed save never blocks or fakes the result.
+    try {
+      await apiRequest("POST", "/api/activity", buildAiTrainingActivityPayload(r, viewed));
+      setRecordState("server");
+    } catch {
+      setRecordState("local-only");
+      toast.error("Result saved on this device only — server record failed. Use Export to keep a copy.");
+    }
+  };
+
+  const exportResult = () => {
+    if (!result) return;
+    const blob = new Blob(
+      [aiTrainingExportJson({ result, viewedModuleIds: viewed })],
+      { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `ai-training-${program.slug}-${result.takenAt.slice(0, 10)}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
   };
 
   return (
@@ -52,6 +124,8 @@ export default function AiTrainingPage() {
         <header className="space-y-2">
           <h1 className="flex items-center gap-2 text-2xl font-bold"><GraduationCap /> AI Training — Agentic Wholesaling</h1>
           <p className="text-muted-foreground">
+            Results are recorded in the activity log when the server save succeeds (this device keeps a
+            local copy either way; export a JSON copy any time).{" "}
             Train the agent before it touches a lead: curriculum, prompting packs, and a test for understanding.
             Passing certifies <strong>supervised</strong> readiness only — agent prepares, human approves every send, everything logged.
             Training never enables autonomous outreach.
@@ -61,6 +135,18 @@ export default function AiTrainingPage() {
             <Badge variant="outline">Program: {program.name}</Badge>
             <Badge variant="outline">Modules viewed: {viewed.length}/{program.modules.length}</Badge>
             {result && <Badge variant="outline">Last test: {result.scorePercent}% — {result.passed ? "passed" : "not passed"} ({new Date(result.takenAt).toLocaleString()})</Badge>}
+            <Badge variant="outline" data-testid="ai-training-record-state">
+              {recordState === "server"
+                ? "Record: saved to activity log"
+                : recordState === "checking"
+                  ? "Record: checking server…"
+                  : "Record: this device only"}
+            </Badge>
+            {result && (
+              <Button size="sm" variant="outline" onClick={exportResult} data-testid="ai-training-export">
+                <Download className="mr-1 h-3 w-3" /> Export result
+              </Button>
+            )}
           </div>
         </header>
 

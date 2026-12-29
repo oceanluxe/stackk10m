@@ -20,6 +20,9 @@ export function useActiveProgramConfig(): {
   slug: string; garden: boolean; tier: TenantTier;
   program: ProgramConfig; programs: ProgramConfig[]; gardenViewAvailable: boolean;
   memberships: string[]; isAdmin: boolean;
+  /** True once /api/programs answered. Before that, memberships/isAdmin are
+   *  unknown — the switcher must show a loading state, never all programs. */
+  programsLoaded: boolean;
 } {
   const slug = useActiveProgram();
   const { data } = useQuery<any>({ queryKey: ["/api/programs"], retry: false, staleTime: 60_000,
@@ -50,5 +53,6 @@ export function useActiveProgramConfig(): {
   const program = programs.find((p: any) => p.slug === slug)
     || seedProgram(slug) || seedProgram("wholesaling")!;
   return { slug, garden, tier: (data?.tier || "internal") as TenantTier,
-    program, programs, gardenViewAvailable, memberships, isAdmin };
+    program, programs, gardenViewAvailable, memberships, isAdmin,
+    programsLoaded: Boolean(data?.programs?.length) };
 }

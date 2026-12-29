@@ -175,7 +175,7 @@ export function registerEsignRoutes(app: Express) {
   // ---------------- Public signer routes (token auth) ----------------
   app.get("/api/esign/sign/:token", async (req: Request, res: Response) => {
     try {
-      res.json(await getSignerContext(req.params.token));
+      res.json(await getSignerContext(req.params.token, req.query.lang));
     } catch (e: any) {
       handleError(res, e);
     }
@@ -192,7 +192,7 @@ export function registerEsignRoutes(app: Express) {
   app.post("/api/esign/sign/:token/decline", async (req: Request, res: Response) => {
     try {
       const reason = typeof req.body?.reason === "string" ? req.body.reason : undefined;
-      res.json(await declineWithToken(req.params.token, reason, reqMeta(req)));
+      res.json(await declineWithToken(req.params.token, reason, reqMeta(req), req.body?.language));
     } catch (e: any) {
       handleError(res, e);
     }

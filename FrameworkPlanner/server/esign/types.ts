@@ -44,6 +44,22 @@ export const ESIGN_CONSENT_TEXT =
   "I consent to do business electronically with Ocean Luxe, and I understand that " +
   "my electronic signature below is legally binding and equivalent to a handwritten signature.";
 
+/** Spanish consent for the envelope signer page. Faithful translation of
+ *  ESIGN_CONSENT_TEXT. ATTORNEY REVIEW REQUIRED before marketing Spanish
+ *  signing (same caveat as CONSENT_TEXT_ES in services/esign/core.ts). */
+export const ESIGN_CONSENT_TEXT_ES =
+  "Acepto utilizar registros y firmas electrónicas para esta transacción. " +
+  "Doy mi consentimiento para realizar negocios electrónicamente con Ocean Luxe y entiendo que " +
+  "mi firma electrónica a continuación es legalmente vinculante y equivalente a una firma manuscrita.";
+
+export type EsignLanguage = "en" | "es";
+export function normalizeEsignLanguage(raw: unknown): EsignLanguage {
+  return String(raw || "").trim().toLowerCase().startsWith("es") ? "es" : "en";
+}
+export function esignConsentTextForLanguage(lang: unknown): string {
+  return normalizeEsignLanguage(lang) === "es" ? ESIGN_CONSENT_TEXT_ES : ESIGN_CONSENT_TEXT;
+}
+
 export const signerInputSchema = z.object({
   name: z.string().trim().min(1).max(255),
   email: z.string().trim().email().max(255),
@@ -74,6 +90,9 @@ export const signEnvelopeSchema = z.object({
   consent: z.literal(true, {
     errorMap: () => ({ message: "Electronic consent is required before signing." }),
   }),
+  // Language the signer used / consented in — recorded with the signature.
+  language: z.enum(["en", "es"]).optional().default("en"),
+  consentLanguage: z.enum(["en", "es"]).optional(),
 });
 
 export type CreateEnvelopeInput = z.infer<typeof createEnvelopeSchema>;
@@ -103,6 +122,7 @@ export interface CertificateInfo {
     ip: string | null;
     userAgent: string | null;
     consentAt: string | null;
+    consentLanguage: EsignLanguage | null;
   }>;
   auditChainHead: string | null;
   auditEvents: number;

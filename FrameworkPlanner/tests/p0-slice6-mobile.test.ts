@@ -25,7 +25,10 @@ describe("P0 slice 6: stale program slug validation", () => {
   });
   it("admin may keep any existing program; garden only when available", () => {
     expect(resolveActiveProgramSlug({ stored: "solar", programs, memberships: ["wholesaling"], isAdmin: true }).valid).toBe(true);
-    expect(resolveActiveProgramSlug({ stored: "all", programs, gardenViewAvailable: true }).valid).toBe(true);
+    expect(resolveActiveProgramSlug({ stored: "all", programs, memberships: ["solar"], gardenViewAvailable: true }).valid).toBe(true);
+    expect(resolveActiveProgramSlug({ stored: "all", programs, isAdmin: true, gardenViewAvailable: true }).valid).toBe(true);
+    // Fail closed (2026-12-29): zero memberships + non-admin = no garden.
+    expect(resolveActiveProgramSlug({ stored: "all", programs, memberships: [], gardenViewAvailable: true }).valid).toBe(false);
     const ext = resolveActiveProgramSlug({ stored: "all", programs, memberships: ["solar"], gardenViewAvailable: false });
     expect(ext).toEqual({ slug: "solar", valid: false, cleared: true });
   });

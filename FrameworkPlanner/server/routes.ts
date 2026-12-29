@@ -3423,7 +3423,10 @@ export async function registerRoutes(
       // Sync program onboarding into the CRM (tenant config, program
       // membership, starter tasks, activation state). Fail-soft and
       // idempotent: pre-migration tables leave a pending state record
-      // instead of breaking signup. Internal/free tier, no billing.
+      // instead of breaking signup. Tier fail-closed: external $50/mo
+      // pending billing unless invite/admin/@oceanluxe.org internal
+      // evidence — a generic employee/access code alone is not enough
+      // for a ?program= signup to get the internal/free tier.
       let onboarding: any = rawProgramSlug && !programSlug
         ? { status: "ignored", reason: "unknown_program" }
         : null;
@@ -3436,6 +3439,10 @@ export async function registerRoutes(
               lastName,
               teamId: typeof req.session.activeTeamId === "number" ? req.session.activeTeamId : null,
               programSlug,
+              joinedViaInvite: Boolean(invite),
+              isAdmin: Boolean(isSuperAdmin || role === "admin"),
+              internal: normalizedEmail.endsWith("@oceanluxe.org"),
+              internalReason: normalizedEmail.endsWith("@oceanluxe.org") ? "oceanluxe_email" : null,
             },
             createDbSignupProvisioningStore((q) => db.execute(q)),
           );
@@ -16530,7 +16537,11 @@ reg("patch", "/api/inquiries/:id"); app.patch("/api/inquiries/:id", async (req, 
       if (!ctx) return;
       const baseSchema = insertAutomationSchema.omit({ teamId: true } as any);
       const base: any = baseSchema.parse(req.body || {});
-      const automation = await storage.createAutomation({ ...base, teamId: ctx.teamId } as any);
+      // Draft by default (no outreach by default): only an explicit
+      // enabled:true in the create payload enables a new automation;
+      // omitted/null/false all create it disabled.
+      const automation = await storage.createAutomation(
+        { ...base, enabled: base.enabled === true, teamId: ctx.teamId } as any);
       const triggersRaw = Array.isArray(req.body?.triggers) ? req.body.triggers : [];
       const triggers = triggersRaw
         .map((t: any) => ({
