@@ -13,7 +13,7 @@ import { ScrollArea } from "@/components/ui/scroll-area";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { useLocation } from "wouter";
-import { computeDealMetrics } from "@/lib/deal-metrics";
+import { computeDealMetrics, paidRevenueByMonth } from "@/lib/deal-metrics";
 import { useTruthfulCounts, serverOr } from "@/hooks/useTruthfulCounts";
 import { useActiveProgramConfig } from "@/lib/programConfig";
 import { programLabel } from "@shared/programs";
@@ -123,17 +123,17 @@ export default function Dashboard() {
   });
 
   const { data: contracts = [], isLoading: contractsLoading } = useQuery<any[]>({
-    queryKey: [`/api/contracts?program=${encodeURIComponent(activeProgram)}`],
+    queryKey: [`/api/contracts?program=${encodeURIComponent(activeProgram)}&limit=500`],
   });
 
   const { data: contractDocuments = [] } = useQuery<any[]>({
-    queryKey: ['/api/contract-documents'],
+    queryKey: ['/api/contract-documents?limit=500'],
   });
 
   // DEV-002: the per-deal ledger is a first-class revenue source — pipeline
   // closes (no contract document) record here.
   const { data: dealLedger = [] } = useQuery<any[]>({
-    queryKey: ['/api/deal-assignments?status=closed'],
+    queryKey: ['/api/deal-assignments?status=closed&limit=500'],
   });
 
   const { data: activityLogs = [] } = useQuery<ActivityLog[]>({
@@ -392,46 +392,9 @@ export default function Dashboard() {
     return out.map(({ __groupKey, ...rest }) => rest);
   }, [activityLogs, allUsers]);
 
-  const chartData = useMemo(() => {
-    if (contracts.length === 0) {
-      return [
-        { name: "Jan", value: 0 },
-        { name: "Feb", value: 0 },
-        { name: "Mar", value: 0 },
-        { name: "Apr", value: 0 },
-        { name: "May", value: 0 },
-        { name: "Jun", value: 0 },
-      ];
-    }
-
-    const monthNames = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-    const contractsByMonth: { [key: string]: number } = {};
-
-    contracts.forEach(contract => {
-      if (contract.createdAt) {
-        const date = new Date(contract.createdAt);
-        const monthName = monthNames[date.getMonth()];
-        
-        if (!contractsByMonth[monthName]) {
-          contractsByMonth[monthName] = 0;
-        }
-        contractsByMonth[monthName] += parseFloat(contract.amount) || 0;
-      }
-    });
-
-    const result = [];
-    const now = new Date();
-    for (let i = 5; i >= 0; i--) {
-      const monthDate = new Date(now.getFullYear(), now.getMonth() - i, 1);
-      const monthName = monthNames[monthDate.getMonth()];
-      result.push({
-        name: monthName,
-        value: contractsByMonth[monthName] || 0
-      });
-    }
-
-    return result;
-  }, [contracts]);
+  // Paid revenue by payout month (P0 slice 3) — never contract purchase
+  // prices by creation month.
+  const chartData = useMemo(() => paidRevenueByMonth(dealLedger), [dealLedger]);
 
   if (isLoading) {
     return (

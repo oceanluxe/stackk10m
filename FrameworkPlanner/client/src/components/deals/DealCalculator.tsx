@@ -142,7 +142,7 @@ export function DealCalculator({
       targetProfitMode: initialValues?.targetProfitMode || "pct_arv",
       targetProfitValue: safeNumber(initialValues?.targetProfitValue) || 10,
       assignmentFeeMode: initialValues?.assignmentFeeMode || "flat",
-      assignmentFeeValue: safeNumber(initialValues?.assignmentFeeValue) || 10000,
+      assignmentFeeValue: initialValues?.assignmentFeeValue === undefined || initialValues?.assignmentFeeValue === null ? 10000 : safeNumber(initialValues.assignmentFeeValue),
       targetDiscountPct: safeNumber(initialValues?.targetDiscountPct) || 30,
       offerAggression: initialValues?.offerAggression || "balanced",
 
@@ -481,7 +481,7 @@ export function DealCalculator({
                     <Label htmlFor="dc-noi">NOI (annual)</Label>
                     <div className="relative">
                       <span className="absolute left-3 top-2.5 text-muted-foreground">$</span>
-                      <Input id="dc-noi" type="number" placeholder="84000" value={values.noiAnnual || ""} onChange={(e) => set("noiAnnual", safeNumber(e.target.value))} className="pl-7" />
+                      <Input id="dc-noi" type="number" placeholder="Enter annual NOI" value={values.noiAnnual || ""} onChange={(e) => set("noiAnnual", safeNumber(e.target.value))} className="pl-7" />
                     </div>
                   </div>
                   <div className="space-y-2">
@@ -497,7 +497,7 @@ export function DealCalculator({
                   <Label htmlFor="dc-ask">Asking price (optional)</Label>
                   <div className="relative">
                     <span className="absolute left-3 top-2.5 text-muted-foreground">$</span>
-                    <Input id="dc-ask" type="number" placeholder="1200000" value={values.askingPrice || ""} onChange={(e) => set("askingPrice", safeNumber(e.target.value))} className="pl-7" />
+                    <Input id="dc-ask" type="number" placeholder="Enter asking price" value={values.askingPrice || ""} onChange={(e) => set("askingPrice", safeNumber(e.target.value))} className="pl-7" />
                   </div>
                 </div>
               </div>
@@ -510,7 +510,7 @@ export function DealCalculator({
                   <Input
                     id="dc-arv"
                     type="number"
-                    placeholder="500000"
+                    placeholder="Enter ARV from comps"
                     value={arv || ""}
                     onChange={(e) => set("arv", safeNumber(e.target.value))}
                     className="pl-7"

@@ -85,9 +85,17 @@ export function UnderwriteDealPanel(props: {
     () =>
       computeArvFromComps({
         subjectSqft: props.subject?.sqft ?? null,
+        subjectBeds: props.subject?.beds ?? null,
+        subjectBaths: props.subject?.baths ?? null,
+        subjectYearBuilt: props.subject?.yearBuilt ?? null,
         comps: props.underwriting.comps,
       }),
-    [props.underwriting.comps, props.subject?.sqft],
+    [props.underwriting.comps, props.subject?.sqft, props.subject?.beds, props.subject?.baths, props.subject?.yearBuilt],
+  );
+  const arvEstimate = arvFromComps.estimate;
+  const adjustedById = useMemo(
+    () => new Map(arvEstimate.comps.map((c) => [c.id, c])),
+    [arvEstimate],
   );
 
   const effectiveArv = props.underwriting.arv.value ?? arvFromComps.value ?? null;
@@ -151,7 +159,7 @@ export function UnderwriteDealPanel(props: {
   const aiSuggest = async () => {
     try {
       const payload = {
-        subject: { sqft: props.subject?.sqft ?? null },
+        subject: { sqft: props.subject?.sqft ?? null, beds: props.subject?.beds ?? null, baths: props.subject?.baths ?? null, yearBuilt: props.subject?.yearBuilt ?? null },
         underwriting: { ...props.underwriting, dealMath: computedDealMath, updatedAt: new Date().toISOString() },
         templateConfig,
       };
@@ -348,10 +356,16 @@ export function UnderwriteDealPanel(props: {
                     />
                   </div>
                   <div className="space-y-1">
-                    <Label>ARV range</Label>
+                    <Label>ARV range (EST)</Label>
                     <div className="text-sm text-muted-foreground">
                       {arvFromComps.low ? `$${money(arvFromComps.low)}–$${money(arvFromComps.high)}` : "Add comps to see a range"}
                     </div>
+                    {arvEstimate.value ? (
+                      <div className="text-xs text-muted-foreground">
+                        Confidence {arvEstimate.confidence}/100 ({arvEstimate.confidenceGrade.replace("_", " ")}) · {arvEstimate.usedCount} comp{arvEstimate.usedCount === 1 ? "" : "s"} used · {arvEstimate.calculationId}
+                        {arvEstimate.unknowns.length ? <div>No-data: {arvEstimate.unknowns.join("; ")}</div> : null}
+                      </div>
+                    ) : null}
                   </div>
                 </div>
 
@@ -375,7 +389,15 @@ export function UnderwriteDealPanel(props: {
                               <div className="truncate font-medium">{c.address}</div>
                               <div className="text-xs text-muted-foreground truncate">{c.url || ""}</div>
                             </TableCell>
-                            <TableCell className="text-right">${money(c.soldPrice ?? null)}</TableCell>
+                            <TableCell className="text-right">
+                              ${money(c.soldPrice ?? c.listPrice ?? null)}
+                              {adjustedById.get(c.id) ? (
+                                <div className="text-xs text-muted-foreground">
+                                  adj ${money(adjustedById.get(c.id)!.adjustedPrice)} EST
+                                  {adjustedById.get(c.id)!.outlier ? " · outlier, excluded" : ""}
+                                </div>
+                              ) : null}
+                            </TableCell>
                             <TableCell className="text-right">{ppsf ? `$${money(ppsf)}` : "—"}</TableCell>
                             <TableCell className="text-right">
                               <div className="flex justify-end gap-1">

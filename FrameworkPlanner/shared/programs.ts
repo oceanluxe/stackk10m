@@ -2,8 +2,8 @@
 // a sales workspace (GoHighLevel sub-account pattern) on the tenant tier /
 // branding foundation in shared/tenant.ts. One sign-in, switch programs.
 // Closed = paid, per program pay path. Unknown = no-data, never invented.
-import { EXTERNAL_FEATURES, INTERNAL_FEATURES, type TenantTier } from "./tenant.js";
-import { SEED_PROGRAM_DEFINITIONS, tbdProgramDefinition, type ProgramDefinition } from "./program-definitions.js";
+import { EXTERNAL_FEATURES, FEATURE_LABELS, INTERNAL_FEATURES, type TenantTier } from "./tenant.js";
+import { SEED_PROGRAM_DEFINITIONS, programDefinitionCompleteness, tbdProgramDefinition, type ProgramDefinition } from "./program-definitions.js";
 import { PROGRAM_DEPTH, mainPipeline, type ProgramDepth } from "./program-depth.js";
 export { PROGRAM_DEPTH, SOFI_LANES, SOFI_CONFLICTS, SOFI_STACK_ORDER, depthForProgram, mainPipeline, validateStageAdvance, countByProgramStage, sofiBankingEstimate, type ProgramDepth } from "./program-depth.js";
 export { PROGRAM_DEFINITION_POINTS, programDefinitionCompleteness, type ProgramDefinition, type ProgramPointKey } from "./program-definitions.js";
@@ -33,7 +33,7 @@ const MODULE_TIER_FEATURE: Partial<Record<ProgramModule,string>> = {
   campaigns:"campaigns", enrichment:"ai_enrichment",
 };
 export type CustomFieldType = "text"|"number"|"money"|"date"|"select"|"boolean"|"phone"|"email";
-export type CustomFieldEntity = "lead"|"opportunity";
+export type CustomFieldEntity = "lead"|"opportunity"|"partner";
 export type CustomFieldDef = { entity:CustomFieldEntity; key:string; label:string; type:CustomFieldType;
   required?:boolean; options?:string[]; showInList?:boolean; showInDetail?:boolean };
 export const CUSTOM_FIELD_TYPES: CustomFieldType[] = ["text","number","money","date","select","boolean","phone","email"];
@@ -43,16 +43,183 @@ export const INTERNAL_CUSTOM_FIELD_CAP = 100;
 export function customFieldCap(tier: TenantTier): number {
   return tier === "external" ? EXTERNAL_CUSTOM_FIELD_CAP : INTERNAL_CUSTOM_FIELD_CAP;
 }
+
+// ── Pricing / plan / entitlement truth ─────────────────────────────────────
+// One price story everywhere (public page, signup, billing): external is
+// $50/month PER PROGRAM, internal (Ocean Luxe) is free, white label is
+// optional (never forced, never a separate charge in this structure), and
+// the AI assistant is included on both tiers. A program whose definition
+// is incomplete, or whose public offer/rate still carries an undefined
+// marker (DRAFT/TBD/OPEN), is NOT purchasable: it is not_yet_available
+// until an admin defines it. Unknown = not available, never invented.
+export const EXTERNAL_PROGRAM_MONTHLY_PRICE_USD = 50;
+export const INTERNAL_PROGRAM_MONTHLY_PRICE_USD = 0;
+export type PlanTierId = TenantTier;
+export const ENTITLEMENT_KEYS = [
+  "leads","opportunities","relas","playground","contracts","esign","campaigns",
+  "mailer","field_mode","buyers","dialer","rvm","skip_trace","comps",
+  "buyer_match","ai_enrichment","automations","white_label","ai_assistant",
+] as const;
+export type EntitlementKey = typeof ENTITLEMENT_KEYS[number];
+export const ENTITLEMENT_LABELS: Record<EntitlementKey,string> = {
+  ...(FEATURE_LABELS as Record<string,string>),
+  ai_assistant: "AI assistant",
+} as Record<EntitlementKey,string>;
+export type ProgramPlan = {
+  id: PlanTierId; label: string; monthlyPriceUsd: number; currency: "USD";
+  /** null = no recurring charge (internal free). */
+  billingInterval: "month" | null;
+  /** External price is per program, not per seat or per workspace bundle. */
+  perProgram: boolean;
+  whiteLabel: "optional"; aiAssistantIncluded: true; customFieldCap: number;
+  entitlements: Record<EntitlementKey, boolean>;
+};
+const planEntitlements = (features: Record<string,boolean>): Record<EntitlementKey,boolean> =>
+  Object.fromEntries(ENTITLEMENT_KEYS.map(k => [k, k === "ai_assistant" ? true : features[k] === true])) as Record<EntitlementKey,boolean>;
+export const PROGRAM_PLANS: Record<PlanTierId, ProgramPlan> = {
+  internal: { id:"internal", label:"Internal (Ocean Luxe)", monthlyPriceUsd:INTERNAL_PROGRAM_MONTHLY_PRICE_USD,
+    currency:"USD", billingInterval:null, perProgram:false, whiteLabel:"optional",
+    aiAssistantIncluded:true, customFieldCap:INTERNAL_CUSTOM_FIELD_CAP,
+    entitlements:planEntitlements(INTERNAL_FEATURES) },
+  external: { id:"external", label:"External", monthlyPriceUsd:EXTERNAL_PROGRAM_MONTHLY_PRICE_USD,
+    currency:"USD", billingInterval:"month", perProgram:true, whiteLabel:"optional",
+    aiAssistantIncluded:true, customFieldCap:EXTERNAL_CUSTOM_FIELD_CAP,
+    entitlements:planEntitlements(EXTERNAL_FEATURES) },
+};
+export function planForTier(tier: TenantTier): ProgramPlan { return PROGRAM_PLANS[tier]; }
+
+/** Billing lifecycle for one program subscription. `not_configured` = no
+ *  Stripe subscription exists yet (the honest default for external);
+ *  `internal_free` = internal tier, never billed. Stripe ids stay null
+ *  until a real checkout/webhook supplies them — never invented. */
+export type BillingStatus =
+  | "not_configured" | "incomplete" | "trialing" | "active"
+  | "past_due" | "canceled" | "internal_free" | "not_yet_available";
+export type ProgramBillingState = {
+  programSlug: string; planTier: PlanTierId; status: BillingStatus;
+  stripeCustomerId: string | null; stripeSubscriptionId: string | null;
+  currentPeriodEnd: string | null; cancelAtPeriodEnd: boolean;
+};
+export function defaultBillingState(programSlug: string, planTier: PlanTierId): ProgramBillingState {
+  return { programSlug, planTier, status: planTier === "internal" ? "internal_free" : "not_configured",
+    stripeCustomerId:null, stripeSubscriptionId:null, currentPeriodEnd:null, cancelAtPeriodEnd:false };
+}
+const BILLING_ACTIVE_STATUSES: BillingStatus[] = ["active","trialing","internal_free"];
+export function billingStatusIsActive(status: BillingStatus | null | undefined): boolean {
+  return status != null && BILLING_ACTIVE_STATUSES.includes(status);
+}
+
+export type ProgramAvailability = "available" | "not_yet_available";
+export type ProgramPricing = {
+  availability: ProgramAvailability;
+  /** Public-safe reason when not available; null when available. */
+  availabilityReason: string | null;
+  /** True only when an external customer may start signup/checkout. */
+  purchasable: boolean;
+  currency: "USD"; externalMonthlyPriceUsd: number; internalMonthlyPriceUsd: 0;
+  billingInterval: "month"; perProgram: true;
+  whiteLabel: "optional"; aiAssistantIncluded: true; planTiers: PlanTierId[];
+};
+const UNDEFINED_PUBLIC_MARKER = /\b(DRAFT|TBD|OPEN)\b/;
+export function hasUndefinedPublicMarker(text: unknown): boolean {
+  return UNDEFINED_PUBLIC_MARKER.test(String(text || ""));
+}
+const NOT_AVAILABLE_REASON = "Part of this program is not defined yet, so it is not available for signup yet.";
+/** Derive pricing/availability from a program's own fields. An explicit
+ *  admin-set availability is respected; otherwise availability is derived
+ *  from definition completeness + undefined markers in public copy. */
+export function pricingForProgram(input: {
+  offer?: string | null; sells?: string | null;
+  commissionRule?: { rateLabel?: string | null; closedDefinition?: string | null } | null;
+  definition?: Partial<ProgramDefinition> | null;
+  monthlyPriceUsd?: number | null;
+  pricing?: Partial<ProgramPricing> | null;
+}): ProgramPricing {
+  const externalMonthlyPriceUsd = Number.isFinite(Number(input.monthlyPriceUsd)) && Number(input.monthlyPriceUsd) > 0
+    ? Number(input.monthlyPriceUsd) : EXTERNAL_PROGRAM_MONTHLY_PRICE_USD;
+  // Derived truth first: an undefined program can never be marked
+  // purchasable, and a stale not-yet-available state self-heals once the
+  // definition/offer are actually defined. An admin hold is respected
+  // only with a custom public reason.
+  const undefinedProgram = !input.definition || programDefinitionCompleteness(input.definition).tbd > 0
+    || hasUndefinedPublicMarker(input.offer) || hasUndefinedPublicMarker(input.sells)
+    || hasUndefinedPublicMarker(input.commissionRule?.rateLabel)
+    || hasUndefinedPublicMarker(input.commissionRule?.closedDefinition);
+  const customReason = String(input.pricing?.availabilityReason || "").trim();
+  const adminHold = input.pricing?.availability === "not_yet_available"
+    && customReason.length > 0 && customReason !== NOT_AVAILABLE_REASON
+    && !hasUndefinedPublicMarker(customReason);
+  const availability: ProgramAvailability = undefinedProgram || adminHold ? "not_yet_available" : "available";
+  const availabilityReason: string | null = availability === "available" ? null
+    : adminHold && !undefinedProgram ? customReason : NOT_AVAILABLE_REASON;
+  return { availability, availabilityReason, purchasable: availability === "available",
+    currency:"USD", externalMonthlyPriceUsd, internalMonthlyPriceUsd:0,
+    billingInterval:"month", perProgram:true, whiteLabel:"optional",
+    aiAssistantIncluded:true, planTiers:["external","internal"] };
+}
+/** Pricing for a public/API program row, which may omit definition/pricing:
+ *  fall back to the seed definition; an unknown, undefined program is
+ *  not yet available rather than purchasable. */
+export function publicProgramPricing(p: any): ProgramPricing {
+  const seed = p?.slug ? seedProgram(String(p.slug)) : null;
+  return pricingForProgram({
+    offer: p?.offer ?? seed?.offer, sells: p?.sells ?? seed?.sells,
+    commissionRule: p?.commissionRule ?? seed?.commissionRule,
+    definition: p?.definition ?? seed?.definition ?? null,
+    monthlyPriceUsd: p?.monthlyPriceUsd ?? seed?.monthlyPriceUsd,
+    pricing: p?.pricing ?? seed?.pricing ?? null,
+  });
+}
+
+export type EntitlementCheck = {
+  allowed: boolean; entitlement: string; planTier: PlanTierId;
+  reason: "included" | "not_in_plan" | "disabled_for_program" | "billing_inactive" | "unknown_entitlement";
+};
+/** The entitlement gate: plan tier ∩ program config ∩ (when supplied)
+ *  billing status. Internal-free and active/trialing billing pass;
+ *  not_configured/past_due/canceled external billing does not. Omitting
+ *  billingStatus is a feature-only check (nav/module visibility). */
+export function checkEntitlement(
+  input: { planTier?: PlanTierId; tier?: TenantTier; program?: ProgramConfig | null; billingStatus?: BillingStatus | null },
+  entitlement: string,
+): EntitlementCheck {
+  const planTier: PlanTierId = input.planTier || input.tier || "external";
+  const base = { entitlement, planTier };
+  if (!ENTITLEMENT_KEYS.includes(entitlement as EntitlementKey))
+    return { ...base, allowed:false, reason:"unknown_entitlement" };
+  const key = entitlement as EntitlementKey;
+  if (!PROGRAM_PLANS[planTier].entitlements[key])
+    return { ...base, allowed:false, reason:"not_in_plan" };
+  if (input.program && key !== "ai_assistant"
+      && programFeaturesForTier(input.program, planTier)[key] !== true)
+    return { ...base, allowed:false, reason:"disabled_for_program" };
+  if (input.billingStatus != null && !billingStatusIsActive(input.billingStatus))
+    return { ...base, allowed:false, reason:"billing_inactive" };
+  return { ...base, allowed:true, reason:"included" };
+}
+export function hasEntitlement(
+  input: { planTier?: PlanTierId; tier?: TenantTier; program?: ProgramConfig | null; billingStatus?: BillingStatus | null },
+  entitlement: string,
+): boolean {
+  return checkEntitlement(input, entitlement).allowed;
+}
 export type CalculatorConfig = { formulaKey:string; inputs:string[]; outputs:string[] };
+// Phase C Partners: one universal Partner entity; each program declares the
+// partner types it works with. Merchants are never "vendors" (Benji).
+export const PARTNER_TYPES = ["cash_buyer","pro","solar_partner","supplier","merchant","skilled_provider","contractor","platform","generic"] as const;
+export type PartnerType = typeof PARTNER_TYPES[number];
 export type ProgramConfig = {
   slug: string; name: string; sells: string; audience: string;
   offer: string; pipelineStages: string[]; scripts: {key:string;label:string;body:string}[];
   commissionRule: { closedDefinition: string; payPath: string; rateLabel: string };
   relasWeights: Record<string, number>; channels: string[];
   features: Record<string, boolean>; monthlyPriceUsd: number; aiAssistantIncluded: true;
+  /** Pricing/availability truth (see PROGRAM_PLANS). monthlyPriceUsd is the
+   *  external per-program price; internal is always free. */
+  pricing: ProgramPricing;
   definition: ProgramDefinition;
   labels: ProgramLabels; modules: ProgramModules;
-  customFields: CustomFieldDef[]; calculator: CalculatorConfig;
+  customFields: CustomFieldDef[]; calculator: CalculatorConfig; partnerTypes: PartnerType[];
   /** Deep config: pipelines/dispositions/documents/approvals/intake/dashboard/money. */
   depth: ProgramDepth | null;
   /** Owner-set retail markup % by inventory SKU (Tech & Devices). Empty = not set. */
@@ -61,39 +228,52 @@ export type ProgramConfig = {
 const cf = (entity:CustomFieldEntity,key:string,label:string,type:CustomFieldType,extra:Partial<CustomFieldDef>={}):CustomFieldDef =>
   ({ entity,key,label,type,showInList:true,showInDetail:true,...extra });
 // Seed labels/modules/fields/calculator per program (framework worked table).
-const SEED_UNIVERSAL: Record<string,{labels?:Partial<ProgramLabels>;modules?:Partial<ProgramModules>;customFields?:CustomFieldDef[];calculator?:CalculatorConfig}> = {
+const SEED_UNIVERSAL: Record<string,{labels?:Partial<ProgramLabels>;modules?:Partial<ProgramModules>;customFields?:CustomFieldDef[];calculator?:CalculatorConfig;partnerTypes?:PartnerType[]}> = {
   "wholesaling": { labels:{ leads:"Seller Leads", pipeline:"Opportunities", partners:"Buyers", documents:"Contracts", calculator:"Playground / MAO", contacts:"Sellers",
       lead:"Seller Lead", opportunity:"Opportunity", partner:"Cash Buyer", asset:"Property", contact:"Seller", value:"Assignment Fee", score:"RELAS" },
     modules:{ dialer:true, field_capture:true, listings:true, calculator:true, assets:true, documents:true, campaigns:true, enrichment:true, inventory:false },
     customFields:[ cf("lead","absentee_owner","Absentee Owner","boolean"), cf("lead","years_owned","Years Owned","number"),
-      cf("opportunity","arv","ARV","money"), cf("opportunity","repair_estimate","Repair Estimate","money") ],
+      cf("opportunity","arv","ARV","money"), cf("opportunity","repair_estimate","Repair Estimate","money"),
+      cf("partner","proof_of_funds","Proof of Funds","boolean"), cf("partner","min_budget","Min Budget","money"),
+      cf("partner","max_budget","Max Budget","money"), cf("partner","deals_per_month","Deals / Month","number") ],
+    partnerTypes:["cash_buyer","generic"],
     calculator:{ formulaKey:"mao", inputs:["arv","repairs","assignment_fee"], outputs:["mao","offer_price"] } },
   "working-pros": { labels:{ leads:"Job Leads", pipeline:"Jobs Pipeline", partners:"Pros", documents:"Pro Agreements", calculator:"Job Quote", contacts:"Homeowners",
       lead:"Job Lead", opportunity:"Job", partner:"Pro", asset:"Job Site", contact:"Homeowner", value:"Job Value" },
     modules:{ dialer:true, field_capture:false, listings:false, calculator:true, assets:true, documents:true, campaigns:false, enrichment:true, inventory:false },
-    customFields:[ cf("lead","trade","Trade","text"), cf("lead","job_type","Job Type","text"), cf("opportunity","service_area","Service Area","text") ],
+    customFields:[ cf("lead","trade","Trade","text"), cf("lead","job_type","Job Type","text"), cf("opportunity","service_area","Service Area","text"),
+      cf("partner","trade","Trade","text"), cf("partner","service_area","Service Area","text"), cf("partner","capacity","Capacity","text") ],
+    partnerTypes:["pro","generic"],
     calculator:{ formulaKey:"job_quote", inputs:["job_value","lead_fee"], outputs:["quote","pro_payout"] } },
   "solar": { labels:{ leads:"Homeowner Leads", pipeline:"Solar Pipeline", partners:"Solar Partner", documents:"Partner Paperwork", calculator:"Solar Estimate", contacts:"Homeowners",
       lead:"Homeowner Lead", opportunity:"Solar Deal", partner:"Solar Partner", asset:"Roof / Home", contact:"Homeowner", value:"Commission" },
     modules:{ dialer:true, field_capture:true, listings:false, calculator:true, assets:true, documents:true, campaigns:false, enrichment:true, inventory:false },
-    customFields:[ cf("lead","utility_bill","Monthly Utility Bill","money"), cf("lead","roof_age_years","Roof Age (years)","number") ],
+    customFields:[ cf("lead","utility_bill","Monthly Utility Bill","money"), cf("lead","roof_age_years","Roof Age (years)","number"),
+      cf("partner","partner_terms","Partner Terms (TBD)","text"), cf("partner","territory","Territory","text") ],
+    partnerTypes:["solar_partner","generic"],
     calculator:{ formulaKey:"solar_estimate", inputs:["utility_bill","system_size_kw"], outputs:["savings_estimate","commission_estimate"] } },
   "sofi-referrals": { labels:{ leads:"Referral Leads", pipeline:"Referral Pipeline", partners:"SoFi (Platform)", documents:"Referral Disclosures", calculator:"Bonus Estimate", contacts:"Friends",
       lead:"Referral Lead", opportunity:"Referral", partner:"Platform", asset:"Asset", contact:"Friend", value:"Referral Bonus" },
     modules:{ dialer:false, field_capture:false, listings:false, calculator:true, assets:false, documents:true, campaigns:false, enrichment:true, inventory:false },
     customFields:[ cf("lead","product_interest","Product Interest","select",{options:["Banking","Coach","Invest","Crypto","Medical/Dental Refi","Student Refi","Personal Loan","Private Student Loan"]}),
-      cf("opportunity","funded_from_own_bank","Funded From Own Bank","boolean") ],
+      cf("opportunity","funded_from_own_bank","Funded From Own Bank","boolean"),
+      cf("partner","program_terms","Program Terms","text") ],
+    partnerTypes:["platform","generic"],
     calculator:{ formulaKey:"referral_bonus", inputs:["product","deposit_amount"], outputs:["bonus_estimate"] } },
   "tech-devices": { labels:{ leads:"Repair Inquiries", pipeline:"Repair Pipeline", partners:"Supplier", documents:"Repair Terms", calculator:"Repair Quote", contacts:"Customers",
       lead:"Repair Inquiry", opportunity:"Repair / Order", partner:"Supplier", asset:"Device", contact:"Customer", value:"Ticket Value" },
     modules:{ dialer:false, field_capture:false, listings:true, calculator:true, assets:true, documents:true, campaigns:false, enrichment:true, inventory:true },
     customFields:[ cf("lead","device_model","Device Model","text"), cf("lead","issue","Issue","text"),
-      cf("opportunity","screen_by_model","Screen (by model)","text") ],
+      cf("opportunity","screen_by_model","Screen (by model)","text"),
+      cf("partner","catalogue","Catalogue","text"), cf("partner","supplier_terms","Supplier Terms","text") ],
+    partnerTypes:["supplier","generic"],
     calculator:{ formulaKey:"repair_quote", inputs:["labor_hours","parts_cost"], outputs:["quote"] } },
   "merchant-world": { labels:{ leads:"Merchant Leads", pipeline:"Merchant Pipeline", partners:"Merchants", documents:"Merchant Agreements", calculator:"Margin / Commission", contacts:"Customers",
       lead:"Merchant Lead", opportunity:"Order", partner:"Merchant", asset:"Listing", contact:"Customer", value:"Order Value" },
     modules:{ dialer:false, field_capture:false, listings:true, calculator:true, assets:true, documents:true, campaigns:true, enrichment:true, inventory:false },
-    customFields:[ cf("lead","category","Category","text"), cf("opportunity","sku","SKU","text"), cf("opportunity","margin_percent","Margin %","number") ],
+    customFields:[ cf("lead","category","Category","text"), cf("opportunity","sku","SKU","text"), cf("opportunity","margin_percent","Margin %","number"),
+      cf("partner","catalogue","Catalogue","text"), cf("partner","payout_terms","Payout Terms","text") ],
+    partnerTypes:["merchant","generic"],
     calculator:{ formulaKey:"merchant_margin", inputs:["sale_price","cost"], outputs:["margin","commission_10pct"] } },
   "wear-goods": { labels:{ leads:"Merchant Leads", pipeline:"Wear & Goods Pipeline", partners:"Merchants", documents:"Merchant Agreements", calculator:"Margin / Commission", contacts:"Customers",
       lead:"Merchant Lead", opportunity:"Order", partner:"Merchant", asset:"Item", contact:"Customer", value:"Order Value" },
@@ -103,12 +283,16 @@ const SEED_UNIVERSAL: Record<string,{labels?:Partial<ProgramLabels>;modules?:Par
   "home-build": { labels:{ leads:"Job Leads", pipeline:"Jobs Pipeline", partners:"Skilled Providers", documents:"Job Agreements", calculator:"Job Quote", contacts:"Homeowners",
       lead:"Job Lead", opportunity:"Job", partner:"Skilled Provider", asset:"Job Site", contact:"Homeowner", value:"Job Value" },
     modules:{ dialer:true, field_capture:true, listings:false, calculator:true, assets:true, documents:true, campaigns:false, enrichment:true, inventory:false },
-    customFields:[ cf("lead","trade","Trade","text"), cf("lead","scope","Scope","text"), cf("opportunity","provider_match","Provider Match","text") ],
+    customFields:[ cf("lead","trade","Trade","text"), cf("lead","scope","Scope","text"), cf("opportunity","provider_match","Provider Match","text"),
+      cf("partner","trade","Trade","text"), cf("partner","tools","Tools","text"), cf("partner","service_area","Service Area","text") ],
+    partnerTypes:["skilled_provider","contractor","generic"],
     calculator:{ formulaKey:"job_quote", inputs:["job_value","materials"], outputs:["quote","affiliate_split"] } },
   "digital-services": { labels:{ leads:"Business Leads", pipeline:"Projects Pipeline", partners:"Contractors", documents:"Service Agreements", calculator:"Project Quote", contacts:"Clients",
       lead:"Business Lead", opportunity:"Project", partner:"Contractor", asset:"Project / Site", contact:"Client", value:"Project Value" },
     modules:{ dialer:false, field_capture:false, listings:false, calculator:true, assets:true, documents:true, campaigns:false, enrichment:true, inventory:false },
-    customFields:[ cf("lead","current_site","Current Site","text"), cf("lead","need","Need","text"), cf("opportunity","budget","Budget","money") ],
+    customFields:[ cf("lead","current_site","Current Site","text"), cf("lead","need","Need","text"), cf("opportunity","budget","Budget","money"),
+      cf("partner","skill","Skill","text"), cf("partner","rate","Rate","text") ],
+    partnerTypes:["contractor","generic"],
     calculator:{ formulaKey:"project_quote", inputs:["base_price","addons"], outputs:["quote","deposit"] } },
 };
 function universalFor(slug:string, input:any, base?:ProgramConfig|null) {
@@ -118,6 +302,8 @@ function universalFor(slug:string, input:any, base?:ProgramConfig|null) {
     modules: { ...DEFAULT_MODULES, ...(seed.modules||{}), ...(base?.modules||{}), ...(input?.modules||{}), payments:false } as ProgramModules,
     customFields: (Array.isArray(input?.customFields) ? input.customFields : (base?.customFields ?? seed.customFields ?? [])) as CustomFieldDef[],
     calculator: { formulaKey:"generic_quote", inputs:[], outputs:[], ...(seed.calculator||{}), ...(base?.calculator||{}), ...(input?.calculator||{}) } as CalculatorConfig,
+    partnerTypes: (Array.isArray(input?.partnerTypes) && input.partnerTypes.length ? input.partnerTypes
+      : (base?.partnerTypes ?? seed.partnerTypes ?? ["generic"])) as PartnerType[],
     depth: (input?.depth && typeof input.depth==="object") ? input.depth : (base?.depth ?? PROGRAM_DEPTH[slug] ?? null),
     inventoryMarkups: (input?.inventoryMarkups && typeof input.inventoryMarkups==="object" && !Array.isArray(input.inventoryMarkups))
       ? Object.fromEntries(Object.entries(input.inventoryMarkups).filter(([,v])=>Number.isFinite(Number(v))).map(([k,v])=>[String(k),Number(v)]))
@@ -133,7 +319,7 @@ export function moduleEnabledForProgram(p:ProgramConfig, tier:TenantTier, module
   if (p.modules?.[module] !== true) return false;
   const feature = MODULE_TIER_FEATURE[module];
   if (!feature) return true;
-  return programFeaturesForTier(p, tier)[feature] === true;
+  return hasEntitlement({ tier, program: p }, feature);
 }
 export const NAV_PROGRAM_PAGE_BY_HREF: Record<string,{page?:UniversalPage;module?:ProgramModule}> = {
   "/":{page:"dashboard"}, "/leads":{page:"leads"}, "/opportunities":{page:"pipeline"},
@@ -162,6 +348,36 @@ export const ALL_PROGRAMS = "all";
 export function isGardenScope(program:unknown):boolean { return program === ALL_PROGRAMS; }
 /** Garden view aggregates every program; external customers never see it. */
 export function canUseGardenView(tier:TenantTier):boolean { return tier === "internal"; }
+/** Human label for a stage key. closed_paid keeps its meaning visible. */
+export function stageLabel(stage: string): string {
+  if (stage === "closed_paid") return "Closed — Paid";
+  return stage.split("_").filter(Boolean).map(w => w[0].toUpperCase() + w.slice(1)).join(" ") || stage;
+}
+/** P0 slice 4: pipeline board columns come from the active program's stages
+ *  (closed_paid included — never an "Other" bucket). Legacy stage keys still
+ *  present on loaded rows are appended so no card is orphaned during the
+ *  vocabulary transition. */
+/** One stage vocabulary: legacy aliases fold into the canonical key so
+ * board columns, counts, and stage-change checklists always agree. */
+export const STAGE_ALIASES: Record<string, string> = {
+  disposition: "in_disposition", negotiation: "negotiating", pending: "in_disposition",
+};
+export function normalizeStage(stage: unknown): string {
+  const s = String(stage || "").trim().toLowerCase();
+  return STAGE_ALIASES[s] || s;
+}
+export function boardColumnsForProgram(
+  programStages: string[] | null | undefined,
+  presentStages: Array<string | null | undefined> = [],
+): Array<{ value: string; label: string }> {
+  const seen = new Set<string>(); const columns: Array<{ value: string; label: string }> = [];
+  for (const raw of [...(programStages || []), ...presentStages]) {
+    const value = normalizeStage(raw);
+    if (!value || seen.has(value)) continue;
+    seen.add(value); columns.push({ value, label: stageLabel(value) });
+  }
+  return columns;
+}
 export function scopeByProgram<T extends {programSlug?:string|null}>(rows:T[], program?:string|null):T[] {
   if (!program || isGardenScope(program)) return rows;
   return rows.filter(r => (r.programSlug || DEFAULT_PROGRAM_SLUG) === program);
@@ -176,7 +392,7 @@ export function validateCustomFieldDefs(fields:any, tier:TenantTier="internal"):
   for (const f of fields) {
     const entity = f?.entity; const key = slugifyProgram(String(f?.key||"")).replace(/-/g,"_");
     const label = String(f?.label||"").trim(); const type = f?.type;
-    if (entity !== "lead" && entity !== "opportunity") return {ok:false,error:"Custom field entity must be lead or opportunity"};
+    if (entity !== "lead" && entity !== "opportunity" && entity !== "partner") return {ok:false,error:"Custom field entity must be lead, opportunity or partner"};
     if (!key || !label) return {ok:false,error:"Custom field needs key and label"};
     if (!CUSTOM_FIELD_TYPES.includes(type)) return {ok:false,error:`Custom field type must be one of ${CUSTOM_FIELD_TYPES.join(", ")}`};
     const id = `${entity}:${key}`;
@@ -223,12 +439,15 @@ const baseRelas = { absentee:30, outOfState:10, yearsOwned10Plus:25, yearsOwned5
 function prog(p: Partial<ProgramConfig> & Pick<ProgramConfig,"slug"|"name"|"sells"|"audience"|"offer"|"commissionRule"> & {pipelineStages?:string[]}): ProgramConfig {
   const depth = PROGRAM_DEPTH[p.slug] || null;
   const pipelineStages = depth ? mainPipeline(depth).stages.map(st=>st.key) : (p.pipelineStages || []);
-  return { scripts:[], relasWeights:{...baseRelas}, channels:["mailer","campaigns"], features:{...INTERNAL_FEATURES}, monthlyPriceUsd:50, aiAssistantIncluded:true, definition: SEED_PROGRAM_DEFINITIONS[p.slug] ?? tbdProgramDefinition(p.name), ...universalFor(p.slug, p), ...p, pipelineStages };
+  const program = { scripts:[], relasWeights:{...baseRelas}, channels:["mailer","campaigns"], features:{...INTERNAL_FEATURES}, monthlyPriceUsd:EXTERNAL_PROGRAM_MONTHLY_PRICE_USD, aiAssistantIncluded:true as const, definition: SEED_PROGRAM_DEFINITIONS[p.slug] ?? tbdProgramDefinition(p.name), ...universalFor(p.slug, p), ...p, pipelineStages } as ProgramConfig;
+  program.pricing = pricingForProgram(program);
+  return program;
 }
 export const DEFAULT_PROGRAM_SLUG = "wholesaling";
 export const SEED_PROGRAMS: ProgramConfig[] = [
   prog({ slug:"wholesaling", name:"Wholesaling / Ocean Luxe", sells:"Distressed-property seller deals, assigned to cash buyers", audience:"Wholesalers and acquisition teams",
-    offer:"Cash as-is offer, assignment fee at closing", scripts:[
+    offer:"Cash as-is offer, assignment fee at closing", pipelineStages:["lead","contacted","qualified","negotiating","under_contract","in_disposition","reserved","closed_paid","dead"],
+    scripts:[
       {key:"seller_intro",label:"DRAFT Seller intro",body:"DRAFT: Hi, this is Benjamin — I buy houses as-is for cash. Is selling something you'd consider if the number worked?"},
       {key:"qualification",label:"DRAFT Qualification",body:"DRAFT: What is your timeline, the condition/repairs needed, and the price that would make selling easy?"},
       {key:"offer",label:"DRAFT Offer",body:"DRAFT: Based on condition and comparable sales, I can offer cash as-is with no repairs. I may assign the contract to a buyer and profit — is that acceptable if the price works?"},
@@ -281,6 +500,7 @@ export function cloneProgramConfig(source: ProgramConfig, input:{name:string; sl
   if (!slug) throw new Error("Clone needs a valid slug");
   if (slug === source.slug) throw new Error("Clone slug must differ from source program");
   const copy = JSON.parse(JSON.stringify(source)) as ProgramConfig;
+  if (!copy.pricing) copy.pricing = pricingForProgram(copy);
   return { ...copy, slug, name };
 }
 export function validateProgramConfig(input:any, opts:{tier?:TenantTier}={}): {ok:true;program:ProgramConfig}|{ok:false;error:string} {
@@ -306,11 +526,15 @@ export function validateProgramConfig(input:any, opts:{tier?:TenantTier}={}): {o
     monthlyPriceUsd: Number.isFinite(Number(input?.monthlyPriceUsd)) && Number(input.monthlyPriceUsd)>=0 ? Number(input.monthlyPriceUsd) : (base?.monthlyPriceUsd ?? 50),
     aiAssistantIncluded:true,
     definition: (input?.definition && typeof input.definition==="object") ? { ...(base?.definition ?? tbdProgramDefinition(name)), ...input.definition } : (base?.definition ?? tbdProgramDefinition(name)),
+    pricing: undefined as unknown as ProgramPricing, // derived below, once offer/definition/price are settled
     ...universalFor(slug, input, base),
   };
+  program.pricing = pricingForProgram({ ...program, pricing: input?.pricing ?? base?.pricing ?? null });
   const checkedFields = validateCustomFieldDefs(program.customFields, opts.tier || "internal");
   if (!checkedFields.ok) return {ok:false,error:(checkedFields as {error:string}).error};
   program.customFields = checkedFields.fields;
+  for (const t of program.partnerTypes)
+    if (!PARTNER_TYPES.includes(t)) return {ok:false,error:`Partner type must be one of ${PARTNER_TYPES.join(", ")}`};
   return {ok:true,program};
 }
 // ── Setup wizard import: validate own CSV, report counts, no silent failure ──
@@ -329,9 +553,17 @@ export function parseWizardImportCsv(csv: string): { accepted: WizardImportRow[]
   const accepted:WizardImportRow[]=[]; const rejected:{line:number;reason:string}[]=[];
   lines.slice(1).forEach((l,i)=>{
     const c=split(l); const get=(n:number)=>n>=0?String(c[n]||"").trim():"";
-    const row:WizardImportRow={address:get(col.address),city:get(col.city),state:get(col.state).toUpperCase().slice(0,2),
+    const stateRaw=get(col.state).trim();
+    const row:WizardImportRow={address:get(col.address),city:get(col.city),
+      state:/^[A-Za-z]{2}$/.test(stateRaw)?stateRaw.toUpperCase():"",
       zipCode:get(col.zip),ownerName:get(col.owner)||"Unknown",ownerPhone:get(col.phone)||null,ownerEmail:get(col.email)||null};
+    // No fabricated identity: a row without city/state/ZIP cannot be
+    // deduped, so it is rejected with the reason instead of imported as
+    // "Unknown, FL 00000" (which minted duplicates on every re-import).
     if(!row.address) rejected.push({line:i+2,reason:"Missing address"});
+    else if(!row.city) rejected.push({line:i+2,reason:"Missing city (required to dedupe)"});
+    else if(!row.state) rejected.push({line:i+2,reason:"Missing/invalid state — use the 2-letter code"});
+    else if(!/^\d{5}(-\d{4})?$/.test(row.zipCode)) rejected.push({line:i+2,reason:"Missing/invalid ZIP (required to dedupe)"});
     else if(row.ownerEmail && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(row.ownerEmail)) rejected.push({line:i+2,reason:"Invalid email"});
     else accepted.push(row);
   });
@@ -363,4 +595,57 @@ export function canBuildPrograms(
   if (role === "admin" || role === "super_admin" || role === "super-admin" || role === "superadmin") return true;
   const team = String(teamRole || "").trim().toLowerCase();
   return team === "admin" || team === "owner";
+}
+
+// ── P0 slice 6 (mobile): active-program validation + bottom nav ────────────
+/** Validate a stored (localStorage) program slug against the programs the
+ *  server actually returned and the caller's memberships. A stale slug —
+ *  deleted program, membership revoked, garden on an external tenant — must
+ *  never silently file phone work under the wrong program: it resolves to
+ *  the caller's first membership program (or the default) and reports
+ *  `cleared: true` so the client rewrites storage. Mirrors the server's
+ *  decideProgramScope rules. */
+export function resolveActiveProgramSlug(input: {
+  stored?: string | null;
+  programs: Array<{ slug: string }>;
+  memberships?: string[] | null;
+  isAdmin?: boolean;
+  gardenViewAvailable?: boolean;
+}): { slug: string; valid: boolean; cleared: boolean } {
+  const slugs = (input.programs || []).map((p) => p.slug).filter(Boolean);
+  const memberships = (input.memberships || []).filter((m) => slugs.includes(m));
+  const fallback = memberships[0]
+    || (slugs.includes(DEFAULT_PROGRAM_SLUG) ? DEFAULT_PROGRAM_SLUG : slugs[0] || DEFAULT_PROGRAM_SLUG);
+  const stored = String(input.stored || "").trim();
+  if (!stored) return { slug: fallback, valid: false, cleared: false };
+  if (stored === ALL_PROGRAMS) {
+    return input.gardenViewAvailable
+      ? { slug: ALL_PROGRAMS, valid: true, cleared: false }
+      : { slug: fallback, valid: false, cleared: true };
+  }
+  if (!slugs.includes(stored)) return { slug: fallback, valid: false, cleared: true };
+  if (!input.isAdmin && memberships.length > 0 && !memberships.includes(stored)) {
+    return { slug: fallback, valid: false, cleared: true };
+  }
+  return { slug: stored, valid: true, cleared: false };
+}
+
+/** Program-aware mobile bottom nav: the four doors come from the active
+ *  program's modules/labels, not hardcoded Wholesaling routes. Dialer only
+ *  appears when the program has the dialer module; otherwise partners /
+ *  documents / calculator fill in. Labels are the program's own. */
+export function mobileBottomNavItems(
+  program: ProgramConfig,
+  tier: TenantTier,
+): Array<{ href: string; label: string }> {
+  const candidates: Array<{ href: string; label: string }> = [
+    { href: "/leads", label: programLabel(program, "leads") },
+    { href: "/opportunities", label: programLabel(program, "pipeline") },
+    { href: "/dialer-workspace", label: "Dial" },
+    { href: "/today", label: "Today" },
+    { href: "/buyers", label: programLabel(program, "partners") },
+    { href: "/contracts", label: programLabel(program, "documents") },
+    { href: "/tasks", label: programLabel(program, "tasks") },
+  ];
+  return candidates.filter((c) => programNavVisible(program, tier, c.href)).slice(0, 4);
 }

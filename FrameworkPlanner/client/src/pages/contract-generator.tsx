@@ -1099,6 +1099,9 @@ function ContractsList({
   const [signerName, setSignerName] = useState("");
   const [signerEmail, setSignerEmail] = useState("");
   const [signerUrl, setSignerUrl] = useState("");
+  const [accessCode, setAccessCode] = useState("");
+  const [ccEmails, setCcEmails] = useState("");
+  const [bulkRecipients, setBulkRecipients] = useState("");
   const [viewOpen, setViewOpen] = useState(false);
   const [viewContract, setViewContract] = useState<any>(null);
   const [viewContent, setViewContent] = useState("");
@@ -1176,7 +1179,11 @@ function ContractsList({
         method: "POST",
         headers: { "Content-Type": "application/json" },
         credentials: "include",
-        body: JSON.stringify({ signerName, signerEmail }),
+        body: JSON.stringify({
+          signerName, signerEmail,
+          accessCode: accessCode.trim() || undefined,
+          ccEmails: ccEmails.split(",").map((e) => e.trim()).filter(Boolean),
+        }),
       });
       const json = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error((json as any).message || "Failed to send");
@@ -1346,14 +1353,11 @@ function ContractsList({
           </DialogHeader>
           <div className="space-y-3">
             <div className="text-sm text-muted-foreground">{sendContract?.title || ""}</div>
-            {/* M49: the built-in e-sign service records the envelope and a signing
-                link but does not send email; disclose that so agents hand-deliver
-                the link instead of assuming a provider email went out. */}
             <div className="rounded-md border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900">
-              <strong>How sending works:</strong> this creates a secure signing link —
-              no email is sent automatically. Copy the link and deliver it to the signer
-              yourself (or via your email tool). Status updates to Viewed / Signed once the
-              signer opens and completes it.
+              <strong>How sending works:</strong> the signer is emailed a secure signing
+              link (the result tells you if email delivery failed — then copy the link
+              and deliver it yourself). Reminders go out automatically; the completed
+              signed PDF with its Certificate of Completion is emailed to all parties.
             </div>
             <div className="grid gap-2">
               <Label>Signer name</Label>
@@ -1362,6 +1366,51 @@ function ContractsList({
             <div className="grid gap-2">
               <Label>Signer email</Label>
               <Input value={signerEmail} onChange={(e) => setSignerEmail(e.target.value)} placeholder="seller@email.com" />
+            </div>
+            <div className="grid gap-2">
+              <Label>Access code (optional)</Label>
+              <Input value={accessCode} onChange={(e) => setAccessCode(e.target.value)} placeholder="Share separately — never emailed" />
+            </div>
+            <div className="grid gap-2">
+              <Label>CC emails (optional, comma-separated)</Label>
+              <Input value={ccEmails} onChange={(e) => setCcEmails(e.target.value)} placeholder="title@example.com" />
+            </div>
+            <div className="grid gap-2">
+              <Label>Bulk send instead (one per line: Name, email)</Label>
+              <textarea
+                className="border rounded-md p-2 text-sm min-h-[72px] bg-background"
+                value={bulkRecipients} onChange={(e) => setBulkRecipients(e.target.value)}
+                placeholder={"Buyer One, one@example.com\nBuyer Two, two@example.com"}
+                aria-label="Bulk recipients"
+              />
+              <Button
+                variant="secondary"
+                disabled={!bulkRecipients.trim() || !sendContract?.id}
+                onClick={async () => {
+                  const recipients = bulkRecipients.split("\n").map((line) => {
+                    const [name, email] = line.split(",").map((v) => (v || "").trim());
+                    return { name, email };
+                  }).filter((r) => r.name && r.email);
+                  const res = await fetch("/api/esign/bulk-send", {
+                    method: "POST", credentials: "include",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({
+                      contractDocumentId: sendContract.id, recipients,
+                      accessCode: accessCode.trim() || undefined,
+                      ccEmails: ccEmails.split(",").map((e) => e.trim()).filter(Boolean),
+                    }),
+                  });
+                  const json = await res.json().catch(() => ({}));
+                  if (!res.ok) {
+                    toast({ title: (json as any).message || "Bulk send failed", variant: "destructive" });
+                    return;
+                  }
+                  toast({ title: `Bulk send: ${json.sent}/${json.total} emailed` });
+                  queryClient.invalidateQueries({ queryKey: ['/api/contract-documents'] });
+                }}
+              >
+                Bulk send
+              </Button>
             </div>
             {signerUrl ? (
               <div className="space-y-2">

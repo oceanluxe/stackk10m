@@ -1,4 +1,6 @@
 import { z } from "zod";
+import { estimateArv, type ArvEstimate } from "./comps-engine.js";
+export type { ArvEstimate } from "./comps-engine.js";
 
 export const underwritingCompSchema = z.object({
   id: z.string().min(1),
@@ -12,6 +14,12 @@ export const underwritingCompSchema = z.object({
   baths: z.number().finite().nonnegative().optional().nullable(),
   included: z.boolean().default(true),
   primary: z.boolean().default(false),
+  // Comps engine v2 fields (optional; older saved comps parse unchanged).
+  status: z.enum(["sold", "active", "pending"]).optional().nullable(),
+  listPrice: z.number().finite().nonnegative().optional().nullable(),
+  soldDate: z.string().optional().nullable(),
+  yearBuilt: z.number().finite().nonnegative().optional().nullable(),
+  source: z.string().optional().nullable(),
   createdAt: z.string().min(1),
 });
 export type UnderwritingComp = z.infer<typeof underwritingCompSchema>;
@@ -109,6 +117,9 @@ export const underwritingArvSchema = z.object({
   rangeLow: z.number().finite().nonnegative().optional().nullable(),
   rangeHigh: z.number().finite().nonnegative().optional().nullable(),
   method: z.enum(["manual", "comps"]).default("manual"),
+  // EST metadata from the comps engine; null/absent = no-data.
+  confidence: z.number().finite().min(0).max(100).optional().nullable(),
+  calculationId: z.string().optional().nullable(),
 });
 export type UnderwritingArv = z.infer<typeof underwritingArvSchema>;
 
@@ -122,6 +133,8 @@ export const underwritingDealMathSchema = z.object({
   assignmentFee: z.number().finite().optional().nullable(),
   projectedSpread: z.number().finite().optional().nullable(),
   meetsCriteria: z.boolean().default(false),
+  calculationId: z.string().optional().nullable(),
+  oddPreciseOffer: z.number().finite().optional().nullable(),
 });
 export type UnderwritingDealMath = z.infer<typeof underwritingDealMathSchema>;
 
@@ -199,32 +212,26 @@ export function computeCompPricePerSqft(comp: Pick<UnderwritingComp, "soldPrice"
 
 export function computeArvFromComps(input: {
   subjectSqft?: number | null;
+  subjectBeds?: number | null;
+  subjectBaths?: number | null;
+  subjectYearBuilt?: number | null;
   comps: UnderwritingComp[];
-}): { low: number | null; high: number | null; value: number | null } {
-  const included = input.comps.filter((c) => c.included);
-  const primary = included.filter((c) => c.primary);
-  const pool = primary.length ? primary : included;
-  if (!pool.length) return { low: null, high: null, value: null };
-
-  const prices: number[] = [];
-  const ppsf: number[] = [];
-  for (const c of pool) {
-    const sp = safeNumber(c.soldPrice);
-    if (sp) prices.push(sp);
-    const v = computeCompPricePerSqft(c);
-    if (v) ppsf.push(v);
-  }
-
-  const subjectSqft = safeNumber(input.subjectSqft);
-  const fromPpsf = subjectSqft && ppsf.length ? ppsf.map((x) => x * subjectSqft) : [];
-  const all = [...prices, ...fromPpsf].filter((x) => Number.isFinite(x) && x > 0);
-  if (!all.length) return { low: null, high: null, value: null };
-
-  all.sort((a, b) => a - b);
-  const low = all[Math.floor(all.length * 0.2)];
-  const high = all[Math.floor(all.length * 0.8)];
-  const mid = all[Math.floor(all.length * 0.5)];
-  return { low, high, value: mid };
+  now?: Date;
+}): { low: number | null; high: number | null; value: number | null; estimate: ArvEstimate } {
+  // Delegates to the own-code comps engine (shared/comps-engine.ts):
+  // per-comp adjustments (sqft/bed/bath/age), similarity weighting,
+  // outlier flagging, EST range + confidence + calculation ID.
+  const estimate = estimateArv(
+    {
+      sqft: input.subjectSqft ?? null,
+      beds: input.subjectBeds ?? null,
+      baths: input.subjectBaths ?? null,
+      yearBuilt: input.subjectYearBuilt ?? null,
+    },
+    input.comps,
+    { now: input.now },
+  );
+  return { low: estimate.low, high: estimate.high, value: estimate.value, estimate };
 }
 
 export function computeRepairTotal(repairs: UnderwritingRepair): number {
@@ -287,15 +294,19 @@ export function computeDealMath(input: {
 
   const discountMao =
     typeof input.targetDiscountPct === "number" && Number.isFinite(input.targetDiscountPct) ? input.arv * (1 - input.targetDiscountPct / 100) - input.repairs : null;
-  const mao = discountMao !== null ? Math.min(lineItemMao, discountMao) : lineItemMao;
+  const rawMao = discountMao !== null ? Math.min(lineItemMao, discountMao) : lineItemMao;
+  // Sane-offer guardrails: no ARV (or costs eating the whole ARV) means
+  // "no offer", never a negative offer an employee could quote. Offers
+  // also never exceed ARV. meetsCriteria carries the no-deal signal.
+  const mao = input.arv > 0 ? Math.max(0, rawMao) : 0;
 
   const spread = assignmentFee;
   const aggression = input.assumptions.offerAggression;
   const wiggle = aggression === "conservative" ? 0.04 : aggression === "aggressive" ? 0.01 : 0.025;
-  const offerMin = mao * (1 - wiggle);
-  const offerMax = mao * (1 + wiggle);
+  const offerMin = Math.max(0, mao * (1 - wiggle));
+  const offerMax = input.arv > 0 ? Math.min(input.arv, mao * (1 + wiggle)) : 0;
 
-  const meetsCriteria = mao > 0 && offerMax > 0;
+  const meetsCriteria = input.arv > 0 && rawMao > 0 && offerMax > 0;
 
   return {
     mao,

@@ -3,6 +3,7 @@ import { storage } from "../../storage.js";
 import { createTask } from "../tasks/task-service.js";
 import { getAiAssistantConfig } from "./ai-config.js";
 import { emitTelephonyEventToAll } from "../../telephony/ws.js";
+import { applyPhoneOptOut, checkPhoneContactable, quietHoursDecision } from "../../outreach-safety.js";
 import { INTEREST_LEVELS } from "../../shared-schema.js";
 
 // ── Types ──────────────────────────────────────────────────────────────────
@@ -186,6 +187,22 @@ export async function createCallSession(input: {
   }
   if (lead.doNotCall) {
     return { ok: false, status: 403, code: "DO_NOT_CALL", error: "This lead is marked Do Not Call." };
+  }
+  // P0 slice 5: destination-keyed suppression (registry + any matching
+  // lead/contact/buyer flag), fail closed — a duplicate row or a different
+  // lead record for the same number cannot bypass an opt-out.
+  const suppression = await checkPhoneContactable(leadPhone, "call");
+  if (!suppression.allowed) {
+    return { ok: false, status: suppression.status, code: suppression.code === "DNC_BLOCKED" ? "DO_NOT_CALL" : suppression.code, error: suppression.message };
+  }
+  // AI screening is automated outreach: quiet-hours gate (8am-9pm
+  // recipient local, lead state timezone). Human-first click-to-dial is
+  // employee-initiated and suppression-gated only.
+  if (mode === "ai_screen" || mode === "ai_screen_handoff") {
+    const quiet = quietHoursDecision({ state: (lead as any).state });
+    if (!quiet.allowed) {
+      return { ok: false, status: quiet.status, code: quiet.code, error: quiet.message };
+    }
   }
 
   const agentUserId = input.agentUserId || input.userId;
@@ -387,6 +404,14 @@ export async function startCallSession(
 
   const needsAgent = s.mode === "human_first"; // AI modes dial the lead first; handoff dials the agent later
   const to = needsAgent ? s.agentPhoneE164 : s.leadPhoneE164;
+  if (!needsAgent) {
+    // Re-check at dial time: an opt-out between queue and dial still stops it.
+    const suppression = await checkPhoneContactable(String(to || ""), "call");
+    if (!suppression.allowed) {
+      await failSession(s, suppression.code, suppression.message);
+      return { ok: false, status: suppression.status, code: suppression.code, error: suppression.message };
+    }
+  }
   const connectionId = String(process.env.TELNYX_CONNECTION_ID || "");
   try {
     const { callControlId, callSessionId } = await telnyx.dial({ to: String(to || ""), from: await resolveCallerId((s as any).assignedAgentUserId || s.initiatingUserId), connectionId, timeoutSecs: DIAL_TIMEOUT_SECS, timeLimitSecs: DIAL_TIME_LIMIT_SECS, clientState: encodeDialerClientState(s.id, needsAgent ? "agent" : "lead") });
@@ -475,6 +500,11 @@ async function onLegAnswered(session: any, leg: string) {
     if (session.status !== "agent_dialing" && session.status !== "agent_ringing") return;
     if (session.leadLegCallControlId) return; // guard: one lead leg per session
     await patchStatus(session, "agent_answered", "agent_answered", { agentAnsweredAt: new Date() });
+    const suppression = await checkPhoneContactable(String(session.leadPhoneE164 || ""), "call");
+    if (!suppression.allowed) {
+      await failSession(session, suppression.code, suppression.message);
+      return;
+    }
     const connectionId = String(process.env.TELNYX_CONNECTION_ID || "");
     try {
       // bridge_on_answer: Telnyx auto-bridges the lead leg the moment it is
@@ -613,6 +643,17 @@ async function failSession(session: any, code: string, error: string) {
 }
 
 async function startAiOnSession(session: any) {
+  // Auto-respond respects suppression: never let the AI speak to a number
+  // that opted out. Hang up rather than leaving the seller in silence.
+  const suppression = await checkPhoneContactable(String(session.leadPhoneE164 || ""), "call");
+  if (!suppression.allowed) {
+    await recordEvent(session.id, "ai_skipped", session.status, session.status, { reason: suppression.code });
+    if (session.leadLegCallControlId) {
+      try { await telnyx.hangup(session.leadLegCallControlId); } catch { /* best effort */ }
+    }
+    await failSession(session, suppression.code, suppression.message);
+    return;
+  }
   const cfg = await getAiAssistantConfig();
   if (!cfg.enabled || !cfg.assistantId || !session.leadLegCallControlId) {
     await recordEvent(session.id, "ai_skipped", session.status, session.status, { reason: "not_configured" });
@@ -797,6 +838,7 @@ export async function setDisposition(
   }
   if (input.disposition === "do_not_call" && s.leadId) {
     try {
+      if (s.leadPhoneE164) await applyPhoneOptOut(String(s.leadPhoneE164), "DO_NOT_CALL");
       await storage.updateLead(s.leadId, { doNotCall: true } as any);
       await createActivity(s, "do_not_call", "Marked Do Not Call from call disposition", { source: "agent" });
     } catch (e) { console.error("DNC update failed:", e); }
@@ -1112,6 +1154,9 @@ export async function handleAiSessionEvent(event: any): Promise<void> {
   }
 
   if (doNotCall) {
+    if (session.leadPhoneE164) {
+      try { await applyPhoneOptOut(String(session.leadPhoneE164), "DO_NOT_CALL"); } catch { /* best effort */ }
+    }
     if (session.leadId) {
       try { await storage.updateLead(session.leadId, { doNotCall: true } as any); } catch { /* best effort */ }
     }

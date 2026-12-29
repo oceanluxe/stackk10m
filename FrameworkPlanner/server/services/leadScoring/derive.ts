@@ -23,6 +23,13 @@ export type RelasDerivation = {
 export type RelasScoreResult = {
   /** Null when excluded or when zero factors are known. */
   score: number | null;
+  /** Core + DOM/equity/stacking signals; null under the same conditions. */
+  effectiveScore: number | null;
+  signalPoints: number;
+  signalReasons: LeadScoringResult["signalReasons"];
+  contactability: LeadScoringResult["contactability"];
+  staleListing: LeadScoringResult["staleListing"];
+  equity: LeadScoringResult["equity"];
   confidence: number;
   urgency: number;
   contactPoints: number;
@@ -65,7 +72,12 @@ const MUNICIPAL_OWNER_RE =
   /^(city|county|town|village|state) of\b|^united states\b|\bhousing authority\b|\bschool district\b|\bboard of education\b/i;
 
 export function deriveRelasInput(record: RelasRecord, now: Date = new Date()): RelasDerivation {
-  const r = record || {};
+  const raw = record || {};
+  // Signal fields (DOM, equity, photo count…) have no dedicated columns yet;
+  // imports/enrichment carry them in customFields. Top-level fields win.
+  const cf = raw.customFields && typeof raw.customFields === "object" && !Array.isArray(raw.customFields)
+    ? (raw.customFields as RelasRecord) : {};
+  const r: RelasRecord = { ...cf, ...raw };
 
   const ownerType = firstStr(r, ["ownerType", "owner_type"])?.toLowerCase() ?? null;
   const ownerName = firstStr(r, ["ownerName", "owner_name", "owner"]);
@@ -154,6 +166,20 @@ export function deriveRelasInput(record: RelasRecord, now: Date = new Date()): R
       hasPhone: hasContact(["ownerPhone", "phone", "owner_phone"]),
       hasEmail: hasContact(["ownerEmail", "email", "owner_email"]),
       nextTouchAt: (r.nextTouchAt as any) ?? (r.nextFollowUpAt as any) ?? (r.nextActionAt as any) ?? null,
+      domDays: num(r.domDays) ?? num(r.daysOnMarket) ?? num(r.dom) ?? num(r.listingDomDays),
+      priceCutCount: num(r.priceCutCount) ?? num(r.priceCuts),
+      photoCount: num(r.photoCount) ?? num(r.photos),
+      isFsbo: bool(r.isFsbo) ?? bool(r.fsbo)
+        ?? (firstStr(r, ["leadType", "source"])?.toLowerCase().includes("fsbo") ? true : null),
+      relistedAfterFallThrough: bool(r.relistedAfterFallThrough) ?? bool(r.relisted),
+      equityPercent: num(r.equityPercent) ?? num(r.equity_percent) ?? num(r.equityPct),
+      ltvPercent: num(r.ltv) ?? num(r.loanToValue),
+      estimatedValue: num(r.estimatedValue) ?? num(r.arv) ?? num(r.askingPrice) ?? num(r.price),
+      mortgageBalance: num(r.mortgageBalance) ?? num(r.loanBalance),
+      bestPhoneConfidence: num(r.bestPhoneConfidence) ?? num(r.phoneConfidence),
+      bestEmailConfidence: num(r.bestEmailConfidence) ?? num(r.emailConfidence),
+      suppressed: (bool(r.doNotCall) || bool(r.doNotText) || bool(r.doNotEmail)
+        || bool(r.suppressed)) ? true : null,
     },
   };
 }
@@ -162,7 +188,13 @@ export function computeRelas(record: RelasRecord, now: Date = new Date()): Relas
   const { input, excluded } = deriveRelasInput(record, now);
   const r = computeLeadScore(input, { now });
   return {
-    score: excluded || r.factorsKnown === 0 ? null : r.score,
+    score: excluded || (r.factorsKnown === 0 && r.signalPoints === 0) ? null : r.score,
+    effectiveScore: excluded || (r.factorsKnown === 0 && r.signalPoints === 0) ? null : r.effectiveScore,
+    signalPoints: r.signalPoints,
+    signalReasons: r.signalReasons,
+    contactability: r.contactability,
+    staleListing: r.staleListing,
+    equity: r.equity,
     confidence: r.confidence,
     urgency: r.urgency,
     contactPoints: r.contactPoints,
@@ -189,11 +221,13 @@ export function relasPatch(record: RelasRecord, now: Date = new Date()): Record<
       relasScoredAt: now,
     };
   }
-  if (r.factorsKnown === 0) return {};
+  if (r.factorsKnown === 0 && r.signalPoints === 0) return {};
   return {
     relasScore: r.score,
     relasConfidence: r.confidence.toFixed(2),
-    relasReasons: r.reasons,
+    // Core reasons + DOM/equity/stacking signal reasons (additive; the
+    // persisted score stays the core 10-factor score for comparability).
+    relasReasons: [...r.reasons, ...r.signalReasons],
     relasScoredAt: now,
   };
 }

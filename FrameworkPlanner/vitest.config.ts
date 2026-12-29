@@ -8,10 +8,10 @@ import path from 'path';
 // connection error instead of silently pointing at a shared/production instance.
 const testEnv: Record<string, string> = {
   DB_STARTUP_TEST: "false",
-  TELNYX_API_KEY: "test-api-key",
+  TELNYX_API_KEY: process.env.TELNYX_API_KEY || "test-api-key",
   TELNYX_CONNECTION_ID: "test-connection-id",
   TELNYX_MESSAGING_PROFILE_ID: "test-profile-id",
-  TELNYX_PUBLIC_KEY: "test-public-key",
+  TELNYX_PUBLIC_KEY: process.env.TELNYX_PUBLIC_KEY || "test-public-key",
   TELNYX_DEFAULT_FROM_NUMBER: "+15555550123",
 };
 

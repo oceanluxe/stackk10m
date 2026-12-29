@@ -1,6 +1,6 @@
 
 import { sql } from "drizzle-orm";
-import { pgTable, serial, text, varchar, integer, decimal, timestamp, boolean, date, jsonb, numeric, bigint } from "drizzle-orm/pg-core";
+import { pgTable, serial, text, varchar, integer, decimal, timestamp, boolean, date, jsonb, numeric, doublePrecision, bigint } from "drizzle-orm/pg-core";
 import { createInsertSchema } from "drizzle-zod";
 import { z } from "zod";
 
@@ -767,6 +767,12 @@ export const contracts = pgTable("contracts", {
   voidedReason: text("voided_reason"),
   ownerUserId: integer("owner_user_id"),
   programSlug: varchar("program_slug", { length: 60 }).notNull().default("wholesaling"),
+  // E-sign slices 2-8 (migration 0084).
+  teamId: integer("team_id"),
+  signingMode: varchar("signing_mode", { length: 20 }).notNull().default("parallel"),
+  documentHash: varchar("document_hash", { length: 64 }),
+  sealedPdfHash: varchar("sealed_pdf_hash", { length: 64 }),
+  certificateJson: text("certificate_json"),
 });
 
 export const insertContractSchema = createInsertSchema(contracts).omit({ id: true, createdAt: true, updatedAt: true } as any);
@@ -792,6 +798,7 @@ export const contractTemplates = pgTable("contract_templates", {
   lastReviewedAt: timestamp("last_reviewed_at"),
   sourceFormat: varchar("source_format", { length: 50 }),
   parentTemplateId: integer("parent_template_id"),
+  fieldsJson: text("fields_json"), // placement fields w/ role keys (slice 5)
   createdAt: timestamp("created_at").defaultNow(),
   updatedAt: timestamp("updated_at").defaultNow(),
 });
@@ -813,6 +820,10 @@ export const contractDocuments = pgTable("contract_documents", {
   pdfUrl: varchar("pdf_url", { length: 500 }),
   version: integer("version").default(1),
   createdBy: varchar("created_by", { length: 255 }),
+  // E-sign slices 2-8 (migration 0084): ownership for authz scoping.
+  ownerUserId: integer("owner_user_id"),
+  teamId: integer("team_id"),
+  documentHash: varchar("document_hash", { length: 64 }),
   createdAt: timestamp("created_at").defaultNow(),
   updatedAt: timestamp("updated_at").defaultNow(),
 });
@@ -847,6 +858,18 @@ export const contractEnvelopes = pgTable("contract_envelopes", {
   signatureImageBase64: text("signature_image_base64"),
   auditJson: text("audit_json").notNull().default("[]"),
   signedPdfBase64: text("signed_pdf_base64"),
+  // E-sign slices 2-8 (migration 0084).
+  ownerUserId: integer("owner_user_id"),
+  teamId: integer("team_id"),
+  accessCodeHash: text("access_code_hash"),
+  ccEmails: text("cc_emails"),
+  documentHash: varchar("document_hash", { length: 64 }),
+  sealedPdfHash: varchar("sealed_pdf_hash", { length: 64 }),
+  certificateJson: text("certificate_json"),
+  vaultDocumentId: integer("vault_document_id"),
+  reminderCount: integer("reminder_count").default(0),
+  lastReminderAt: timestamp("last_reminder_at"),
+  voidedReason: text("voided_reason"),
   createdAt: timestamp("created_at").defaultNow(),
   updatedAt: timestamp("updated_at").defaultNow(),
 });
@@ -884,6 +907,14 @@ export const contractSigners = pgTable("contract_signers", {
   reminderCount: integer("reminder_count").default(0),
   lastReminderAt: timestamp("last_reminder_at"),
   signatureMetadataJson: text("signature_metadata_json"),
+  // E-sign slices 2-8 (migration 0084). Signature material is stored so the
+  // final artifact composes ALL parties; it is stripped from API responses.
+  accessCodeHash: text("access_code_hash"),
+  signatureType: varchar("signature_type", { length: 20 }),
+  signatureText: varchar("signature_text", { length: 255 }),
+  initialsText: varchar("initials_text", { length: 20 }),
+  fieldValuesJson: text("field_values_json"),
+  approvedAt: timestamp("approved_at"),
   createdAt: timestamp("created_at").defaultNow(),
   updatedAt: timestamp("updated_at").defaultNow(),
 });
@@ -906,6 +937,8 @@ export const contractEvents = pgTable("contract_events", {
   payloadJson: text("payload_json").default("{}"),
   ip: varchar("ip", { length: 50 }),
   userAgent: text("user_agent"),
+  // Hash chain (slice 3, migration 0084): append-only + tamper-evident.
+  signerId: integer("signer_id"),
   createdAt: timestamp("created_at").defaultNow(),
 });
 
@@ -920,12 +953,63 @@ export const contractFields = pgTable("contract_fields", {
   fieldLabel: varchar("field_label", { length: 255 }),
   fieldValue: text("field_value"),
   required: boolean("required").default(false),
+  // Placement model (slice 5, migration 0084). Legacy merge rows keep
+  // field_type='merge'; placement rows carry type/page/coords/signer.
+  signerId: integer("signer_id"),
+  fieldType: varchar("field_type", { length: 30 }).notNull().default("merge"),
+  page: integer("page"),
+  x: doublePrecision("x"),
+  y: doublePrecision("y"),
+  width: doublePrecision("width"),
+  height: doublePrecision("height"),
   createdAt: timestamp("created_at").defaultNow(),
   updatedAt: timestamp("updated_at").defaultNow(),
 });
 
 export const insertContractFieldSchema = createInsertSchema(contractFields).omit({ id: true, createdAt: true, updatedAt: true } as any);
 export type ContractField = typeof contractFields.$inferSelect;
+
+// E-SIGN WEBHOOKS + API KEYS (slice 8, migration 0084). Signing secrets are
+// derived from ESIGN_WEBHOOK_SECRET, never stored; API keys stored hashed.
+export const esignWebhookSubscriptions = pgTable("esign_webhook_subscriptions", {
+  id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
+  ownerUserId: integer("owner_user_id").notNull(),
+  teamId: integer("team_id"),
+  url: varchar("url", { length: 1000 }).notNull(),
+  events: text("events").notNull().default("[]"),
+  isActive: boolean("is_active").notNull().default(true),
+  createdAt: timestamp("created_at").defaultNow(),
+  updatedAt: timestamp("updated_at").defaultNow(),
+});
+export type EsignWebhookSubscription = typeof esignWebhookSubscriptions.$inferSelect;
+
+export const esignWebhookDeliveries = pgTable("esign_webhook_deliveries", {
+  id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
+  subscriptionId: integer("subscription_id").notNull(),
+  eventType: varchar("event_type", { length: 60 }).notNull(),
+  payloadJson: text("payload_json").notNull(),
+  status: varchar("status", { length: 20 }).notNull().default("pending"),
+  attempts: integer("attempts").notNull().default(0),
+  lastError: text("last_error"),
+  nextAttemptAt: timestamp("next_attempt_at"),
+  createdAt: timestamp("created_at").defaultNow(),
+  updatedAt: timestamp("updated_at").defaultNow(),
+});
+export type EsignWebhookDelivery = typeof esignWebhookDeliveries.$inferSelect;
+
+export const esignApiKeys = pgTable("esign_api_keys", {
+  id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
+  ownerUserId: integer("owner_user_id").notNull(),
+  teamId: integer("team_id"),
+  name: varchar("name", { length: 120 }).notNull(),
+  keyHash: varchar("key_hash", { length: 64 }).notNull(),
+  keyPrefix: varchar("key_prefix", { length: 24 }).notNull(),
+  scopes: text("scopes").notNull().default("read"),
+  lastUsedAt: timestamp("last_used_at"),
+  revokedAt: timestamp("revoked_at"),
+  createdAt: timestamp("created_at").defaultNow(),
+});
+export type EsignApiKey = typeof esignApiKeys.$inferSelect;
 export type InsertContractField = z.infer<typeof insertContractFieldSchema>;
 
 export const syncIdempotency = pgTable("sync_idempotency", {
@@ -2015,6 +2099,7 @@ export const dealAssignments = pgTable("deal_assignments", {
   documentsComplete: boolean("documents_complete").default(false),
   payoutReceived: boolean("payout_received").default(false),
   payoutAmount: decimal("payout_amount", { precision: 12, scale: 2 }),
+  programSlug: varchar("program_slug", { length: 60 }).notNull().default("wholesaling"),
   notes: text("notes"),
   createdAt: timestamp("created_at").defaultNow(),
   updatedAt: timestamp("updated_at").defaultNow(),
@@ -2023,6 +2108,32 @@ export const dealAssignments = pgTable("deal_assignments", {
 export const insertDealAssignmentSchema = createInsertSchema(dealAssignments).omit({ id: true, createdAt: true, updatedAt: true } as any);
 export type DealAssignment = typeof dealAssignments.$inferSelect;
 export type InsertDealAssignment = z.infer<typeof insertDealAssignmentSchema>;
+
+// PAYMENTS TABLE (P0 slice 3, migration 0082): internal record of money
+// actually received. Closed = paid is enforced against a linked row here
+// (amount > 0). Internal recording only — no external billing/checkout.
+// Rows are immutable through the API (no PATCH/DELETE route).
+export const payments = pgTable("payments", {
+  id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
+  programSlug: varchar("program_slug", { length: 60 }).notNull().default("wholesaling"),
+  opportunityId: integer("opportunity_id"),
+  universalOpportunityId: integer("universal_opportunity_id"),
+  leadId: integer("lead_id"),
+  contractId: integer("contract_id"),
+  contractDocumentId: integer("contract_document_id"),
+  dealAssignmentId: integer("deal_assignment_id"),
+  amount: decimal("amount", { precision: 12, scale: 2 }).notNull(),
+  paidAt: timestamp("paid_at", { withTimezone: true }).notNull().defaultNow(),
+  recordedBy: integer("recorded_by"),
+  method: varchar("method", { length: 50 }),
+  reference: varchar("reference", { length: 255 }),
+  notes: text("notes"),
+  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow(),
+});
+
+export const insertPaymentSchema = createInsertSchema(payments).omit({ id: true, createdAt: true } as any);
+export type Payment = typeof payments.$inferSelect;
+export type InsertPayment = z.infer<typeof insertPaymentSchema>;
 
 // CALL LOGS TABLE (Dialer)
 export const callLogs = pgTable("call_logs", {
@@ -2793,6 +2904,28 @@ export const opportunityAssets = pgTable("opportunity_assets", {
 });
 export type OpportunityRow = typeof opportunities.$inferSelect;
 export type AssetRow = typeof assets.$inferSelect;
+// PHASE C UNIVERSAL PARTNER (Dec 17, 2026): demand/fulfilment side of every
+// program. Parallel to legacy buyers (not altered); legacy_buyer_id is the
+// idempotent backfill key. Buy box preserved in attributes.buyBox.
+export const partners = pgTable("partners", {
+  id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
+  legacyBuyerId: integer("legacy_buyer_id").unique(),
+  programSlug: varchar("program_slug", { length: 60 }).notNull().default("wholesaling"),
+  type: varchar("type", { length: 30 }).notNull().default("generic"),
+  name: varchar("name", { length: 255 }).notNull(),
+  company: varchar("company", { length: 255 }),
+  email: varchar("email", { length: 255 }),
+  phone: varchar("phone", { length: 50 }),
+  status: varchar("status", { length: 50 }).notNull().default("active"),
+  tags: text("tags").array().notNull().default(sql`'{}'::text[]`),
+  notes: text("notes"),
+  attributes: jsonb("attributes").notNull().default(sql`'{}'::jsonb`),
+  customFields: jsonb("custom_fields").notNull().default(sql`'{}'::jsonb`),
+  lastContactAt: timestamp("last_contact_at"),
+  createdAt: timestamp("created_at").defaultNow(), updatedAt: timestamp("updated_at").defaultNow(),
+});
+export type PartnerRow = typeof partners.$inferSelect;
+
 // ---------------------------------------------------------------------------
 // LEAD ASSIGNMENT & ROUTING (Ticket 12 — P1 engine)
 // Deterministic assignment via ordered, versioned rules. Every decision is

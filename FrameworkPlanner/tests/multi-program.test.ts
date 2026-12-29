@@ -165,7 +165,8 @@ describe("Phase A universal program framework", () => {
     expect(canUseGardenView("internal")).toBe(true);
     expect(canUseGardenView("external")).toBe(false);
     const routes = readFileSync(new URL("../server/routes.ts", import.meta.url), "utf8");
-    expect(routes).toContain("GARDEN_INTERNAL_ONLY");
+    const authz = readFileSync(new URL("../server/authz.ts", import.meta.url), "utf8");
+    expect(routes + authz).toContain("GARDEN_INTERNAL_ONLY");
     expect(routes).toContain("gardenViewAvailable: canUseGardenView(config.tier)");
     for (const frag of ['scopeByProgram(rows as any, scope.program)','scopeByProgram(items as any, scope.program)','scopeByProgram(buyers as any, scope.program)','resolveProgramScope(req, res, user)'])
       expect(routes).toContain(frag);

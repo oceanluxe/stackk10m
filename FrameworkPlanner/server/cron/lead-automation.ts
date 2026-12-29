@@ -2,6 +2,7 @@ import { db } from "../db.js";
 import { sql } from "drizzle-orm";
 import { storage } from "../storage.js";
 import { insertPropertySchema } from "../shared-schema.js";
+import { findDuplicate } from "../services/intake/dedupe.js";
 
 /**
  * Finds leads in negotiation / under_contract that have no linked property yet.
@@ -15,9 +16,12 @@ export async function runLeadAutomation() {
   try {
     const result = await db.execute(sql`
       select l.id, l.address, l.city, l.state, l.zip_code as "zipCode",
-             l.estimated_value as "estimatedValue", l.status, l.source
+             l.estimated_value as "estimatedValue", l.status, l.source,
+             l.program_slug as "programSlug", l.assigned_to as "assignedTo",
+             l.owner_name as "ownerName", l.notes
       from leads l
-      where l.status in ('negotiation', 'under_contract')
+      where l.status in ('negotiation', 'negotiating', 'under_contract')
+        and l.archived_at is null
         and not exists (
           select 1 from properties p where p.source_lead_id = l.id
         )
@@ -32,21 +36,29 @@ export async function runLeadAutomation() {
       try {
         console.log(`[Automation] Converting lead ${lead.id} (${lead.address})...`);
 
-        // Map lead status to property status
-        let propertyStatus = "active";
-        if (String(lead.status).toLowerCase() === "under_contract") {
-          propertyStatus = "under_contract";
-        } else if (String(lead.status).toLowerCase() === "negotiation") {
-          propertyStatus = "active"; // Negotiation leads become active opportunities
+        // Same house may already be an opportunity (manual create/import):
+        // link it to this lead instead of minting a duplicate property.
+        const existing = await findDuplicate(db as any, "properties", lead);
+        if (existing) {
+          if (!existing.row.sourceLeadId) {
+            await storage.updateProperty(existing.row.id, { sourceLeadId: lead.id } as any);
+          }
+          console.log(`[Automation] Lead ${lead.id} already has opportunity ${existing.row.id} (${existing.matchType}); linked, no duplicate created.`);
+          continue;
         }
-
+        const stage = String(lead.status).toLowerCase() === "under_contract" ? "under_contract" : "negotiating";
         const propertyData = insertPropertySchema.parse({
           address: lead.address,
           city: lead.city,
           state: lead.state,
           zipCode: lead.zipCode,
           price: lead.estimatedValue || null,
-          status: propertyStatus,
+          status: "active",
+          stage,
+          programSlug: lead.programSlug || "wholesaling",
+          assignedTo: lead.assignedTo || null,
+          ownerName: lead.ownerName || null,
+          notes: lead.notes || null,
           sourceLeadId: lead.id,
           leadSource: lead.source || null,
         });

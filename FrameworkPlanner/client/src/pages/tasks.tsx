@@ -375,6 +375,7 @@ export default function TasksPage() {
         priority: input.priority || "medium",
         isPrivate: !!input.isPrivate,
         status: "open",
+        programSlug: activeProgram === "all" ? undefined : activeProgram,
       });
       return res.json();
     },

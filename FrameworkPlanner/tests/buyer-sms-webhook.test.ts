@@ -25,6 +25,8 @@ function signBody(body: string): string {
 let smsInserts: any[][] = [];
 let activityInserts: any[][] = [];
 let buyerRow: any = null; // row returned by the buyers phone lookup
+let suppressionInserts: any[][] = [];
+let buyerUpdates: string[] = [];
 const setBuyerDncMock = vi.fn(async (id: number, dnc: boolean) => ({ id, doNotCall: dnc } as any));
 
 function routePoolQuery(sqlText: string, params?: any[]) {
@@ -35,7 +37,12 @@ function routePoolQuery(sqlText: string, params?: any[]) {
   if (s.includes('SELECT 1 FROM crm_sms_messages')) return { rows: [] };
   if (s.includes('INSERT INTO crm_sms_messages')) { smsInserts.push(params || []); return { rows: [] }; }
   if (s.includes('INSERT INTO global_activity_logs')) { activityInserts.push(params || []); return { rows: [] }; }
-  return { rows: [] };
+  // P0 slice 5 suppression registry (pool is mocked, outreach-safety uses it)
+  if (s.includes('INSERT INTO contact_suppressions')) { suppressionInserts.push(params || []); return { rows: [], rowCount: 1 }; }
+  if (s.includes('DELETE FROM contact_suppressions')) return { rows: [], rowCount: 1 };
+  if (s.includes('UPDATE buyers')) { buyerUpdates.push(sqlText); return { rows: [], rowCount: 1 }; }
+  if (s.includes('UPDATE leads') || s.includes('UPDATE contacts') || s.includes('UPDATE campaign_enrollments')) return { rows: [], rowCount: 1 };
+  return { rows: [], rowCount: 0 };
 }
 
 function messageEvent(overrides: any = {}) {
@@ -80,6 +87,8 @@ describe('Buyer SMS webhook', () => {
   beforeEach(() => {
     smsInserts = [];
     activityInserts = [];
+    suppressionInserts = [];
+    buyerUpdates = [];
     buyerRow = null;
     setBuyerDncMock.mockClear();
     poolQuery.mockClear();
@@ -101,7 +110,10 @@ describe('Buyer SMS webhook', () => {
     const body = messageEvent({ text: 'stop' });
     const res = await request(app).post('/').set('telnyx-signature-ed25519', signBody(body)).send(JSON.parse(body));
     expect(res.status).toBe(200);
-    expect(setBuyerDncMock).toHaveBeenCalledWith(42, true);
+    // Phone-level registry suppression + buyer flag flip by number.
+    expect(suppressionInserts.length).toBe(1);
+    expect(suppressionInserts[0][1]).toBe('2406935776');
+    expect(buyerUpdates.some((q) => q.includes('do_not_call = true'))).toBe(true);
     const optOut = activityInserts.find((p) => p[1] === 'sms_opt_out');
     expect(optOut).toBeDefined();
     expect(JSON.parse(optOut[3]).buyerId).toBe(42);
@@ -112,7 +124,7 @@ describe('Buyer SMS webhook', () => {
     const body = messageEvent({ text: 'START' });
     const res = await request(app).post('/').set('telnyx-signature-ed25519', signBody(body)).send(JSON.parse(body));
     expect(res.status).toBe(200);
-    expect(setBuyerDncMock).toHaveBeenCalledWith(42, false);
+    expect(buyerUpdates.some((q) => q.includes('do_not_call = false'))).toBe(true);
     expect(activityInserts.some((p) => p[1] === 'sms_opt_in')).toBe(true);
   });
 

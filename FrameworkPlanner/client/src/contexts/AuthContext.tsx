@@ -31,6 +31,7 @@ interface AuthContextType {
     password: string;
     employeeCode: string;
     teamInviteCode?: string;
+    programSlug?: string;
   }) => Promise<void>;
   logout: () => Promise<void>;
   isAuthenticated: boolean;
@@ -209,7 +210,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setLocation('/');
   };
 
-  const signup: AuthContextType['signup'] = async ({ firstName, lastName, email, password, employeeCode, teamInviteCode }) => {
+  const signup: AuthContextType['signup'] = async ({ firstName, lastName, email, password, employeeCode, teamInviteCode, programSlug }) => {
     const res = await fetch('/api/auth/signup', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -220,6 +221,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         password,
         employeeCode,
         teamInviteCode,
+        programSlug,
         role: 'employee',
         isSuperAdmin: false,
         isActive: true,

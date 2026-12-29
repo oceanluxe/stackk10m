@@ -44,16 +44,21 @@ export async function resolveTenant(teamId: number | null): Promise<ResolvedTena
     return cache.get(teamId)!.value;
   }
   let row: any = null;
+  let lookupFailed = false;
   if (teamId) {
     try {
       const res: any = await db.execute(sql`
         SELECT tier, branding, activation FROM tenant_configs WHERE team_id = ${teamId} LIMIT 1`);
       row = res?.rows?.[0] || null;
     } catch {
-      row = null; // table not migrated yet — fall through to env/default, never crash
+      lookupFailed = true;
     }
   }
-  const tier = envTier() || (row?.tier === "external" ? "external" : "internal");
+  // Fail closed (P0 slice 2): a team with no tenant row, or a failed lookup,
+  // resolves EXTERNAL unless the deployment pins TENANT_TIER. Migration 0081
+  // seeds existing teams internal so current Ocean Luxe teams keep access;
+  // new/external teams never inherit internal features by omission.
+  const tier = envTier() || (row?.tier === "internal" && !lookupFailed ? "internal" : "external");
   const dbBranding = row?.branding && typeof row.branding === "object" ? row.branding : {};
   const checked = validateBranding(dbBranding);
   const branding = { ...(checked.ok ? checked.branding : {}), ...envBranding() };

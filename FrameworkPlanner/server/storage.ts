@@ -1,8 +1,10 @@
 import { db } from "./db.js";
 import { relasPatch } from "./services/leadScoring/derive.js";
 import { opportunityFinancialPatch } from "./services/deals/deal-math.js";
+import { buyerIdentityKey, contactIdentityKey, propertyIdentityKey } from "./services/intake/dedupe.js";
 import { followUpForStageChange, opportunityMatchesSearch } from "./services/queue/daily-queue.js";
 import { asc, desc, sql } from "drizzle-orm";
+import { auditEventHash, safeParseJson } from "./services/esign/core.js";
 
 // P0 #5: customer-facing booking reference (PNR-style). Unambiguous
 // alphabet (no 0/O/1/I) so codes read aloud or typed without mistakes.
@@ -15,9 +17,9 @@ export function generateXpBookingReference(): string {
   return `OL-${code}`;
 }
 import { 
-  leads, leadNotes, savedViews, leadBulkActionJobs, aiActionLogs, aiActionUndo, appAuditRuns, appAuditFindings, properties, contacts, contracts, contractTemplates, contractDocuments, contractEnvelopes, contractSigners, contractEvents, contractFields, documentVersions, lois,
+  leads, leadNotes, savedViews, leadBulkActionJobs, aiActionLogs, aiActionUndo, appAuditRuns, appAuditFindings, properties, contacts, contracts, contractTemplates, contractDocuments, contractEnvelopes, contractSigners, contractEvents, contractFields, esignWebhookSubscriptions, esignWebhookDeliveries, esignApiKeys, documentVersions, lois,
   users, twoFactorAuth, backupCodes, teams, teamMembers, teamActivityLogs, notificationPreferences, userGoals, userNotifications, tasks, offers, workCategories, timesheetEntries, timeClockSessions, workerProfiles, categoryRateOverrides, payPeriods, approvalEvents, commissionEvents, dealParticipants, commissionLedgerEntries, globalActivityLogs,
-  buyers, buyerCommunications, dealAssignments, callLogs, callMedia, numberReputation, pipelineConfigs, underwritingTemplates, playgroundPropertySessions, userFeatureFlags, skipTraceResults, skipTraceJobs, skipTraceJobEvents, skipTraceEvidence, skipTraceSpendLedger, skipTraceAlerts, skipTraceSettings, leadScoreSnapshots, leadSourceOptions, campaigns, campaignSteps, campaignEnrollments, campaignDeliveries, campaignRecipients, campaignMessages, campaignRuns, rvmAudioAssets, rvmCampaigns, rvmDrops, syncIdempotency, fieldMediaAssets, compSnapshots, compSnapshotRows, dealBuyerMatches, xpExperiences, xpTimeSlots, xpBlackouts, xpBookings, xpStripeEvents,
+  buyers, buyerCommunications, dealAssignments, payments, callLogs, callMedia, numberReputation, pipelineConfigs, underwritingTemplates, playgroundPropertySessions, userFeatureFlags, skipTraceResults, skipTraceJobs, skipTraceJobEvents, skipTraceEvidence, leadScoreSnapshots, leadSourceOptions, campaigns, campaignSteps, campaignEnrollments, campaignDeliveries, rvmAudioAssets, rvmCampaigns, rvmDrops, syncIdempotency, fieldMediaAssets, compSnapshots, compSnapshotRows, dealBuyerMatches, xpExperiences, xpTimeSlots, xpBlackouts, xpBookings, xpStripeEvents, skipTraceSpendLedger, skipTraceAlerts, skipTraceSettings, campaignRecipients, campaignMessages, campaignRuns,
   companies, companyPeople, companyLinks, documents, documentLinks, vaultDocumentVersions, automations, automationTriggers, automationConditions, automationActions, automationRuns, auditEvents,
   opportunityParties, publicListings, buyerInquiries, opportunityEvents, buyerOffers, propertyUnits, commissionSnapshots,
   internalMessages, calendarEvents, appSettings, smsMessages, callSessions, callSessionEvents, agentPhoneSettings, callDispositions, aiCallQualifications,
@@ -86,6 +88,7 @@ import {
   type Buyer, type InsertBuyer,
   type BuyerCommunication, type InsertBuyerCommunication,
   type DealAssignment, type InsertDealAssignment,
+  type Payment, type InsertPayment,
   type CallLog, type InsertCallLog,
   type CallMedia, type InsertCallMedia,
   type NumberReputation, type InsertNumberReputation,
@@ -288,6 +291,8 @@ export interface IStorage {
   createRvmAudioAsset(input: InsertRvmAudioAsset): Promise<RvmAudioAsset>;
   deleteRvmAudioAsset(id: number): Promise<void>;
   getRvmCampaigns(userId: number): Promise<RvmCampaign[]>;
+  getRvmCampaignById(id: number): Promise<RvmCampaign | undefined>;
+  countRvmDropsTodayForUser(userId: number): Promise<number>;
   createRvmCampaign(input: InsertRvmCampaign): Promise<RvmCampaign>;
   updateRvmCampaign(id: number, patch: Partial<InsertRvmCampaign>): Promise<RvmCampaign>;
   deleteRvmCampaign(id: number): Promise<void>;
@@ -410,9 +415,12 @@ export interface IStorage {
   getContractEnvelopeByTokenHash(tokenHash: string): Promise<ContractEnvelope | undefined>;
   createContractEnvelope(input: InsertContractEnvelope): Promise<ContractEnvelope>;
   updateContractEnvelope(id: number, patch: Partial<InsertContractEnvelope>): Promise<ContractEnvelope>;
+  getContractEnvelopesForLifecycle(limit?: number): Promise<ContractEnvelope[]>;
+  getContractsForLifecycle(limit?: number): Promise<Contract[]>;
 
   // Contract Signers
   getContractSignersByContract(contractId: number): Promise<ContractSigner[]>;
+  getContractSignerById(id: number): Promise<ContractSigner | undefined>;
   getContractSignerByTokenHash(tokenHash: string): Promise<ContractSigner | undefined>;
   createContractSigner(input: InsertContractSigner): Promise<ContractSigner>;
   updateContractSigner(id: number, patch: Partial<InsertContractSigner>): Promise<ContractSigner>;
@@ -423,9 +431,26 @@ export interface IStorage {
 
   // Contract Fields
   getContractFieldsByContract(contractId: number): Promise<ContractField[]>;
+  getContractFieldById(id: number): Promise<ContractField | undefined>;
   createContractField(input: InsertContractField): Promise<ContractField>;
   updateContractField(id: number, patch: Partial<InsertContractField>): Promise<ContractField>;
   deleteContractField(id: number): Promise<void>;
+
+  // E-sign webhooks + API keys (slice 8)
+  createEsignWebhookSubscription(input: any): Promise<any>;
+  listEsignWebhookSubscriptions(ownerUserId: number): Promise<any[]>;
+  getEsignWebhookSubscriptionById(id: number): Promise<any | undefined>;
+  updateEsignWebhookSubscription(id: number, patch: any): Promise<any>;
+  deleteEsignWebhookSubscription(id: number): Promise<void>;
+  listActiveEsignWebhookSubscriptionsForOwner(ownerUserId: number): Promise<any[]>;
+  createEsignWebhookDelivery(input: any): Promise<any>;
+  updateEsignWebhookDelivery(id: number, patch: any): Promise<any>;
+  listEsignWebhookDeliveries(subscriptionId: number, limit?: number): Promise<any[]>;
+  listDueEsignWebhookDeliveries(limit?: number): Promise<any[]>;
+  createEsignApiKey(input: any): Promise<any>;
+  listEsignApiKeys(ownerUserId: number): Promise<any[]>;
+  getEsignApiKeyByHash(keyHash: string): Promise<any | undefined>;
+  updateEsignApiKey(id: number, patch: any): Promise<any>;
 
   // Sync
   getSyncIdempotency(userId: number, key: string): Promise<SyncIdempotency | undefined>;
@@ -617,8 +642,16 @@ export interface IStorage {
   upsertDealParticipant(input: InsertDealParticipant): Promise<DealParticipant>;
   deleteDealParticipant(id: number): Promise<void>;
   listCommissionLedgerEntries(input: { userId?: number; status?: string; eventId?: number; limit?: number; offset?: number }): Promise<CommissionLedgerEntry[]>;
+  getCommissionLedgerEntryById(id: number): Promise<CommissionLedgerEntry | undefined>;
   upsertCommissionLedgerEntry(input: InsertCommissionLedgerEntry): Promise<CommissionLedgerEntry>;
   updateCommissionLedgerEntry(id: number, patch: Partial<InsertCommissionLedgerEntry>): Promise<CommissionLedgerEntry>;
+
+  // Payments (P0 slice 3): internal received-money records, create/list only.
+  createPayment(input: InsertPayment): Promise<Payment>;
+  listPayments(input: { opportunityId?: number; universalOpportunityId?: number; leadId?: number; contractId?: number; contractDocumentId?: number; dealAssignmentId?: number; programSlug?: string; limit?: number; offset?: number }): Promise<Payment[]>;
+  // Program memberships (P0 slice 4): behind storage so scope decisions are testable.
+  listUserProgramMemberships(userId: number): Promise<string[]>;
+  programHasMembers(slug: string): Promise<boolean>;
 
   // Payroll
   getPayrollSummary(input: { from: string; to: string; userId?: number }): Promise<any>;
@@ -1161,7 +1194,10 @@ export class DatabaseStorage implements IStorage {
 
   async createLead(lead: InsertLead): Promise<Lead> {
     const patch = relasPatch(lead as any);
-    const result = await db.insert(leadsProd).values(stripParkedFields("leads", { ...(lead as any), ...patch })).returning(); // PARKED-COLUMNS-HOTFIX
+    // Intake dedupe choke point: every create path stamps the canonical
+    // v2 identity key (partial unique index enforces zero duplicates).
+    const dedupeKey = propertyIdentityKey(lead as any);
+    const result = await db.insert(leadsProd).values(stripParkedFields("leads", { ...(lead as any), ...patch, ...(dedupeKey ? { dedupeKey } : {}) })).returning(); // PARKED-COLUMNS-HOTFIX
     if (result[0]) await snapshotRelasScore("lead", result[0].id, patch, null);
     return result[0] ? fillParkedFields("leads", result[0]) : result[0]; // PARKED-COLUMNS-HOTFIX
   }
@@ -1170,7 +1206,16 @@ export class DatabaseStorage implements IStorage {
     const before = await this.getLeadById(id);
     const merged: any = { ...(before as any), ...(lead as any) };
     const patch = relasPatch(merged);
-    const result = await db.update(leadsProd).set(stripParkedFields("leads", { ...(lead as any), ...patch })).where(eq(leads.id, id)).returning(); // PARKED-COLUMNS-HOTFIX
+    // Re-stamp canonical identity on any write (self-heals legacy keys),
+    // unless another row already holds it — that duplicate belongs to the
+    // merge tool, and an innocent notes edit must not fail on it.
+    const dedupeKey = propertyIdentityKey(merged);
+    let stamp: any = {};
+    if (dedupeKey && dedupeKey !== (before as any)?.dedupeKey) {
+      const holder: any = await db.execute(sql`SELECT id FROM leads WHERE dedupe_key = ${dedupeKey} AND id <> ${id} LIMIT 1`).catch(() => ({ rows: [] }));
+      if (!(holder as any).rows?.length) stamp = { dedupeKey };
+    }
+    const result = await db.update(leadsProd).set(stripParkedFields("leads", { ...(lead as any), ...patch, ...stamp })).where(eq(leads.id, id)).returning(); // PARKED-COLUMNS-HOTFIX
     if (result[0]) await snapshotRelasScore("lead", id, patch, (before as any)?.relasScore ?? null);
     return result[0] ? fillParkedFields("leads", result[0]) : result[0]; // PARKED-COLUMNS-HOTFIX
   }
@@ -1675,6 +1720,22 @@ export class DatabaseStorage implements IStorage {
     return db.select().from(rvmCampaigns).where(eq(rvmCampaigns.userId, userId)).orderBy(desc(rvmCampaigns.createdAt));
   }
 
+  async getRvmCampaignById(id: number): Promise<RvmCampaign | undefined> {
+    const rows = await db.select().from(rvmCampaigns).where(eq(rvmCampaigns.id, id)).limit(1);
+    return rows[0];
+  }
+
+  async countRvmDropsTodayForUser(userId: number): Promise<number> {
+    const res: any = await db.execute(sql`
+      SELECT COUNT(*)::int AS cnt
+      FROM rvm_drops d
+      JOIN rvm_campaigns c ON c.id = d.campaign_id
+      WHERE c.user_id = ${userId}
+        AND d.requested_at >= date_trunc('day', NOW())
+    `);
+    return Number((res as any).rows?.[0]?.cnt || 0);
+  }
+
   async createRvmCampaign(input: InsertRvmCampaign): Promise<RvmCampaign> {
     const result = await db.insert(rvmCampaigns).values(input as any).returning();
     return result[0];
@@ -1746,7 +1807,8 @@ export class DatabaseStorage implements IStorage {
       ? await this.getLeadById((property as any).sourceLeadId) : undefined;
     const mergedCreate:any = { ...(sourceLead as any), ...(property as any) };
     const patch = { ...opportunityFinancialPatch(mergedCreate), ...relasPatch(mergedCreate) };
-    const result = await db.insert(propertiesProd).values(stripParkedFields("properties", { ...(property as any), ...patch })).returning(); // PARKED-COLUMNS-HOTFIX
+    const dedupeKey = propertyIdentityKey({ ...(sourceLead as any), ...(property as any) });
+    const result = await db.insert(propertiesProd).values(stripParkedFields("properties", { ...(property as any), ...patch, ...(dedupeKey ? { dedupeKey } : {}) })).returning(); // PARKED-COLUMNS-HOTFIX
     if (result[0]) await snapshotRelasScore("opportunity", result[0].id, patch, null);
     return result[0] ? fillParkedFields("properties", result[0]) : result[0]; // PARKED-COLUMNS-HOTFIX
   }
@@ -1756,7 +1818,13 @@ export class DatabaseStorage implements IStorage {
     const merged: any = { ...(before as any), ...(property as any) };
     const sourceLead = merged.sourceLeadId ? await this.getLeadById(merged.sourceLeadId) : undefined;
     const patch = { ...opportunityFinancialPatch(merged), ...relasPatch({ ...(sourceLead as any), ...merged }) };
-    const result = await db.update(propertiesProd).set(stripParkedFields("properties", { ...(property as any), ...patch })).where(eq(properties.id, id)).returning(); // PARKED-COLUMNS-HOTFIX
+    const dedupeKey = propertyIdentityKey(merged);
+    let stamp: any = {};
+    if (dedupeKey && dedupeKey !== (before as any)?.dedupeKey) {
+      const holder: any = await db.execute(sql`SELECT id FROM properties WHERE dedupe_key = ${dedupeKey} AND id <> ${id} LIMIT 1`).catch(() => ({ rows: [] }));
+      if (!(holder as any).rows?.length) stamp = { dedupeKey };
+    }
+    const result = await db.update(propertiesProd).set(stripParkedFields("properties", { ...(property as any), ...patch, ...stamp })).where(eq(properties.id, id)).returning(); // PARKED-COLUMNS-HOTFIX
     if (result[0]) await snapshotRelasScore("opportunity", id, patch, (before as any)?.relasScore ?? null);
     // Slice 3: dated follow-up on stage change (only with a real assignee as creator)
     try {
@@ -1785,7 +1853,8 @@ export class DatabaseStorage implements IStorage {
   }
 
   async createContact(contact: InsertContact): Promise<Contact> {
-    const result = await db.insert(contacts).values(contact as any).returning();
+    const dedupeKey = contactIdentityKey(contact as any);
+    const result = await db.insert(contacts).values({ ...(contact as any), dedupeKey }).returning();
     return result[0];
   }
 
@@ -2373,8 +2442,27 @@ export class DatabaseStorage implements IStorage {
     return result[0];
   }
 
+  async getContractsForLifecycle(limit: number = 200): Promise<Contract[]> {
+    return db.select().from(contracts)
+      .where(inArray(contracts.status, ["sent", "viewed", "partially_signed"]))
+      .orderBy(asc(contracts.sentAt))
+      .limit(limit);
+  }
+
+  async getContractEnvelopesForLifecycle(limit: number = 200): Promise<ContractEnvelope[]> {
+    return db.select().from(contractEnvelopes)
+      .where(inArray(contractEnvelopes.status, ["sent", "viewed"]))
+      .orderBy(asc(contractEnvelopes.sentAt))
+      .limit(limit);
+  }
+
   async getContractSignersByContract(contractId: number): Promise<ContractSigner[]> {
     return db.select().from(contractSigners).where(eq(contractSigners.contractId, contractId)).orderBy(contractSigners.signingOrder);
+  }
+
+  async getContractSignerById(id: number): Promise<ContractSigner | undefined> {
+    const result = await db.select().from(contractSigners).where(eq(contractSigners.id, id)).limit(1);
+    return result[0];
   }
 
   async getContractSignerByTokenHash(tokenHash: string): Promise<ContractSigner | undefined> {
@@ -2397,8 +2485,32 @@ export class DatabaseStorage implements IStorage {
   }
 
   async createContractEvent(input: InsertContractEvent): Promise<ContractEvent> {
-    const result = await db.insert(contractEvents).values(input as any).returning();
-    return result[0];
+    // Slice 3: hash-chained, append-only audit trail. An advisory xact lock
+    // per contract serializes chain appends so prev_hash cannot fork.
+    const contractId = Number((input as any).contractId);
+    const at = new Date();
+    return db.transaction(async (tx: any) => {
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(${contractId})`);
+      const last = await tx.select({ eventHash: contractEvents.eventHash })
+        .from(contractEvents)
+        .where(and(eq(contractEvents.contractId, contractId), isNotNull(contractEvents.eventHash)))
+        .orderBy(desc(contractEvents.id))
+        .limit(1);
+      const prevHash: string | null = last[0]?.eventHash || null;
+      const eventHash = auditEventHash(prevHash, {
+        scope: `contract:${contractId}`,
+        eventType: String((input as any).eventType),
+        actor: (input as any).actorType || null,
+        at: at.toISOString(),
+        payload: safeParseJson((input as any).payloadJson) ?? {},
+        ip: (input as any).ip || null,
+        userAgent: (input as any).userAgent || null,
+      });
+      const result = await tx.insert(contractEvents).values({
+        ...(input as any), prevHash, eventHash, createdAt: at,
+      }).returning();
+      return result[0];
+    });
   }
 
   async getContractFieldsByContract(contractId: number): Promise<ContractField[]> {
@@ -2417,6 +2529,83 @@ export class DatabaseStorage implements IStorage {
 
   async deleteContractField(id: number): Promise<void> {
     await db.delete(contractFields).where(eq(contractFields.id, id));
+  }
+
+  async getContractFieldById(id: number): Promise<ContractField | undefined> {
+    const result = await db.select().from(contractFields).where(eq(contractFields.id, id)).limit(1);
+    return result[0];
+  }
+
+  // E-sign webhooks + API keys (slice 8)
+  async createEsignWebhookSubscription(input: any): Promise<any> {
+    const result = await db.insert(esignWebhookSubscriptions).values(input).returning();
+    return result[0];
+  }
+  async listEsignWebhookSubscriptions(ownerUserId: number): Promise<any[]> {
+    return db.select().from(esignWebhookSubscriptions)
+      .where(eq(esignWebhookSubscriptions.ownerUserId, ownerUserId))
+      .orderBy(desc(esignWebhookSubscriptions.createdAt));
+  }
+  async getEsignWebhookSubscriptionById(id: number): Promise<any | undefined> {
+    const result = await db.select().from(esignWebhookSubscriptions)
+      .where(eq(esignWebhookSubscriptions.id, id)).limit(1);
+    return result[0];
+  }
+  async updateEsignWebhookSubscription(id: number, patch: any): Promise<any> {
+    const result = await db.update(esignWebhookSubscriptions)
+      .set({ ...patch, updatedAt: new Date() })
+      .where(eq(esignWebhookSubscriptions.id, id)).returning();
+    return result[0];
+  }
+  async deleteEsignWebhookSubscription(id: number): Promise<void> {
+    await db.delete(esignWebhookDeliveries).where(eq(esignWebhookDeliveries.subscriptionId, id));
+    await db.delete(esignWebhookSubscriptions).where(eq(esignWebhookSubscriptions.id, id));
+  }
+  async listActiveEsignWebhookSubscriptionsForOwner(ownerUserId: number): Promise<any[]> {
+    return db.select().from(esignWebhookSubscriptions).where(and(
+      eq(esignWebhookSubscriptions.ownerUserId, ownerUserId),
+      eq(esignWebhookSubscriptions.isActive, true),
+    ));
+  }
+  async createEsignWebhookDelivery(input: any): Promise<any> {
+    const result = await db.insert(esignWebhookDeliveries).values(input).returning();
+    return result[0];
+  }
+  async updateEsignWebhookDelivery(id: number, patch: any): Promise<any> {
+    const result = await db.update(esignWebhookDeliveries)
+      .set({ ...patch, updatedAt: new Date() })
+      .where(eq(esignWebhookDeliveries.id, id)).returning();
+    return result[0];
+  }
+  async listEsignWebhookDeliveries(subscriptionId: number, limit: number = 50): Promise<any[]> {
+    return db.select().from(esignWebhookDeliveries)
+      .where(eq(esignWebhookDeliveries.subscriptionId, subscriptionId))
+      .orderBy(desc(esignWebhookDeliveries.createdAt)).limit(limit);
+  }
+  async listDueEsignWebhookDeliveries(limit: number = 50): Promise<any[]> {
+    return db.select().from(esignWebhookDeliveries).where(and(
+      eq(esignWebhookDeliveries.status, "pending"),
+      lte(esignWebhookDeliveries.nextAttemptAt, new Date()),
+    )).orderBy(asc(esignWebhookDeliveries.nextAttemptAt)).limit(limit);
+  }
+  async createEsignApiKey(input: any): Promise<any> {
+    const result = await db.insert(esignApiKeys).values(input).returning();
+    return result[0];
+  }
+  async listEsignApiKeys(ownerUserId: number): Promise<any[]> {
+    return db.select().from(esignApiKeys)
+      .where(eq(esignApiKeys.ownerUserId, ownerUserId))
+      .orderBy(desc(esignApiKeys.createdAt));
+  }
+  async getEsignApiKeyByHash(keyHash: string): Promise<any | undefined> {
+    const result = await db.select().from(esignApiKeys)
+      .where(eq(esignApiKeys.keyHash, keyHash)).limit(1);
+    return result[0];
+  }
+  async updateEsignApiKey(id: number, patch: any): Promise<any> {
+    const result = await db.update(esignApiKeys).set(patch)
+      .where(eq(esignApiKeys.id, id)).returning();
+    return result[0];
   }
 
   async getSyncIdempotency(userId: number, key: string): Promise<SyncIdempotency | undefined> {
@@ -3343,6 +3532,46 @@ export class DatabaseStorage implements IStorage {
     return result[0];
   }
 
+  async getCommissionLedgerEntryById(id: number): Promise<CommissionLedgerEntry | undefined> {
+    const result = await db.select().from(commissionLedgerEntries).where(eq(commissionLedgerEntries.id, id)).limit(1);
+    return result[0];
+  }
+
+  async createPayment(input: InsertPayment): Promise<Payment> {
+    const result = await db.insert(payments).values(input as any).returning();
+    return result[0];
+  }
+
+  async listPayments(input: { opportunityId?: number; universalOpportunityId?: number; leadId?: number; contractId?: number; contractDocumentId?: number; dealAssignmentId?: number; programSlug?: string; limit?: number; offset?: number }): Promise<Payment[]> {
+    const whereParts: any[] = [];
+    if (typeof input.opportunityId === "number") whereParts.push(eq(payments.opportunityId, input.opportunityId));
+    if (typeof input.universalOpportunityId === "number") whereParts.push(eq(payments.universalOpportunityId, input.universalOpportunityId));
+    if (typeof input.leadId === "number") whereParts.push(eq(payments.leadId, input.leadId));
+    if (typeof input.contractId === "number") whereParts.push(eq(payments.contractId, input.contractId));
+    if (typeof input.contractDocumentId === "number") whereParts.push(eq(payments.contractDocumentId, input.contractDocumentId));
+    if (typeof input.dealAssignmentId === "number") whereParts.push(eq(payments.dealAssignmentId, input.dealAssignmentId));
+    if (input.programSlug) whereParts.push(eq(payments.programSlug, input.programSlug));
+    let q: any = db.select().from(payments);
+    if (whereParts.length) q = q.where(and(...whereParts));
+    q = q.orderBy(desc(payments.paidAt), desc(payments.id));
+    if (typeof input.limit === "number") q = q.limit(input.limit).offset(input.offset || 0);
+    return q as unknown as Promise<Payment[]>;
+  }
+
+  async listUserProgramMemberships(userId: number): Promise<string[]> {
+    try {
+      const res: any = await db.execute(sql`SELECT program_slug FROM program_members WHERE user_id = ${userId}`);
+      return (res?.rows || []).map((r: any) => String(r.program_slug)).filter(Boolean);
+    } catch { return []; }
+  }
+
+  async programHasMembers(slug: string): Promise<boolean> {
+    try {
+      const res: any = await db.execute(sql`SELECT 1 FROM program_members WHERE program_slug = ${slug} LIMIT 1`);
+      return (res?.rows || []).length > 0;
+    } catch { return false; }
+  }
+
   async getPayrollSummary(input: { from: string; to: string; userId?: number }): Promise<any> {
     const conditions: any[] = [gte(timesheetEntries.date, input.from), lte(timesheetEntries.date, input.to)];
     if (typeof input.userId === "number") conditions.push(eq(timesheetEntries.userId, input.userId));
@@ -3543,12 +3772,16 @@ export class DatabaseStorage implements IStorage {
   }
 
   async createBuyer(buyer: InsertBuyer): Promise<Buyer> {
-    // Dedupe: stamp the canonical key (same function the import pipeline
-    // uses) and treat a key conflict as "already exists" — return the
-    // existing row instead of inserting a duplicate buyer.
-    const { buyerDedupeKey } = await import("./services/buyer-dedupe.js");
-    const key = (buyer as any).dedupeKey?.trim() || buyerDedupeKey(buyer as any);
-    const values = stripParkedFields("buyers", { ...(buyer as any), dedupeKey: key || null }); // PARKED-COLUMNS-HOTFIX
+    // Dedupe: stamp the canonical v2 identity key (ours; the import
+    // pipeline's computeBuyerDedupeKey delegates to the same function, so
+    // manual creates, imports, and inquiry conversion key identically)
+    // and treat a key conflict as "already exists" — return the existing
+    // row instead of inserting a duplicate buyer (theirs, migration 0109).
+    // No identity at all -> NULL key, never a shared empty-identity key.
+    const hasIdentity = [(buyer as any).name, (buyer as any).company, (buyer as any).email, (buyer as any).phone]
+      .some((v) => String(v ?? "").trim() !== "");
+    const key = hasIdentity ? buyerIdentityKey(buyer as any) : null;
+    const values = stripParkedFields("buyers", { ...(buyer as any), dedupeKey: key }); // PARKED-COLUMNS-HOTFIX
     const inserted = await db
       .insert(buyersProd)
       .values(values)
@@ -3561,7 +3794,7 @@ export class DatabaseStorage implements IStorage {
     // Conflict: someone already holds this key — return the existing buyer.
     const [existing] = await db
       .select().from(buyersProd)
-      .where(eq(buyers.dedupeKey, key))
+      .where(eq(buyers.dedupeKey, key as string))
       .limit(1);
     if (existing) return fillParkedFields("buyers", existing); // PARKED-COLUMNS-HOTFIX
     // Extremely rare race (key cleared between insert and select): fall back

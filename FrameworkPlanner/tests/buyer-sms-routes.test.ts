@@ -22,6 +22,7 @@ vi.mock('../server/services/telecom/telnyx-client', () => ({
 }));
 
 import { registerRoutes } from '../server/routes';
+import { __setSuppressionQueryForTests } from '../server/outreach-safety';
 import { storage } from '../server/storage';
 
 describe('Buyer SMS routes', () => {
@@ -29,6 +30,10 @@ describe('Buyer SMS routes', () => {
   const createdSms: any[] = [];
 
   beforeAll(async () => {
+    // P0 slice 5: suppression check is destination-keyed + fail closed;
+    // inject an empty registry (buyer DNC still enforced via buyerId belt).
+    __setSuppressionQueryForTests(async () => ({ rows: [], rowCount: 0 }));
+    process.env.TENANT_TIER = 'internal';
     process.env.TELNYX_API_KEY = process.env.TELNYX_API_KEY || 'test-api-key';
     process.env.TELNYX_MESSAGING_PROFILE_ID = process.env.TELNYX_MESSAGING_PROFILE_ID || 'test-profile-id';
     process.env.TELNYX_DEFAULT_FROM_NUMBER = process.env.TELNYX_DEFAULT_FROM_NUMBER || '+15550001234';
