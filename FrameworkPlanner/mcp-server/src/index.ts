@@ -29,7 +29,10 @@ import {
 } from "@modelcontextprotocol/sdk/types.js";
 import express from "express";
 
-const CRM_BASE_URL = process.env.CRM_BASE_URL || "https://crm.oceanluxe.org";
+// On Vercel Services, CRM_BASE_URL is injected by the mcp-server -> crm
+// service binding (see root vercel.json). Do not set it manually there;
+// the public CRM URL remains the fallback for stdio/local/Render runs.
+const CRM_BASE_URL = (process.env.CRM_BASE_URL || "https://crm.oceanluxe.org").replace(/\/+$/, "");
 const CRM_API_KEY = process.env.CRM_API_KEY || "";
 // Separate token for inbound MCP client auth (SSE). Never reuse CRM_API_KEY.
 const MCP_AUTH_TOKEN = process.env.MCP_AUTH_TOKEN || "";
@@ -331,9 +334,12 @@ async function runSse(port: number) {
     next();
   }
 
-  app.get("/sse", guard, async (req, res) => {
+  // Public Vercel Services route is /mcp/* (top-level rewrite preserves the
+  // prefix); bare /sse etc. remain for direct/local/Render runs.
+  app.get(["/sse", "/mcp/sse"], guard, async (req, res) => {
     const ip = String(req.ip || req.socket?.remoteAddress || "unknown");
-    const transport = new SSEServerTransport("/messages", res);
+    const messagesPath = req.path.startsWith("/mcp/") ? "/mcp/messages" : "/messages";
+    const transport = new SSEServerTransport(messagesPath, res);
     transports.set(transport.sessionId, transport);
     sessionIps.set(transport.sessionId, ip);
     res.on("close", () => {
@@ -346,7 +352,7 @@ async function runSse(port: number) {
   });
 
   // NOTE: no express.json() here — handlePostMessage reads the raw body itself
-  app.post("/messages", guard, async (req, res) => {
+  app.post(["/messages", "/mcp/messages"], guard, async (req, res) => {
     const sessionId = String(req.query.sessionId || "");
     const transport = transports.get(sessionId);
     if (!transport) {
@@ -358,7 +364,7 @@ async function runSse(port: number) {
     await transport.handlePostMessage(req, res);
   });
 
-  app.get("/health", (_req, res) => res.json({ ok: true, tools: TOOLS.length, auth: !!MCP_AUTH_TOKEN }));
+  app.get(["/health", "/mcp/health"], (_req, res) => res.json({ ok: true, tools: TOOLS.length, auth: !!MCP_AUTH_TOKEN }));
 
   app.listen(port, () => {
     console.error(`OceanLuxe CRM MCP server running (SSE on :${port})`);

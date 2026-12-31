@@ -24,11 +24,20 @@ CRM_API_KEY=lxrm_... npm start
 CRM_API_KEY=lxrm_... PORT=3100 npm run start:sse
 ```
 
+## Vercel Services deployment
+
+The repo-root `vercel.json` deploys this as the `mcp-server` container
+service in the same project as the `crm` service. Public route:
+`https://crm.oceanluxe.org/mcp/sse` (health: `/mcp/health`). The
+`mcp-server` → `crm` service binding injects `CRM_BASE_URL` with the CRM
+service's internal URL — do not set `CRM_BASE_URL` manually on Vercel.
+`CRM_API_KEY` and `MCP_AUTH_TOKEN` still must be set as project env vars.
+
 ## Connecting to Telnyx AI Assistant
 
-1. Deploy this server somewhere reachable (VPS, Railway, etc.)
+1. Deploy this server somewhere reachable (Vercel Services above, VPS, Railway, etc.)
 2. In Telnyx portal → AI Assistants → High-Intent Lead Screener → Tools
-3. Add MCP server: `https://your-server/sse`
+3. Add MCP server: `https://crm.oceanluxe.org/mcp/sse` (or `https://your-server/sse` for a direct deploy)
 4. Jordan can now call CRM tools mid-conversation:
    - "Let me pull up your property details..." → `get_lead`
    - "I'll have someone follow up..." → `create_task`
