@@ -1,15 +1,63 @@
 {
-  "version": 2,
-  "buildCommand": "npm run vercel-build",
-  "outputDirectory": "FrameworkPlanner/dist",
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "services": {
+    "crm": {
+      "root": ".",
+      "installCommand": "npm ci",
+      "buildCommand": "npm run vercel-build",
+      "devCommand": "npm run dev",
+      "outputDirectory": "FrameworkPlanner/dist",
+      "functions": {
+        "api/**/*": {
+          "includeFiles": "FrameworkPlanner/dist-server/**"
+        }
+      },
+      "rewrites": [
+        {
+          "source": "/api/(.*)",
+          "destination": "/api/index"
+        },
+        {
+          "source": "/((?!api/|assets/|favicon.ico|favicon.png|apple-touch-icon.png|manifest.webmanifest|icon-192.png|icon-512.png|logo.jpg|luxe-logo.png).*)",
+          "destination": "/index.html"
+        }
+      ]
+    },
+    "mcp-server": {
+      "root": "FrameworkPlanner/mcp-server",
+      "framework": "express",
+      "runtime": "container",
+      "entrypoint": "Dockerfile",
+      "installCommand": "npm ci",
+      "devCommand": "npm run build && node dist/index.js",
+      "bindings": [
+        {
+          "type": "service",
+          "service": "crm",
+          "format": "url",
+          "env": "CRM_BASE_URL"
+        }
+      ]
+    }
+  },
   "rewrites": [
     {
-      "source": "/api/(.*)",
-      "destination": "/api/index"
+      "source": "/mcp",
+      "destination": {
+        "service": "mcp-server"
+      }
     },
     {
-      "source": "/((?!api/|assets/|favicon.ico|favicon.png|apple-touch-icon.png|manifest.webmanifest|icon-192.png|icon-512.png|logo.jpg|luxe-logo.png).*)",
-      "destination": "/index.html"
+      "source": "/mcp/(.*)",
+      "destination": {
+        "service": "mcp-server"
+      }
+    },
+    {
+      "source": "/(.*)",
+      "destination": {
+        "service": "crm"
+      }
     }
   ],
   "headers": [
@@ -31,10 +79,5 @@
         }
       ]
     }
-  ],
-  "functions": {
-    "api/**/*": {
-      "includeFiles": "FrameworkPlanner/dist-server/**"
-    }
-  }
+  ]
 }
