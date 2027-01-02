@@ -48,6 +48,9 @@ const N8nBridge = React.lazy(() => import("@/pages/n8n-bridge"));
 // TICKET-14 (feat/ticket-14-followup-sequences): Follow-up sequences page.
 const Sequences = React.lazy(() => import("@/pages/sequences"));
 const Timesheet = React.lazy(() => import("@/pages/timesheet"));
+// D4D-AI (Jan 1 2027): AI shift command + AI timesheet.
+const D4dAiPage = React.lazy(() => import("@/pages/d4d-ai"));
+const AiTimesheetPage = React.lazy(() => import("@/pages/ai-timesheet"));
 const Notifications = React.lazy(() => import("@/pages/notifications"));
 const MessagesPage = React.lazy(() => import("@/pages/messages"));
 const SmsInboxPage = React.lazy(() => import("@/pages/sms-inbox"));
@@ -253,6 +256,8 @@ function Router() {
       {/* TICKET-14: Follow-up sequences */}
       <Route path="/sequences" component={() => <ProtectedRoute component={Sequences} />} />
       <Route path="/timesheet" component={() => <ProtectedRoute component={Timesheet} />} />
+      <Route path="/d4d-ai" component={() => <ProtectedRoute component={D4dAiPage} />} />
+      <Route path="/ai-timesheet" component={() => <ProtectedRoute component={AiTimesheetPage} />} />
       <Route path="/notifications" component={() => <ProtectedRoute component={Notifications} />} />
       <Route path="/messages" component={() => <ProtectedRoute component={MessagesPage} />} />
       <Route path="/sms-inbox" component={() => <ProtectedRoute component={SmsInboxPage} />} />

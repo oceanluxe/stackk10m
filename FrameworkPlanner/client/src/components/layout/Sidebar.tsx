@@ -82,6 +82,7 @@ const menuGroups = [
       { name: "Contacts", href: "/contacts", icon: Users },
       { name: "Companies", href: "/companies", icon: Building2 },
       { name: "Field Mode", href: "/field", icon: MapPin },
+      { name: "D4D AI", href: "/d4d-ai", icon: MapPin },
     ],
   },
   {
@@ -118,6 +119,7 @@ const menuGroups = [
       { name: "Calendar", href: "/calendar", icon: CalendarDays },
       { name: "Team", href: "/team", icon: UsersRound },
       { name: "Timesheet", href: "/timesheet", icon: Clock },
+      { name: "AI Timesheet", href: "/ai-timesheet", icon: Clock },
       { name: "XP Booking", href: "/xp", icon: Ticket },
     ],
   },
