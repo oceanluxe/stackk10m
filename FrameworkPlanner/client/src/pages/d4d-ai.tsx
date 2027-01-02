@@ -13,7 +13,8 @@ import {
 } from "lucide-react";
 import {
   SHIFT_LANES, laneAtEt, shiftProgressEt, etClock, temperatureOf,
-  offerFunnel, conversionPct, LEAD_SHEET_HEADERS,
+  offerFunnel, unknownStageCount, conversionPct, leadSheetCsv, collectPages,
+  OPPORTUNITY_PAGE_SIZE, OPPORTUNITY_MAX_ROWS,
 } from "@shared/ai-shift";
 
 // D4D AI — Ocean Luxe AI shift command page (Benjamin, Jan 1 2027).
@@ -61,14 +62,17 @@ export default function D4dAiPage() {
   const lane = laneAtEt(clock);
   const progress = Math.round(shiftProgressEt(clock) * 100);
 
-  const { data: rows = [], isLoading, isError } = useQuery<any[]>({
+  const { data, isLoading, isError } = useQuery<{ rows: any[]; truncated: boolean }>({
     queryKey: ["/api/opportunities", "d4d-ai"],
-    queryFn: async () => {
-      const res = await apiRequest("GET", "/api/opportunities?limit=500");
+    queryFn: () => collectPages(async (limit, offset) => {
+      const res = await apiRequest("GET", `/api/opportunities?limit=${limit}&offset=${offset}`);
       const json = await res.json().catch(() => []);
       return Array.isArray(json) ? json : [];
-    },
+    }, OPPORTUNITY_PAGE_SIZE, OPPORTUNITY_MAX_ROWS),
   });
+  const rows = data?.rows || [];
+  const truncated = !!data?.truncated;
+  const unknownStages = unknownStageCount(rows);
 
   const funnel = useMemo(() => offerFunnel(rows), [rows]);
   const temps = useMemo(() => {
@@ -99,7 +103,7 @@ export default function D4dAiPage() {
   ].filter(Boolean) as string[];
 
   const downloadLeadSheet = () => {
-    const blob = new Blob([LEAD_SHEET_HEADERS.join(",") + "\n"], { type: "text/csv" });
+    const blob = new Blob([leadSheetCsv(rows)], { type: "text/csv" });
     const a = document.createElement("a");
     a.href = URL.createObjectURL(blob);
     a.download = "oceanluxe-lead-sheet.csv";
@@ -167,6 +171,8 @@ export default function D4dAiPage() {
                 ))}
               </div>
             )}
+            {truncated && <p className="text-xs mt-3 rounded-lg border border-[#D4AF37]/40 p-2">Showing first {OPPORTUNITY_MAX_ROWS} leads — more exist in the CRM. Counts below are a floor, not the full pipeline.</p>}
+            {unknownStages > 0 && <p className="text-xs text-muted-foreground mt-2">{unknownStages} lead(s) have an unknown stage — excluded from the funnel above, never counted as Leads.</p>}
             <p className="text-xs text-muted-foreground mt-3">
               Target pace: 3–4 contracts/week needs roughly 4–6 signed at 70% close-through, which at industry offer→contract rates means a high, steady offer volume — every HOT/WARM packet should end in an offer or a dated next touch.
             </p>
@@ -185,7 +191,7 @@ export default function D4dAiPage() {
                   <p className="text-xs mt-1"><span className="text-muted-foreground">Route:</span> {t.route}</p>
                 </div>
               ))}
-              <p className="text-xs text-muted-foreground">Routes covered / flagged / net-new land in the daily 6:30 PM shift report and the AI timesheet — no route counts are shown here until a bot books them.</p>
+              <p className="text-xs text-muted-foreground">Routes covered / flagged / net-new land in the daily 6:30 PM shift report (after-shift delivery, not a booked lane) and the AI timesheet — no route counts are shown here until a bot books them.</p>
             </CardContent>
           </Card>
 
