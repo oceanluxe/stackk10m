@@ -10,11 +10,12 @@ import { apiRequest, queryClient } from "@/lib/queryClient";
 import { useAuth } from "@/contexts/AuthContext";
 import { useToast } from "@/hooks/use-toast";
 import { useMutation, useQuery } from "@tanstack/react-query";
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { Link } from "wouter";
 import { Bot, Car, Clock3, FileSpreadsheet } from "lucide-react";
 import {
-  TIMESHEET_LANES, AI_TIMESHEET_HEADERS, aiTaskLabel, isAiShiftEntry, etClock,
+  TIMESHEET_LANES, aiTaskLabel, isAiShiftEntry, etClock, timesheetCsv,
+  bookedLaneKeys, lanesToBook, laneBookingKey, noteLaneKey,
 } from "@shared/ai-shift";
 
 // AI Timesheet (Benjamin, Jan 1 2027): every bot books its 8-hour shift,
@@ -58,14 +59,21 @@ export default function AiTimesheetPage() {
     return [...map.entries()].sort((a, b) => b[0].localeCompare(a[0]));
   }, [aiEntries]);
 
+  const bookedThisSession = useRef<Set<string>>(new Set());
   const book = useMutation({
     mutationFn: async () => {
       if (!user?.id) throw new Error("Not signed in");
       if (!bot.trim()) throw new Error("Bot name is required");
       const chosen = TIMESHEET_LANES.filter((l) => lanesOn[l.key]);
       if (!chosen.length) throw new Error("Pick at least one lane");
-      for (const lane of chosen) {
-        const note = lane.key === "handoff"
+      // Idempotency: skip lanes already booked (server entries or succeeded
+      // earlier this session) so a retry only re-POSTs failed lanes.
+      const booked = new Set([...bookedLaneKeys(aiEntries), ...bookedThisSession.current]);
+      const pending = lanesToBook(chosen, bot, date, booked);
+      if (!pending.length) return 0;
+      const noteKey = noteLaneKey(pending); // last lane actually POSTed
+      for (const lane of pending) {
+        const note = lane.key === noteKey
           ? [outputs.trim(), blocked.trim() && `Blocked: ${blocked.trim()}`].filter(Boolean).join(" | ")
           : "";
         const res = await apiRequest("POST", `/api/users/${user.id}/timesheet`, {
@@ -73,18 +81,19 @@ export default function AiTimesheetPage() {
           startTime: lane.start, endTime: lane.end, hourlyRate: "0",
         });
         if (!res.ok) throw new Error((await res.json().catch(() => ({})))?.message || `Booking failed (${res.status})`);
+        bookedThisSession.current.add(laneBookingKey(bot, date, lane.key));
       }
-      return chosen.length;
+      return pending.length;
     },
     onSuccess: (n) => {
-      toast({ title: "Shift booked", description: `${n} lane entries saved for ${bot.trim()} on ${date}.` });
+      toast({ title: "Shift booked", description: n ? `${n} lane entries saved for ${bot.trim()} on ${date}.` : `Already booked for ${bot.trim()} on ${date} — nothing duplicated.` });
       queryClient.invalidateQueries({ queryKey: ["/api/timesheet"] });
     },
     onError: (e: any) => toast({ title: e?.message || "Booking failed", variant: "destructive" }),
   });
 
   const downloadSheet = () => {
-    const blob = new Blob([AI_TIMESHEET_HEADERS.join(",") + "\n"], { type: "text/csv" });
+    const blob = new Blob([timesheetCsv(aiEntries)], { type: "text/csv" });
     const a = document.createElement("a");
     a.href = URL.createObjectURL(blob);
     a.download = "oceanluxe-ai-timesheet.csv";
